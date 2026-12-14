@@ -47,7 +47,7 @@ jobs:
             | python -c 'import json,sys; print(json.dumps(next(r for r in json.load(sys.stdin)["include"] if r["default"])))')" >> "$GITHUB_OUTPUT"
 
       - name: Keep the report
-        uses: actions/upload-artifact@0b7f8abb1508181956e8e162db84b466c27e18ce
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-report
           path: report.md
