@@ -176,7 +176,10 @@ before it reaches `main`.
 [`upstream-canary.yaml`](../.github/workflows/upstream-canary.yaml) runs weekly and keeps a single issue
 labelled `upstream-canary` up to date. It reports newer Iceberg runtimes per line, new Spark lines that Iceberg
 ships a runtime for, and PyIceberg/sqlglot releases beyond our caps. It also runs the suite on the newest
-PyIceberg and sqlglot, ignoring the caps; green means the cap can be widened.
+PyIceberg and sqlglot, ignoring the caps; green means the cap can be widened. And it runs `pip-audit` over
+`uv.lock` (one export per Spark line, all dependency groups included), so an advisory published against an
+unchanged lock still opens the issue. The same audit
+([`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml)) runs on every PR that changes `uv.lock`.
 
 ## Alternatives considered
 

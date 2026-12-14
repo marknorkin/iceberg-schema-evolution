@@ -5,7 +5,8 @@ name: Upstream canary
 #                pyiceberg/sqlglot releases beyond the caps in pyproject.toml
 #   newest-deps  the unit + integration suite on the default Spark line with the newest pyiceberg and sqlglot,
 #                ignoring the caps (green = the cap can be widened)
-# Either one opens (or comments on) a single issue labelled "upstream-canary". Nothing is released from here.
+#   audit        pip-audit over uv.lock (dependency-audit.yaml): advisories published since the lock last changed
+# Any of them opens (or comments on) a single issue labelled "upstream-canary". Nothing is released from here.
 
 on:
   schedule:
@@ -85,9 +86,14 @@ jobs:
       - name: Unit and integration tests
         run: uv run --no-sync pytest -m "not e2e" --no-cov
 
+  audit:
+    uses: ./.github/workflows/dependency-audit.yaml
+
   issue:
-    needs: [report, newest-deps]
-    if: always() && (needs.report.outputs.actionable == 'true' || needs.newest-deps.result == 'failure')
+    needs: [report, newest-deps, audit]
+    if: >-
+      always() && (needs.report.outputs.actionable == 'true' || needs.newest-deps.result == 'failure'
+      || needs.audit.result == 'failure')
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       issues: write
@@ -102,12 +108,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TESTS: ${{ needs.newest-deps.result }}
+          AUDIT: ${{ needs.audit.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           {
             cat report.md
             echo
             echo "Newest pyiceberg/sqlglot (past the caps) on the default Spark line: **${TESTS}**."
+            echo "Dependency audit of uv.lock (pip-audit, see the run's summary): **${AUDIT}**."
             echo "Run: ${RUN_URL}"
           } > body.md
           gh label create upstream-canary --color FBCA04 --description "Weekly upstream canary" 2>/dev/null || true

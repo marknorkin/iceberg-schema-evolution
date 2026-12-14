@@ -1,0 +1,64 @@
+name: Dependency audit
+
+# pip-audit over every resolution in uv.lock: one export per Spark line (its extra plus all dependency groups, so the
+# runtime, dev and test packages). The lines come from SPARK_LINES (`python -m iceberg_schema_evolution.compat images`).
+#   pull_request   a PR that changes uv.lock must not lock a package with a known advisory
+#   workflow_call  weekly from upstream-canary.yaml: new advisories are published against an unchanged lock
+# Path-filtered, so it is not part of ci-ok (a required check that may never run would block every other PR).
+# An advisory that does not apply: add `--ignore-vuln <ID>` to PIP_AUDIT_ARGS below, with a comment saying why.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - uv.lock
+      - .github/workflows/dependency-audit.yaml
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    env:
+      PIP_AUDIT_VERSION: "2.10.1"
+      PIP_AUDIT_ARGS: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      # The exports are fully pinned and hashed from uv.lock, so pip-audit checks them as they are (--no-deps) and
+      # installs nothing (--disable-pip).
+      - name: Audit uv.lock
+        env:
+          PYTHONPATH: src
+        run: |
+          extras=$(python -m iceberg_schema_evolution.compat images \
+            | python -c 'import json,sys; print(" ".join(r["extra"] for r in json.load(sys.stdin)["include"]))')
+          status=0
+          for extra in $extras; do
+            uv export --frozen --no-emit-project --format requirements-txt --all-groups --extra "$extra" \
+              -o "requirements-$extra.txt" > /dev/null
+            echo "### uv.lock, extra $extra and all groups" >> "$GITHUB_STEP_SUMMARY"
+            # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is a list of flags
+            if uvx "pip-audit==$PIP_AUDIT_VERSION" --disable-pip --no-deps --progress-spinner off \
+                -r "requirements-$extra.txt" -f markdown -o "audit-$extra.md" $PIP_AUDIT_ARGS; then
+              echo "No known vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
+            else
+              status=1
+              echo "::error::pip-audit found vulnerable packages (or failed) for extra $extra."
+              [ -f "audit-$extra.md" ] && cat "audit-$extra.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$status"

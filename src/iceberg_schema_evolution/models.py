@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
@@ -32,7 +32,7 @@ FORMAT_VERSION_PROPERTY = "format-version"
 MAX_TARGET_FORMAT_VERSION = 2
 
 
-class IcebergSupportedObjectType(str, Enum):
+class IcebergSupportedObjectType(StrEnum):
     NAMESPACE = "NAMESPACE"
     TABLE = "TABLE"
 
