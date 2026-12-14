@@ -1,4 +1,6 @@
+import fcntl
 import sqlite3
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -76,7 +78,14 @@ def _create_spark_session_helper(env_config_entry):
         "spark.sql.defaultCatalog": catalog_name,
     }
 
-    return create_spark_session(catalog_name, "not_needed_will_be_overridden", spark_config_overrides=overrides)
+    # Serialized across xdist workers: with a cold Ivy cache, two sessions resolving spark.jars.packages at once
+    # write the same ~/.ivy2 files and corrupt each other's downloads ("Downloaded file size (0)").
+    with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return create_spark_session(catalog_name, "not_needed_will_be_overridden", spark_config_overrides=overrides)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 # STANDARD FIXTURES (Session Scope) - most of the test cases shall use session-scoped fixtures for fast execution
