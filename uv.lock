@@ -332,7 +332,6 @@ wheels = [
 
 [[package]]
 name = "iceberg-schema-evolution"
-version = "0.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "jinja2" },
@@ -375,7 +374,7 @@ test = [
 requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jsonschema", specifier = ">=4.25.1" },
-    { name = "pyiceberg", extras = ["sql-postgres", "sql-sqlite", "pyarrow"], specifier = ">=0.10.0,<0.13" },
+    { name = "pyiceberg", extras = ["pyarrow", "sql-postgres", "sql-sqlite"], specifier = ">=0.10.0,<0.13" },
     { name = "pyspark", specifier = ">=3.5.7,<4.2" },
     { name = "pyspark", marker = "extra == 'spark35'", specifier = ">=3.5.7,<3.6" },
     { name = "pyspark", marker = "extra == 'spark40'", specifier = ">=4.0.0,<4.1" },

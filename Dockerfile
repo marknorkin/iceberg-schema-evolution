@@ -80,12 +80,16 @@ FROM ${UV_IMAGE} AS uv
 # Fallback for `dist`: build the wheel from this checkout
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS wheel-build
+# The version comes from git tags (hatch-vcs), and the build context has no .git: pass e.g.
+# --build-arg VERSION=0.1.0. Without it the wheel is 0.0.0. Releases use the `dist` context and ignore this.
+ARG VERSION=
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN --mount=type=secret,id=pypi_index_url,required=false \
     if [ -s /run/secrets/pypi_index_url ]; then export UV_DEFAULT_INDEX="$(cat /run/secrets/pypi_index_url)"; fi && \
+    if [ -n "${VERSION}" ]; then export SETUPTOOLS_SCM_PRETEND_VERSION="${VERSION}"; fi && \
     uv build --wheel --out-dir /out
 
 # Overridable with: --build-context dist=<dir containing the .whl>

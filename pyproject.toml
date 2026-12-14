@@ -1,8 +1,8 @@
 [project]
 name = "iceberg-schema-evolution"
-# Placeholder. The release workflow stamps the real version (from the git tag semantic-release computes) into the
-# wheel at build time and never commits it back: the tag is the version. See docs/versioning.md.
-version = "0.0.0"
+# The git tag is the version (hatch-vcs, see [tool.hatch.version]): v0.1.0 builds 0.1.0, later commits build
+# 0.1.1.devN+g<sha>. Nothing writes a version into this file. See docs/versioning.md.
+dynamic = ["version"]
 description = "Schema evolution CLI tool for Apache Iceberg."
 readme = "README.md"
 license = "Apache-2.0"
@@ -38,19 +38,17 @@ spark40 = ["pyspark>=4.0.0,<4.1"]
 spark41 = ["pyspark>=4.1.0,<4.2"]
 
 [tool.uv]
+# The version comes from git tags, so a new commit or tag must rebuild the editable install's metadata.
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 # One extra per Spark line: uv.lock holds a separate, hashed resolution for each (CI and the Docker image use them).
 conflicts = [
     [{ extra = "spark35" }, { extra = "spark40" }, { extra = "spark41" }],
 ]
 
 # --- 1. Semantic Release Configuration ---
+# semantic-release only computes the next version from the commits and creates the tag; it stamps no files
+# (hatch-vcs reads the version from the tag).
 [tool.semantic_release]
-version_variables = [
-    "pyproject.toml:version"
-]
-version_toml = [
-    "pyproject.toml:project.version"
-]
 branch = "main"
 build_command = "uv build" 
 
@@ -103,8 +101,13 @@ test = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+# No git metadata (e.g. `docker build .`, whose context has no .git): pass SETUPTOOLS_SCM_PRETEND_VERSION.
+fallback-version = "0.0.0"
 
 [project.scripts]
 iceberg-schema-evolution = "iceberg_schema_evolution.main:main"

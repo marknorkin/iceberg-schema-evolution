@@ -90,9 +90,9 @@ jobs:
             echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
           fi
 
-      # Tag-only release: stamps the version into pyproject.toml in this checkout (for the build below), tags the
-      # merge commit, pushes only the tag and creates the GitHub Release; its notes are the changelog. Nothing is
-      # committed to main, so the main ruleset needs no bypass.
+      # Tag-only release: tags the merge commit, pushes only the tag and creates the GitHub Release; its notes are
+      # the changelog. Nothing is committed to main, so CI needs no ruleset bypass. The build below reads the version
+      # from that tag (hatch-vcs).
       - name: Create release
         if: steps.semver.outputs.release_needed == 'true'
         env:
@@ -101,7 +101,14 @@ jobs:
 
       - name: Build wheel and sdist
         if: steps.semver.outputs.release_needed == 'true'
-        run: uv build --out-dir dist
+        env:
+          TAG: ${{ steps.semver.outputs.tag }}
+        run: |
+          uv build --out-dir dist
+          # hatch-vcs builds a dev version if HEAD isn't exactly at the tag or the tree is dirty: never ship that.
+          EXPECTED=$(uvx --from packaging python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${TAG#v}")
+          ls dist
+          ls dist/*.whl | grep -q -- "-${EXPECTED}-" || { echo "::error::Wheel version is not ${EXPECTED}."; exit 1; }
 
       - name: Spark lines of this release
         id: lines
