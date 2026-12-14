@@ -125,6 +125,10 @@ jobs:
         with:
           files: junit-report.xml
           check_name: 🔗 [View Tests Summary Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts)
+          # The action updates its earlier PR comment by title; check_name changes every run
+          # (run_id), so a fixed title keeps one comment. Post/update it only when results change.
+          comment_title: Test Results
+          comment_mode: changes
 
       # Coverage as computed by `task test` (lines + branches) against the threshold that gates it
       # (fail_under in pyproject.toml): in the job summary, and as one PR comment updated on every push.
