@@ -23,10 +23,10 @@ jobs:
       images: ${{ steps.matrix.outputs.images }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
 
@@ -44,7 +44,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
@@ -72,10 +72,10 @@ jobs:
       matrix: ${{ fromJSON(needs.matrix.outputs.tests) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -126,13 +126,28 @@ jobs:
           files: junit-report.xml
           check_name: 🔗 [View Tests Summary Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts)
 
-      - name: Publish coverage report
-        if: (!cancelled()) && matrix.report && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: 5monkeys/cobertura-action@ee5787cc56634acddedc51f21c7947985531e6eb
-        with:
-          path: coverage/coverage.xml
-          minimum_coverage: 0 # The real threshold is fail_under in pyproject.toml
-          report_name: Coverage Report
+      # Coverage as computed by `task test` (lines + branches) against the threshold that gates it
+      # (fail_under in pyproject.toml): in the job summary, and as one PR comment updated on every push.
+      - name: Coverage summary
+        if: (!cancelled()) && matrix.report
+        run: |
+          uv run --no-sync python .github/scripts/coverage_summary.py > coverage.md
+          cat coverage.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Coverage comment
+        if: (!cancelled()) && matrix.report && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- coverage-summary -->"))) | .id' | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@coverage.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file coverage.md
+          fi
 
   e2e:
     # The full CLI against Postgres + an S3-compatible store (testcontainers), once per Spark line.
@@ -144,10 +159,10 @@ jobs:
       matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@f677139bbe7f9c59b41e40162b753c062f5d49a3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -176,7 +191,7 @@ jobs:
       matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
