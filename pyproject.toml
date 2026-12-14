@@ -60,7 +60,10 @@ tag_format = "v{version}"
 
 # Safety: Don't bump major version (1.0.0) just because of a breaking change 
 # if you are still in 0.x.y development. Set to true when ready for 1.0.
-major_on_zero = false 
+major_on_zero = false
+# Release 0.x versions. Without this, semantic-release (v10+) makes the first release of a repo
+# with no tags 1.0.0, whatever the commits say.
+allow_zero_version = true
 
 [tool.semantic_release.publish]
 upload_to_release = true

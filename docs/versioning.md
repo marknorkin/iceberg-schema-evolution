@@ -64,7 +64,7 @@ pip install iceberg-schema-evolution -c platform-constraints.txt   # newest rele
 
 ```console
 $ iceberg-schema-evolution --version
-iceberg-schema-evolution 0.2.0
+iceberg-schema-evolution 0.1.0
   python     3.11.9
   pyspark    3.5.7  (Spark line 3.5: supported)
   iceberg    org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.12.0  (local DDL validation)
@@ -96,8 +96,7 @@ Every GitHub Release also carries `compatibility.json` (machine-readable) and a 
 
 | Tool | Spark lines (default) | Iceberg runtime | PyIceberg | Python | Image Python per line |
 |---|---|---|---|---|---|
-| 0.2.x | 3.5, 4.0, **4.1** | 1.12.0 | >=0.10.0,<0.13 | >=3.11 (tested 3.11–3.14) | 3.5: 3.11, 4.0: 3.13, 4.1: 3.14 |
-| 0.1.x | **3.5** only | 1.5.2 | ==0.10.0 | 3.11 | 3.11 |
+| 0.1.x | 3.5, 4.0, **4.1** | 1.12.0 | >=0.10.0,<0.13 | >=3.11 (tested 3.11–3.14) | 3.5: 3.11, 4.0: 3.13, 4.1: 3.14 |
 
 Using a Spark line that's no longer listed? Use the newest release whose row has it. Its `-sparkA.B` image and
 pip extra keep working.
@@ -180,7 +179,7 @@ PyIceberg and sqlglot, ignoring the caps; green means the cap can be widened.
 | Option | Pros | Cons |
 |---|---|---|
 | **Tool SemVer; every Iceberg-maintained Spark line per release, chosen at run time; one image per line (chosen)** | Users match the one axis that matters (Spark line), and the matrix follows what Iceberg already defines. One wheel, one lock. pip and Renovate handle selection automatically | Bounded CI matrix (6 test rows, 3 e2e, 3 images) and a jar table to maintain. The same tool version can validate slightly differently per line, contained by running the full suite on each line and by "diff only what is declared" |
-| One pinned stack per release (0.1.x) | Simplest, fully deterministic | Users on another Spark can neither validate with their parser nor co-install with their pyspark. Python 3.12+ was blocked until the whole tool moved to Spark 4 |
+| One pinned stack per release (the setup before the first release) | Simplest, fully deterministic | Users on another Spark can neither validate with their parser nor co-install with their pyspark. Python 3.12+ was blocked until the whole tool moved to Spark 4 |
 | Stack in the version or tag (`0.1.0-py3.11-spark4.1-pyiceberg0.12.0`) | Self-describing | PyPI can't express it (one wheel per version; local `+...` versions are rejected). In SemVer, `-...` marks a prerelease, so it sorts *below* `0.1.0`. Images multiply N×M×K. Python and PyIceberg inside the image don't matter to users. `latest` becomes ambiguous |
 | Maintenance branch per Spark line (`0.4.x` = 3.5, `main` = 4.x) | No run-time jar selection | Every fix needs backporting; users on older lines get features late or never |
 | Bring your own Spark only (pyspark not a dependency) | Never conflicts with a platform's pyspark | Install fails without pyspark; worse for Docker and pipx users; untested combinations |
