@@ -133,7 +133,9 @@ derived from it or checked against it:
 
 ### Which change triggers which release
 
-Releases come from conventional commits on `main` (python-semantic-release):
+Releases come from conventional commits on `main` (python-semantic-release). A release is only a tag: CI never
+commits to `main`. The version in `pyproject.toml` stays `0.0.0`; the release job stamps the tagged version into
+the wheel. The changelog is the GitHub Release notes, generated from the commits.
 
 | Change | Commit | Bump |
 |---|---|---|

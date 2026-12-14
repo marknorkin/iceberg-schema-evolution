@@ -1,6 +1,8 @@
 [project]
 name = "iceberg-schema-evolution"
-version = "0.1.0"
+# Placeholder. The release workflow stamps the real version (from the git tag semantic-release computes) into the
+# wheel at build time and never commits it back: the tag is the version. See docs/versioning.md.
+version = "0.0.0"
 description = "Schema evolution CLI tool for Apache Iceberg."
 readme = "README.md"
 license = "Apache-2.0"
@@ -85,9 +87,6 @@ prerelease_token = "alpha"
 match = "beta/.*"
 prerelease = true
 prerelease_token = "beta"
-
-[tool.semantic_release.changelog.default_templates]
-changelog_file = "CHANGELOG.md"
 
 [dependency-groups]
 dev = [

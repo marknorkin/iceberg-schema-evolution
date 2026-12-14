@@ -15,8 +15,8 @@ name: Release
 # One-time setup:
 #   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
 #   - GHCR: nothing; GITHUB_TOKEN is used.
-#   - Rulesets: main requires a PR and the `ci-ok` check; v* tags can't be moved or deleted. The GitHub Actions
-#     app must be on the bypass list of both, or semantic-release can't push the release commit and tag.
+#   - Rulesets: main requires a PR and the `ci-ok` check; v* tags can't be moved or deleted.
+#     Releases never push to main: semantic-release only creates the tag, which needs no bypass.
 #
 # Forks / enterprises can redirect the outputs with repository variables (no edits needed):
 #   PYPI_PUBLISH_URL  + secret PYPI_PUBLISH_TOKEN                        (e.g. an internal PyPI)
@@ -90,12 +90,14 @@ jobs:
             echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
           fi
 
-      # Bumps the version, updates CHANGELOG.md, commits, tags, pushes and creates the GitHub Release.
+      # Tag-only release: stamps the version into pyproject.toml in this checkout (for the build below), tags the
+      # merge commit, pushes only the tag and creates the GitHub Release; its notes are the changelog. Nothing is
+      # committed to main, so the main ruleset needs no bypass.
       - name: Create release
         if: steps.semver.outputs.release_needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uvx --from python-semantic-release semantic-release version --skip-build
+        run: uvx --from python-semantic-release semantic-release version --skip-build --no-commit --no-changelog
 
       - name: Build wheel and sdist
         if: steps.semver.outputs.release_needed == 'true'
