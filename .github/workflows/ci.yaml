@@ -109,6 +109,15 @@ jobs:
           fi
           uv run --no-sync iceberg-schema-evolution --version
 
+      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
+      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
+      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
+      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      - name: Fetch Spark jars
+        run: |
+          uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
+          echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
+
       - name: Unit and integration tests
         run: uv run --no-sync task test
 
@@ -187,6 +196,15 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --all-groups --extra "${{ matrix.extra }}" --python "${{ matrix.python }}"
+
+      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
+      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
+      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
+      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      - name: Fetch Spark jars
+        run: |
+          uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
+          echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
 
       - name: E2E tests
         run: uv run --no-sync task e2e
