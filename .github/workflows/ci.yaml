@@ -15,6 +15,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's run still in progress (saves runner minutes). When release.yaml calls
+# this workflow, the group is the run's own id, so a release's tests are never cancelled and never wait.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   matrix:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
