@@ -15,7 +15,8 @@ name: Release
 # One-time setup:
 #   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
 #   - GHCR: nothing; GITHUB_TOKEN is used.
-#   - If main is branch-protected, allow GitHub Actions to push the release commit and tag.
+#   - Rulesets: main requires a PR and the `ci-ok` check; v* tags can't be moved or deleted. The GitHub Actions
+#     app must be on the bypass list of both, or semantic-release can't push the release commit and tag.
 #
 # Forks / enterprises can redirect the outputs with repository variables (no edits needed):
 #   PYPI_PUBLISH_URL  + secret PYPI_PUBLISH_TOKEN                        (e.g. an internal PyPI)

@@ -226,3 +226,20 @@ jobs:
           docker run --rm --network none schema-evolution:ci --version | tee version.txt
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
+
+  ci-ok:
+    # The one check that branch rulesets require. The matrix job names change with SPARK_LINES; this name does not.
+    # always(): a failed or skipped dependency must report a failure here, not leave the check missing.
+    name: ci-ok
+    needs: [matrix, lint, tests, e2e, docker]
+    if: always()
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Every CI job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::A required CI job did not succeed ($r)."; exit 1; }
+          done
