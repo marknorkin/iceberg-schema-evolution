@@ -1,30 +1,21 @@
 kind: Table
-database_name: prod_db
-table_name: user_events
+database_name: gold_db
+table_name: daily_active_users
 
 format: "iceberg"
-comment: "Raw user clickstream events"
+comment: "Active users per day and category"
 
 columns:
-  - name: event_id
-    type: string
-    comment: "UUID for the event"
-  - name: event_time
-    type: timestamp
-  - name: user_id
-    type: long
+  - name: activity_date
+    type: date
+    nullable: false
   - name: category
     type: string
+    nullable: false
+  - name: active_users
+    type: long
+  - name: revenue_eur
+    type: decimal(18, 2)
 
-# Iceberg specific partitioning logic
 partitioning:
-  - days(event_time)
-  - bucket(16, user_id)
-
-# Sorting / Clustering
-sort_order:
-  - event_time ASC
-
-properties:
-  write.format.default: "parquet"
-  history.expire.max-snapshot-age-ms: "432000000"
+  - activity_date

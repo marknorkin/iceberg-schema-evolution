@@ -1,29 +1,28 @@
 kind: Table
-database_name: prod_db
+database_name: silver_db
 table_name: user_events
 
 format: "iceberg"
-comment: "Raw user clickstream events"
+comment: "Cleaned user clickstream events"
 
 columns:
   - name: event_id
     type: string
-    comment: "UUID for the event"
+    nullable: false
   - name: event_time
     type: timestamp
+    nullable: false
   - name: user_id
     type: long
   - name: category
     type: string
+  - name: device
+    type: "struct<os: string, version: string>"
 
-# Iceberg specific partitioning logic
+# Iceberg partition transforms
 partitioning:
   - days(event_time)
   - bucket(16, user_id)
-
-# Sorting / Clustering
-sort_order:
-  - event_time ASC
 
 properties:
   write.format.default: "parquet"

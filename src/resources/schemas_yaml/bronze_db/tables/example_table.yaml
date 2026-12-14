@@ -1,6 +1,6 @@
 kind: Table
-database_name: prod_db
-table_name: user_events
+database_name: bronze_db
+table_name: raw_user_events
 
 format: "iceberg"
 comment: "Raw user clickstream events"
@@ -8,23 +8,19 @@ comment: "Raw user clickstream events"
 columns:
   - name: event_id
     type: string
+    nullable: false
     comment: "UUID for the event"
   - name: event_time
     type: timestamp
   - name: user_id
     type: long
-  - name: category
+  - name: payload
     type: string
+    comment: "The source's JSON body, unparsed"
 
-# Iceberg specific partitioning logic
+# Iceberg partition transforms
 partitioning:
   - days(event_time)
-  - bucket(16, user_id)
-
-# Sorting / Clustering
-sort_order:
-  - event_time ASC
 
 properties:
   write.format.default: "parquet"
-  history.expire.max-snapshot-age-ms: "432000000"

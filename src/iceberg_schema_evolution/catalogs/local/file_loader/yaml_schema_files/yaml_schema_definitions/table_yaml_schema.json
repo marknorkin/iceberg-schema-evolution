@@ -13,15 +13,20 @@
       "const": "Table"
     },
     "database_name": {
-      "type": "string"
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
     },
     "table_name": {
-      "type": "string"
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]+$"
     },
     "format": {
       "enum": [
         "iceberg"
       ]
+    },
+    "comment": {
+      "type": "string"
     },
     "columns": {
       "type": "array",
@@ -34,7 +39,8 @@
         ],
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_]+$"
           },
           "type": {
             "type": "string"

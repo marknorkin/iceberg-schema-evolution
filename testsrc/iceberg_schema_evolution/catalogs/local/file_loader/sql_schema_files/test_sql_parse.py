@@ -1,7 +1,10 @@
 import pytest
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
+    DisallowedDDLError,
     _split_namespace_properties,
+    check_column_type,
+    check_partition_field,
     extract_declared_properties,
     extract_iceberg_object_identifier,
 )
@@ -275,12 +278,14 @@ def test_extract_iceberg_object_identifier_invalid_sql():
     # given: Malformed SQL (CREATE without a target)
     sql = "CREATE;"
 
-    # then: Expect ValueError or sqlglot.errors.ParseError
-    # Note: simple "CREATE;" often parses as a Command, triggering your first check
-    with pytest.raises(ValueError) as excinfo:
+    # then: sqlglot falls back to an opaque Command, which is rejected
+    with pytest.raises(DisallowedDDLError, match="Unsupported CREATE syntax"):
         extract_iceberg_object_identifier(sql)
 
-    assert "Not a CREATE statement" in str(excinfo.value)
+
+def test_extract_iceberg_object_identifier_not_a_create_statement():
+    with pytest.raises(ValueError, match="Not a CREATE statement"):
+        extract_iceberg_object_identifier("DROP TABLE sales.orders")
 
 
 def test_extract_declared_properties_returns_tblproperties_only():
@@ -306,3 +311,143 @@ def test_extract_declared_properties_unquoted_keys_and_boolean_values():
 
     # then: they are read as the strings Spark stores
     assert extract_declared_properties(sql) == {"write.format.default": "orc", "a": "true", "b": "2"}
+
+
+def test_extract_declared_properties_concatenated_string_literals():
+    # given: Spark reads adjacent string literals as one string
+    sql = "CREATE TABLE sales.orders (id INT) USING iceberg TBLPROPERTIES ('a' 'b' = 'c' 'd')"
+
+    # then
+    assert extract_iceberg_object_identifier(sql).table == "orders"
+    assert extract_declared_properties(sql) == {"ab": "cd"}
+
+
+# --- Allow-list: schema files may only declare Iceberg databases and tables -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # every column shape: nested types, NOT NULL, comments with escaped quotes, quoted identifiers
+        """CREATE TABLE IF NOT EXISTS cat.`sales`.`orders` (
+               id BIGINT NOT NULL COMMENT 'it\\'s the key',
+               amount DECIMAL(10, 2),
+               device STRUCT<os: STRING NOT NULL COMMENT 'name', version: STRING>,
+               tags ARRAY<STRING>,
+               counts MAP<STRING, ARRAY<BIGINT>>,
+               `order date` DATE,
+               ts TIMESTAMP
+           ) USING iceberg
+           PARTITIONED BY (days(ts), bucket(16, id), truncate(4, tags), `order date`)
+           COMMENT 'All orders'
+           TBLPROPERTIES ('format-version' = '2', write.format.default = 'parquet', a = true, b = -1, c = 1.5);""",
+        # every partition transform Spark accepts
+        """CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) PARTITIONED BY
+           (years(ts), months(ts), days(ts), hours(ts), date_hour(ts), year(ts), month(ts), day(ts), hour(ts),
+            identity(id), bucket(4, id), truncate(2, s), id)""",
+        "CREATE TABLE sales.orders (id INT)",
+        "-- a leading comment\nCREATE TABLE sales.orders (id INT) /* a trailing one */;",
+    ],
+)
+def test_allow_list_accepts_declarative_table_ddl(sql):
+    assert extract_iceberg_object_identifier(sql).table in {"orders", "events"}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE DATABASE IF NOT EXISTS cat.sales COMMENT 'c' LOCATION 's3://b/sales.db' WITH DBPROPERTIES ('k'='v')",
+        "CREATE SCHEMA sales",
+    ],
+)
+def test_allow_list_accepts_declarative_namespace_ddl(sql):
+    assert extract_iceberg_object_identifier(sql).db == "sales"
+
+
+@pytest.mark.parametrize(
+    ("sql", "match"),
+    [
+        # a query, which Spark would run while creating the table
+        ("CREATE TABLE sales.t AS SELECT reflect('java.lang.System', 'getenv', 'X') AS x", "a query"),
+        ("CREATE TABLE sales.t USING iceberg AS SELECT 1 AS x", "a query"),
+        ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = 'v') AS SELECT 1", "a query"),
+        # other providers, and their options
+        # (older sqlglot versions cannot parse this OPTIONS syntax at all, which is rejected too)
+        ("CREATE TABLE sales.t USING jdbc OPTIONS (url 'jdbc:postgresql://h/db', dbtable 't')", "provider|parse"),
+        ("CREATE TABLE sales.t (id INT) USING parquet", "provider"),
+        ("CREATE TABLE sales.t (id INT) STORED AS PARQUET", "provider"),
+        ("CREATE TABLE sales.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS"),
+        # shapes that read other objects or are not a persistent Iceberg table
+        ("CREATE TABLE sales.t LIKE sales.other", "LIKE"),
+        ("CREATE TEMPORARY TABLE sales.t (id INT)", "TEMPORARY"),
+        ("CREATE OR REPLACE TABLE sales.t (id INT) USING iceberg", "CREATE OR REPLACE"),
+        ("CREATE TABLE sales.t (id INT) USING iceberg CLUSTERED BY (id) INTO 4 BUCKETS", "CLUSTERED BY"),
+        ("CREATE TABLE sales.t (id INT) ROW FORMAT DELIMITED", "ROW FORMAT"),
+        # expressions in column definitions
+        ("CREATE TABLE sales.t (id INT DEFAULT 1)", "column constraint"),
+        ("CREATE TABLE sales.t (id INT GENERATED ALWAYS AS (reflect('a', 'b')))", "column constraint"),
+        # function calls outside partition transforms, or transforms over something other than a column
+        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))", "partition field"),
+        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (bucket(4, reflect('a', 'b', id)))", "partition field"),
+        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (days('2024-01-01'))", "partition field"),
+        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (id INT)", "partition field"),
+        ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = reflect('a', 'b'))", "clause"),
+        ("CREATE TABLE sales.t (id INT) COMMENT concat('a', reflect('b', 'c'))", "clause"),
+        ("CREATE DATABASE sales LOCATION concat('s3://', reflect('b', 'c'))", "clause"),
+        ("CREATE DATABASE sales WITH DBPROPERTIES ('k' = reflect('a', 'b'))", "Invalid WITH DBPROPERTIES"),
+        # more than one statement, or something sqlglot can only read as an opaque command
+        ("CREATE TABLE sales.t (id INT); DROP TABLE sales.other", "exactly one statement"),
+        ("CREATE TABLE sales.t (ts TIMESTAMP) USING iceberg WRITE ORDERED BY (ts)", "Unsupported CREATE syntax"),
+        # other object types
+        ("CREATE FUNCTION f AS 'com.example.Udf'", "Unsupported object type"),
+        ("CREATE VIEW sales.v AS SELECT 1", "Unsupported object type"),
+        ("CREATE TEMPORARY VIEW v AS SELECT 1", "Unsupported object type"),
+    ],
+)
+def test_allow_list_rejects_non_declarative_ddl(sql, match):
+    with pytest.raises(DisallowedDDLError, match=match):
+        extract_iceberg_object_identifier(sql)
+
+
+@pytest.mark.parametrize(
+    "type_sql", ["int", "DECIMAL(10, 2)", "struct<a: int COMMENT 'x', b: array<string>>", "map<string, bigint>"]
+)
+def test_check_column_type_accepts_a_single_type(type_sql):
+    check_column_type(type_sql, "Table db.t, column c")
+
+
+@pytest.mark.parametrize(
+    "type_sql",
+    [
+        "int, other int",  # a second column
+        "int COMMENT 'x'",  # a constraint
+        "int NOT NULL",
+        "int) USING iceberg AS SELECT 1 --",  # closing the column list
+        "int) USING iceberg OPTIONS ('k' = 'v') --",
+        "int DEFAULT 1",
+        "",
+    ],
+)
+def test_check_column_type_rejects_anything_but_a_single_type(type_sql):
+    with pytest.raises(DisallowedDDLError, match=r"Table db\.t, column c: column type"):
+        check_column_type(type_sql, "Table db.t, column c")
+
+
+@pytest.mark.parametrize("field_sql", ["id", "days(ts)", "bucket(16, id)", "truncate(4, s)"])
+def test_check_partition_field_accepts_a_column_or_transform(field_sql):
+    check_partition_field(field_sql, "Table db.t")
+
+
+@pytest.mark.parametrize(
+    "field_sql",
+    [
+        "days(ts), id",
+        "id) COMMENT 'x' TBLPROPERTIES ('k' = 'v'",
+        "id) AS SELECT 1 --",
+        "reflect('java.lang.System', 'getenv', 'X')",
+        "",
+    ],
+)
+def test_check_partition_field_rejects_anything_else(field_sql):
+    with pytest.raises(DisallowedDDLError, match=r"Table db\.t: partition field"):
+        check_partition_field(field_sql, "Table db.t")

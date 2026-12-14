@@ -110,3 +110,17 @@ def test_load_schemas_records_declared_table_properties(tmp_path: Path):
 
     # then
     assert result.databases["sales"].tables[0].declared_properties == {"format-version": "1", "team": "x"}
+
+
+SAMPLE_SQL_SCHEMAS = Path(__file__).parents[6] / "src" / "resources" / "schemas_sql"
+
+
+def test_load_schemas_from_directory_sample_schemas():
+    # the samples shipped in src/resources pass the DDL allow-list
+    result = load_schemas_from_directory(str(SAMPLE_SQL_SCHEMAS))
+
+    assert {db: sorted(t.identifier.table for t in loaded.tables) for db, loaded in result.databases.items()} == {
+        "bronze_db": ["raw_events", "raw_orders"],
+        "silver_db": ["orders", "user_events"],
+        "gold_db": ["customer_revenue", "daily_active_users"],
+    }

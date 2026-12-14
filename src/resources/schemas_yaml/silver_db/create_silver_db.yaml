@@ -1,0 +1,5 @@
+kind: Database
+database_name: silver_db
+comment: "Cleaned and conformed data"
+properties:
+  team: data-platform

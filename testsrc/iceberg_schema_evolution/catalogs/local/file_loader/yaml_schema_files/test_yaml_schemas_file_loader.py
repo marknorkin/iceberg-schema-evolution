@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -6,6 +7,8 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_schemas_file_loader import (  # noqa: E501
     load_schemas_from_directory,
 )
+from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import convert
+from iceberg_schema_evolution.models import IcebergSupportedObjectType
 
 
 def test_load_schemas_happy_path(tmp_path):
@@ -164,3 +167,21 @@ def test_load_schemas_records_declared_table_properties(tmp_path):
 
     # then: values are normalised to strings, as Iceberg properties are
     assert result.databases["sales"].tables[0].declared_properties == {"format-version": "1", "team": "x"}
+
+
+SAMPLE_YAML_SCHEMAS = Path(__file__).parents[6] / "src" / "resources" / "schemas_yaml"
+
+
+def test_load_schemas_sample_schemas_load_and_convert():
+    # the samples shipped in src/resources validate, and render to SQL that passes the DDL allow-list
+    result = load_schemas_from_directory(str(SAMPLE_YAML_SCHEMAS))
+
+    assert {db: [t.identifier.table for t in loaded.tables] for db, loaded in result.databases.items()} == {
+        "bronze_db": ["raw_user_events"],
+        "silver_db": ["user_events"],
+        "gold_db": ["daily_active_users"],
+    }
+    for loaded in result.databases.values():
+        convert(loaded.file_info.file_content, IcebergSupportedObjectType.NAMESPACE)
+        for table in loaded.tables:
+            convert(table.file_info.file_content, IcebergSupportedObjectType.TABLE)

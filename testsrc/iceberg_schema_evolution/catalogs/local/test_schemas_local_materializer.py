@@ -119,3 +119,71 @@ def test_materialize_local_state_yaml_happy_path(spark_session, unique_db_name, 
     table_props = spark_session.sql(f"DESCRIBE TABLE EXTENDED {full_table_name}").collect()
     prop_found = any("custom_table_tag" in str(row) and "bar" in str(row) for row in table_props)
     assert prop_found, "Database property 'custom_table_tag' was not set correctly"
+
+
+def test_materialize_local_state_comments_with_apostrophes(
+    spark_session, unique_db_name, source_test_catalog_name, tmp_path
+):
+    """
+    Scenario: free-text values containing quotes and backslashes reach Spark intact, in both formats.
+    """
+    # given
+    full_db_name = f"{source_test_catalog_name}.{unique_db_name}"
+    input_dir = tmp_path / "inputs"
+    input_dir.mkdir()
+    (input_dir / "01_db.yaml").write_text(
+        f'kind: Database\ndatabase_name: {unique_db_name}\ncomment: "The team\'s database"\n'
+    )
+    (input_dir / "02_table.yaml").write_text(
+        f"""
+kind: Table
+database_name: {unique_db_name}
+table_name: customers
+format: iceberg
+comment: "customer's table"
+columns:
+  - name: id
+    type: bigint
+    comment: 'customer''s id, C:\\ids'
+"""
+    )
+    sql_table = f"CREATE TABLE {full_db_name}.orders (id BIGINT COMMENT 'order\\'s id') USING iceberg"
+    db_ident = IcebergIdentifier(source_test_catalog_name, unique_db_name, None, IcebergSupportedObjectType.NAMESPACE)
+    table_ident = IcebergIdentifier(
+        source_test_catalog_name, unique_db_name, "orders", IcebergSupportedObjectType.TABLE
+    )
+
+    # when
+    loaded_ddls = load_schemas_from_directory(str(input_dir))
+    materialize_local_state(spark_session, loaded_ddls, DDLsFileFormat.YAML)
+    materialize_local_state(
+        spark_session,
+        LoadedDDLs(
+            databases={
+                unique_db_name: LoadedDatabase(
+                    identifier=db_ident,
+                    file_info=FileInfo(
+                        file_path=Path("db.sql"), file_content=f"CREATE DATABASE IF NOT EXISTS {full_db_name}"
+                    ),
+                    tables=[
+                        LoadedTable(
+                            identifier=table_ident, file_info=FileInfo(file_path=Path("t.sql"), file_content=sql_table)
+                        )
+                    ],
+                )
+            }
+        ),
+        DDLsFileFormat.SQL,
+    )
+
+    # then
+    customers = spark_session.table(f"{full_db_name}.customers").schema
+    assert customers["id"].metadata.get("comment") == "customer's id, C:\\ids"
+    orders = spark_session.table(f"{full_db_name}.orders").schema
+    assert orders["id"].metadata.get("comment") == "order's id"
+    table_comment = [
+        r for r in spark_session.sql(f"DESCRIBE TABLE EXTENDED {full_db_name}.customers").collect() if r[0] == "Comment"
+    ]
+    assert table_comment and table_comment[0][1] == "customer's table"
+    db_rows = spark_session.sql(f"DESCRIBE DATABASE EXTENDED {full_db_name}").collect()
+    assert any(r[0] == "Comment" and r[1] == "The team's database" for r in db_rows)

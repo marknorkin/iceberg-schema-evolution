@@ -279,3 +279,33 @@ def test_validate_database_fails_on_reserved_properties(prop):
     # then
     with pytest.raises(ValueError, match=rf"Database sales: properties \['{prop}'\] are reserved"):
         validate_yaml_schema(yaml.safe_load(yaml_str))
+
+
+def _table_yaml(**overrides) -> dict:
+    return {
+        "kind": "Table",
+        "database_name": "marketing",
+        "table_name": "events",
+        "format": "iceberg",
+        "columns": [{"name": "id", "type": "int"}],
+    } | overrides
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _table_yaml(database_name="marketing; DROP"),
+        _table_yaml(database_name="Marketing"),
+        _table_yaml(table_name="events` AS SELECT 1 --"),
+        _table_yaml(table_name="my.events"),
+        _table_yaml(columns=[{"name": "id int, other", "type": "int"}]),
+        _table_yaml(columns=[{"name": "", "type": "int"}]),
+    ],
+)
+def test_validate_table_rejects_names_outside_the_identifier_pattern(content):
+    with pytest.raises(ValidationError, match="does not match"):
+        validate_yaml_schema(content)
+
+
+def test_validate_table_accepts_comment_and_mixed_case_names():
+    validate_yaml_schema(_table_yaml(table_name="Events_2024", comment="customer's events"))

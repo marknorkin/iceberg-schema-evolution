@@ -1,8 +1,11 @@
 import pytest
 import yaml
 
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import DisallowedDDLError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import (
     convert,
+    sql_identifier,
+    sql_string,
 )
 from iceberg_schema_evolution.models import IcebergSupportedObjectType
 
@@ -26,7 +29,7 @@ def test_convert_namespace_minimal():
     result = convert(yaml_content, IcebergSupportedObjectType.NAMESPACE)
 
     # then: It generates a simple CREATE DATABASE statement
-    expected = "CREATE DATABASE marketing_prod ;"
+    expected = "CREATE DATABASE `marketing_prod` ;"
     assert _normalize_sql(result) == _normalize_sql(expected)
 
 
@@ -37,7 +40,7 @@ def test_convert_namespace_full_options():
     comment: "Primary marketing data"
     location: "s3://my-datalake/marketing.db"
     properties:
-      owner: data_team
+      team: data_team
       cost_center: "1234"
     """
     yaml_content = yaml.safe_load(yaml_str)
@@ -48,11 +51,11 @@ def test_convert_namespace_full_options():
     # then: All clauses (COMMENT, LOCATION, DBPROPERTIES) are present
     expected = """
                CREATE
-               DATABASE marketing_prod
+               DATABASE `marketing_prod`
         COMMENT 'Primary marketing data'
         LOCATION 's3://my-datalake/marketing.db'
         WITH DBPROPERTIES (
-            'owner' = 'data_team',
+            'team' = 'data_team',
             'cost_center' = '1234'
         ) ; \
                """
@@ -75,7 +78,7 @@ def test_convert_table_minimal():
     result = convert(yaml_content, IcebergSupportedObjectType.TABLE)
 
     # then
-    expected = "CREATE TABLE marketing.clicks ( id int ) USING iceberg ;"
+    expected = "CREATE TABLE `marketing`.`clicks` ( `id` int ) USING iceberg ;"
     assert _normalize_sql(result) == _normalize_sql(expected)
 
 
@@ -103,12 +106,12 @@ def test_convert_table_complex_columns():
     result = convert(yaml_content, IcebergSupportedObjectType.TABLE)
 
     # then: Verify NOT NULL and COMMENT placement
-    expected_cols = "( user_id bigint NOT NULL COMMENT 'PK', email string, age int COMMENT 'User age' )"
+    expected_cols = "( `user_id` bigint NOT NULL COMMENT 'PK', `email` string, `age` int COMMENT 'User age' )"
     assert _normalize_sql(expected_cols) in _normalize_sql(result)
 
 
-def test_convert_table_partitioning_and_sorting():
-    # given: Table with partitioning and sort order lists
+def test_convert_table_partitioning():
+    # given: Table with partition transforms
     yaml_str = """
     database_name: marketing
     table_name: events
@@ -121,19 +124,31 @@ def test_convert_table_partitioning_and_sorting():
     partitioning:
       - days(ts)
       - bucket(16, id)
-    sort_order:
-      - ts DESC
-      - id ASC
     """
     yaml_content = yaml.safe_load(yaml_str)
 
     # when
     result = convert(yaml_content, IcebergSupportedObjectType.TABLE)
 
-    # then: Clauses are generated correctly
-    normalized_result = _normalize_sql(result)
-    assert "PARTITIONED BY ( days(ts), bucket(16, id) )" in normalized_result
-    assert "WRITE ORDERED BY ( ts DESC, id ASC )" in normalized_result
+    # then
+    assert "PARTITIONED BY ( days(ts), bucket(16, id) )" in _normalize_sql(result)
+
+
+def test_convert_table_sort_order_is_rejected():
+    # given: Spark's CREATE TABLE has no WRITE ORDERED BY clause, so a sort order cannot be rendered
+    yaml_content = yaml.safe_load(
+        """
+    database_name: marketing
+    table_name: events
+    format: iceberg
+    columns: [{name: ts, type: timestamp}]
+    sort_order: [ts DESC]
+    """
+    )
+
+    # then
+    with pytest.raises(DisallowedDDLError, match=r"Table marketing\.events: 'sort_order' is not supported"):
+        convert(yaml_content, IcebergSupportedObjectType.TABLE)
 
 
 def test_convert_table_properties_and_comment():
@@ -175,3 +190,93 @@ def test_convert_unsupported_type():
         convert(yaml_content, "UNKNOWN_TYPE")
 
     assert "Unsupported object type" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("plain", "'plain'"), ("customer's id", r"'customer\'s id'"), ("a\\b", r"'a\\b'"), (r"\'", r"'\\\''"), (5, "'5'")],
+)
+def test_sql_string_escapes_quotes_and_backslashes(value, expected):
+    assert sql_string(value) == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [("events", "`events`"), ("a`b", "`a``b`")])
+def test_sql_identifier_backtick_quotes(value, expected):
+    assert sql_identifier(value) == expected
+
+
+def test_convert_table_comment_with_apostrophe_and_backslash():
+    # given: free text that used to break out of the string literal
+    yaml_content = {
+        "database_name": "marketing",
+        "table_name": "customers",
+        "comment": "customer's table",
+        "columns": [{"name": "id", "type": "bigint", "comment": "customer's id, C:\\ids\\"}],
+        "properties": {"note": "it's here"},
+    }
+
+    # when
+    result = convert(yaml_content, IcebergSupportedObjectType.TABLE)
+
+    # then: each value stays inside its own literal
+    normalized = _normalize_sql(result)
+    assert r"`id` bigint COMMENT 'customer\'s id, C:\\ids\\'" in normalized
+    assert r"COMMENT 'customer\'s table'" in normalized
+    assert r"'note' = 'it\'s here'" in normalized
+
+
+def test_convert_namespace_comment_with_apostrophe():
+    result = convert(
+        {"database_name": "marketing", "comment": "Marketing's data", "location": "s3://b/it's"},
+        IcebergSupportedObjectType.NAMESPACE,
+    )
+    assert r"COMMENT 'Marketing\'s data' LOCATION 's3://b/it\'s'" in _normalize_sql(result)
+
+
+def _table(**overrides) -> dict:
+    return {
+        "database_name": "marketing",
+        "table_name": "events",
+        "columns": [{"name": "id", "type": "int"}],
+    } | overrides
+
+
+@pytest.mark.parametrize(
+    ("yaml_content", "match"),
+    [
+        # a column type is one data type, nothing more
+        (_table(columns=[{"name": "id", "type": "int) USING iceberg AS SELECT 1 --"}]), "column type"),
+        (_table(columns=[{"name": "id", "type": "int, other int"}]), "column type"),
+        (_table(columns=[{"name": "id", "type": "int) USING jdbc OPTIONS (url 'x') --"}]), "column type"),
+        # a partition entry is one column or transform
+        (_table(partitioning=["id) AS SELECT 1 --"]), "partition field"),
+        (_table(partitioning=["java_method('java.lang.System', 'getenv', 'X')"]), "partition field"),
+        (_table(partitioning=["id) TBLPROPERTIES ('k' = 'v'"]), "partition field"),
+    ],
+)
+def test_convert_table_rejects_injected_sql(yaml_content, match):
+    with pytest.raises(DisallowedDDLError, match=match):
+        convert(yaml_content, IcebergSupportedObjectType.TABLE)
+
+
+@pytest.mark.parametrize(
+    "yaml_content",
+    [
+        # quoted values cannot leave their literal or identifier, so these declare odd but inert names and comments
+        _table(table_name="events` AS SELECT 1 --"),
+        _table(comment="x' AS SELECT 1 --"),
+        _table(columns=[{"name": "id` int) AS SELECT 1 --", "type": "int"}]),
+        _table(properties={"k": "v') AS SELECT 1 --"}),
+    ],
+)
+def test_convert_table_quotes_values_that_look_like_sql(yaml_content):
+    result = convert(yaml_content, IcebergSupportedObjectType.TABLE)
+    assert "AS SELECT 1 --" in result  # still there, but only inside a literal or identifier
+
+
+def test_convert_namespace_quotes_values_that_look_like_sql():
+    result = convert(
+        {"database_name": "marketing", "comment": "x' LOCATION 'y", "properties": {"k') AS SELECT 1 --": "v"}},
+        IcebergSupportedObjectType.NAMESPACE,
+    )
+    assert "LOCATION" not in _normalize_sql(result).replace(r"x\' LOCATION \'y", "")

@@ -12,14 +12,26 @@ from iceberg_schema_evolution.models import (
 )
 
 
+class DisallowedDDLError(ValueError):
+    """A schema file declares something other than a plain Iceberg database or table."""
+
+
 def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
     """
     Parses SQL and returns IcebergIdentifier(catalog_name, schema_name, table_name).
+
+    The statement is also checked against an allow-list (see `_check_table_ddl` / `_check_namespace_ddl`): schema
+    files are executed by a local Spark session, so they may only declare objects, never run anything.
     """
     sql_without_db_properties, db_properties = _split_namespace_properties(ddl_sql)
-    parsed = sqlglot.parse_one(sql_without_db_properties, read="spark")
+    parsed = _parse_single_statement(sql_without_db_properties, ddl_sql)
 
     if not isinstance(parsed, exp.Create):
+        if isinstance(parsed, exp.Command) and parsed.name.upper() == "CREATE":
+            raise DisallowedDDLError(
+                f"Unsupported CREATE syntax: only plain CREATE DATABASE/SCHEMA and CREATE TABLE statements are "
+                f"allowed:\n {ddl_sql}"
+            )
         raise ValueError(f"Not a CREATE statement, but {type(parsed)}: {ddl_sql}")
 
     # Unwraps the Schema to get the Table if columns are present, otherwise keeps parsed.this
@@ -33,6 +45,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             catalog_name = name_parts[-2] if len(name_parts) > 1 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, None, IcebergSupportedObjectType.NAMESPACE)
             _reject_catalog_managed_namespace_properties(db_properties, identifier)
+            _check_namespace_ddl(parsed, identifier)
             return identifier
         case "TABLE":
             table_name = name_parts[-1]
@@ -40,10 +53,11 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             catalog_name = name_parts[-3] if len(name_parts) > 2 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, table_name, IcebergSupportedObjectType.TABLE)
             _reject_catalog_managed_table_clauses(parsed, identifier)
+            _check_table_ddl(parsed, identifier)
             return identifier
         # Fallback for things that aren't supported (Index, Role, Sequence etc)
         case _:
-            raise ValueError(f"Unsupported object type: {parsed.kind} in DDL:\n {ddl_sql}")
+            raise DisallowedDDLError(f"Unsupported object type: {parsed.kind} in DDL:\n {ddl_sql}")
 
 
 # Spark's CREATE DATABASE accepts both spellings of the property clause.
@@ -99,6 +113,10 @@ def _parse_property_list(properties_sql: str, clause: str, ddl_sql: str) -> dict
         parsed = sqlglot.parse_one(f"CREATE TABLE _ TBLPROPERTIES {properties_sql}", read="spark")
     except ParseError as e:
         raise ValueError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}") from e
+    properties = parsed.args.get("properties")
+    entries = properties.expressions if properties else []
+    if not entries or not all(type(p) is exp.Property and _is_property_entry(p) for p in entries):
+        raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}")
     return _key_value_properties(parsed)
 
 
@@ -152,4 +170,252 @@ def _property_text(node: exp.Expression) -> str:
         return ".".join(part.name for part in node.flatten())
     if isinstance(node, exp.Boolean):
         return "true" if node.this else "false"
+    if isinstance(node, exp.Concat):
+        return "".join(_property_text(part) for part in node.expressions)
     return node.name
+
+
+# --- Allow-list -----------------------------------------------------------------------------------------------------
+#
+# Every DDL is executed by the local Spark session before anything is planned, and Spark will happily run a query
+# (CREATE TABLE ... AS SELECT), read another table (LIKE) or open a connection (USING <provider> OPTIONS (...)) on the
+# way. Schema files are a desired state, not a script: only the declarative subset below is accepted, node by node,
+# and anything sqlglot cannot place in it is rejected rather than passed through.
+
+# Create args that may be set. Everything else (AS <query>, OR REPLACE, CLONE, ...) is rejected.
+_ALLOWED_CREATE_ARGS = frozenset({"this", "kind", "exists", "properties"})
+_ALLOWED_TABLE_ARGS = frozenset({"this", "db", "catalog"})
+
+# Iceberg partition transforms accepted by Spark's PARTITIONED BY, by name (sqlglot parses most as exp.Anonymous).
+_PARTITION_TRANSFORMS = frozenset(
+    {"identity", "bucket", "truncate", "years", "months", "days", "hours", "date_hour", "year", "month", "day", "hour"}
+)
+# Transforms sqlglot recognizes as typed nodes instead of exp.Anonymous.
+_PARTITION_TRANSFORM_NODES = (
+    exp.PartitionedByBucket,
+    exp.PartitionByTruncate,
+    exp.Year,
+    exp.Month,
+    exp.Day,
+    exp.Hour,
+)
+# What a transform's arguments may be made of: a column reference and integer parameters (bucket count, width).
+# TsOrDsToDate is how sqlglot represents the column inside year()/month()/day().
+_PARTITION_ARGUMENT_NODES = (exp.Column, exp.Identifier, exp.TsOrDsToDate, exp.Literal)
+
+
+def _parse_single_statement(sql: str, ddl_sql: str) -> exp.Expression:
+    try:
+        statements = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
+    except ParseError as e:
+        # What cannot be parsed cannot be checked, so it is not passed on to Spark either.
+        raise DisallowedDDLError(f"Could not parse DDL: {e}\n {ddl_sql}") from e
+    if len(statements) != 1:
+        raise DisallowedDDLError(
+            f"Expected exactly one statement per schema file, found {len(statements)}:\n {ddl_sql}"
+        )
+    return statements[0]
+
+
+def _disallowed(identifier: IcebergIdentifier, what: str) -> DisallowedDDLError:
+    kind = "Database" if identifier.type is IcebergSupportedObjectType.NAMESPACE else "Table"
+    return DisallowedDDLError(
+        f"{kind} {identifier.fully_qualified_name}: {what} is not allowed. Schema files may only declare Iceberg "
+        f"databases and tables (columns, PARTITIONED BY transforms, COMMENT, LOCATION on databases, and "
+        f"TBLPROPERTIES/DBPROPERTIES with literal values)."
+    )
+
+
+def _snippet(node: exp.Expression) -> str:
+    text = node.sql(dialect="spark")
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def _check_create_args(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
+    if parsed.args.get("expression") is not None or parsed.find(exp.Query):
+        raise _disallowed(identifier, "a query (AS SELECT ...)")
+    if parsed.args.get("replace"):
+        raise _disallowed(identifier, "CREATE OR REPLACE")
+    extra = sorted(k for k, v in parsed.args.items() if v and k not in _ALLOWED_CREATE_ARGS)
+    if extra:
+        raise _disallowed(identifier, f"the clause(s) {extra}")
+
+
+def _check_object_name(table: exp.Expression, identifier: IcebergIdentifier) -> None:
+    if not isinstance(table, exp.Table):
+        raise _disallowed(identifier, f"the object name {_snippet(table)!r}")
+    set_args = {k for k, v in table.args.items() if v}
+    if not set_args <= _ALLOWED_TABLE_ARGS or not all(isinstance(table.args[k], exp.Identifier) for k in set_args):
+        raise _disallowed(identifier, f"the object name {_snippet(table)!r}")
+
+
+def _properties(parsed: exp.Create) -> list[exp.Expression]:
+    properties = parsed.args.get("properties")
+    return list(properties.expressions) if properties else []
+
+
+def _is_string_literal(node: exp.Expression | None) -> bool:
+    """A string literal; Spark (and sqlglot) read adjacent ones, such as 'it''s', as one concatenated string."""
+    if isinstance(node, exp.Concat):
+        return bool(node.expressions) and all(_is_string_literal(e) for e in node.expressions)
+    return isinstance(node, exp.Literal) and node.is_string
+
+
+def _is_property_entry(prop: exp.Property) -> bool:
+    """A 'key' = value entry: a quoted or dotted key, and a string, number or boolean value."""
+    key, value = prop.this, prop.args.get("value")
+    if isinstance(value, exp.Neg):
+        value = value.this if isinstance(value.this, exp.Literal) and not value.this.is_string else None
+    key_ok = (
+        _is_string_literal(key)
+        or isinstance(key, exp.Var | exp.Identifier)
+        or (isinstance(key, exp.Dot) and all(isinstance(p, exp.Identifier | exp.Var) for p in key.flatten()))
+    )
+    return key_ok and (_is_string_literal(value) or isinstance(value, exp.Literal | exp.Boolean))
+
+
+def _check_namespace_ddl(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
+    _check_create_args(parsed, identifier)
+    _check_object_name(parsed.this, identifier)
+    for prop in _properties(parsed):
+        if isinstance(prop, exp.SchemaCommentProperty | exp.LocationProperty) and _is_string_literal(prop.this):
+            continue
+        raise _disallowed(identifier, f"the clause {_snippet(prop)!r}")
+
+
+def _check_table_ddl(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
+    _check_create_args(parsed, identifier)
+
+    target = parsed.this
+    if isinstance(target, exp.Schema):
+        for column in target.expressions:
+            _check_column(column, identifier)
+        target = target.this
+    _check_object_name(target, identifier)
+
+    for prop in _properties(parsed):
+        _check_table_property(prop, identifier)
+
+
+def _check_column(column: exp.Expression, identifier: IcebergIdentifier) -> None:
+    """A column (or struct field): a name, a data type, and optionally NOT NULL and a COMMENT."""
+    if not isinstance(column, exp.ColumnDef) or not isinstance(column.this, exp.Identifier):
+        raise _disallowed(identifier, f"the column definition {_snippet(column)!r}")
+    if not isinstance(column.args.get("kind"), exp.DataType):
+        raise _disallowed(identifier, f"the column definition {_snippet(column)!r} (no data type)")
+    extra = sorted(k for k, v in column.args.items() if v and k not in {"this", "kind", "constraints"})
+    if extra:
+        raise _disallowed(identifier, f"the column definition {_snippet(column)!r}")
+
+    for constraint in column.args.get("constraints") or []:
+        kind = constraint.args.get("kind") if isinstance(constraint, exp.ColumnConstraint) else None
+        if isinstance(kind, exp.NotNullColumnConstraint) and not kind.args.get("allow_null"):
+            continue
+        if isinstance(kind, exp.CommentColumnConstraint) and _is_string_literal(kind.this):
+            continue
+        raise _disallowed(identifier, f"the column constraint {_snippet(constraint)!r}")
+
+    _check_data_type(column.args["kind"], identifier)
+
+
+def _check_data_type(data_type: exp.DataType, identifier: IcebergIdentifier) -> None:
+    for child in data_type.iter_expressions():
+        if isinstance(child, exp.ColumnDef):  # STRUCT<name: type ...>
+            _check_column(child, identifier)
+        elif isinstance(child, exp.DataType):  # ARRAY<type>, MAP<type, type>
+            _check_data_type(child, identifier)
+        elif isinstance(child, exp.DataTypeParam) and isinstance(child.this, exp.Literal) and not child.this.is_string:
+            continue  # DECIMAL(10, 2)
+        else:
+            raise _disallowed(identifier, f"the data type {_snippet(data_type)!r}")
+
+
+def _check_table_property(prop: exp.Expression, identifier: IcebergIdentifier) -> None:
+    if isinstance(prop, exp.FileFormatProperty):
+        provider = prop.this
+        if (
+            not prop.args.get("hive_format")
+            and isinstance(provider, exp.Var | exp.Identifier)
+            and provider.name.lower() == "iceberg"
+        ):
+            return
+        raise _disallowed(identifier, f"the provider {_snippet(prop)!r} (only USING iceberg, or no USING clause)")
+    if isinstance(prop, exp.SchemaCommentProperty) and _is_string_literal(prop.this):
+        return
+    if type(prop) is exp.Property and _is_property_entry(prop):
+        return
+    if isinstance(prop, exp.PartitionedByProperty) and isinstance(prop.this, exp.Schema):
+        for field in prop.this.expressions:
+            _check_partition_field(field, identifier)
+        return
+    raise _disallowed(identifier, f"the clause {_snippet(prop)!r}")
+
+
+def _check_partition_field(field: exp.Expression, identifier: IcebergIdentifier) -> None:
+    """A column, or an Iceberg transform of a column such as days(ts) or bucket(16, id)."""
+    if isinstance(field, exp.Identifier) or (isinstance(field, exp.Column) and isinstance(field.this, exp.Identifier)):
+        return
+    is_transform = isinstance(field, _PARTITION_TRANSFORM_NODES) or (
+        isinstance(field, exp.Anonymous) and field.name.lower() in _PARTITION_TRANSFORMS
+    )
+    arguments = list(field.iter_expressions()) if is_transform else []
+    if (
+        is_transform
+        and any(isinstance(a, exp.Column) for a in field.walk())
+        and all(
+            isinstance(a, _PARTITION_ARGUMENT_NODES) and not (isinstance(a, exp.Literal) and a.is_string)
+            for argument in arguments
+            for a in argument.walk()
+        )
+    ):
+        return
+    raise _disallowed(identifier, f"the partition field {_snippet(field)!r}")
+
+
+# --- Fragments ------------------------------------------------------------------------------------------------------
+# The YAML format takes a column's type and a partition field as free SQL text. Each fragment is checked in a probe
+# statement of its own, so it cannot close the clause it is rendered into and open another one.
+
+_PROBE_IDENTIFIER = IcebergIdentifier(None, "yaml", "fragment", IcebergSupportedObjectType.TABLE)
+
+
+def check_column_type(type_sql: str, context: str) -> None:
+    """Raises DisallowedDDLError unless `type_sql` is exactly one data type, such as decimal(10, 2) or array<string>."""
+    parsed = _parse_fragment(f"CREATE TABLE _probe (_c {type_sql})", context, f"column type {type_sql!r}")
+    columns = parsed.this.expressions if isinstance(parsed.this, exp.Schema) else []
+    if (
+        len(columns) != 1
+        or not isinstance(columns[0], exp.ColumnDef)
+        or columns[0].args.get("constraints")
+        or parsed.args.get("properties")
+    ):
+        raise DisallowedDDLError(f"{context}: column type {type_sql!r} is not a single data type.")
+    _check_fragment(lambda: _check_table_ddl(parsed, _PROBE_IDENTIFIER), context, f"column type {type_sql!r}")
+
+
+def check_partition_field(field_sql: str, context: str) -> None:
+    """Raises DisallowedDDLError unless `field_sql` is one column or Iceberg transform, such as days(ts)."""
+    what = f"partition field {field_sql!r}"
+    parsed = _parse_fragment(f"CREATE TABLE _probe (_c INT) PARTITIONED BY ({field_sql})", context, what)
+    partitions = [p for p in _properties(parsed) if isinstance(p, exp.PartitionedByProperty)]
+    fields = partitions[0].this.expressions if partitions and isinstance(partitions[0].this, exp.Schema) else []
+    if len(_properties(parsed)) != 1 or len(fields) != 1:
+        raise DisallowedDDLError(f"{context}: {what} is not a single column or partition transform.")
+    _check_fragment(lambda: _check_table_ddl(parsed, _PROBE_IDENTIFIER), context, what)
+
+
+def _parse_fragment(probe_sql: str, context: str, what: str) -> exp.Create:
+    try:
+        parsed = _parse_single_statement(probe_sql, probe_sql)
+    except ValueError as e:
+        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from e
+    if not isinstance(parsed, exp.Create):
+        raise DisallowedDDLError(f"{context}: {what} could not be parsed.")
+    return parsed
+
+
+def _check_fragment(check, context: str, what: str) -> None:
+    try:
+        check()
+    except DisallowedDDLError as e:
+        raise DisallowedDDLError(f"{context}: {what} is not allowed.") from e

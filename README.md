@@ -9,6 +9,7 @@ A declarative schema evolution tool for Apache Iceberg tables. This utility auto
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
+* **Declarations only:** Schema files may only declare Iceberg databases and tables. Each statement must be a single `CREATE DATABASE`/`CREATE SCHEMA` or `CREATE TABLE` (provider `iceberg` or none). Queries (`AS SELECT`), `LIKE`, `OPTIONS`, `TEMPORARY`, column defaults and function calls other than partition transforms are rejected before Spark runs anything. YAML values are quoted and escaped, and the generated SQL goes through the same check.
 * **Transactional Execution:** Leverages the PyIceberg library to apply schema updates directly to the target catalog using native, ACID-compliant transactions.
 
 ## 🛠️ Supported Operations
@@ -31,7 +32,7 @@ The tool calculates the difference between your local definitions and the target
 | **Partitioning**| ✅ | ✅ | — | Partition specs can be evolved (e.g., changing from `days` to `months`).                      |
 | **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. |
 | **Format version** | ✅ | ✅ | — | Diffed **only when declared** (`'format-version'` in `TBLPROPERTIES` / YAML `properties`). Upgrades require `--allow-format-upgrade`; downgrades fail. Max v2 (PyIceberg). |
-| **Sort Order** | ✅ | ❌ | — | **Create only.** Evolution of sort order is not yet supported.                                |
+| **Sort Order** | ❌ | ❌ | — | Not declarable: Spark's `CREATE TABLE` has no sort-order clause, so the YAML `sort_order` key is rejected. |
 | **Location** | ❌ | ❌ | — | Table-level `LOCATION` and the reserved `location`/`owner` properties are rejected at load time. Tables are created under their database's location: set `LOCATION` on the database instead. |
 
 ## 🛡️ Safety & Data Protection
