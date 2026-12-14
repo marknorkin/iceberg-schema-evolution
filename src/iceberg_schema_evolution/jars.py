@@ -5,8 +5,11 @@ Used to pre-bake jars into the Docker image and to prepare a jars directory for 
 installs. Point SCHEMA_EVOLUTION_JARS_DIR at the result and Spark won't resolve anything over
 the network.
 
-    python -m iceberg_schema_evolution.jars fetch --dest ./jars [--repo URL]
-    python -m iceberg_schema_evolution.jars list
+    python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]
+    python -m iceberg_schema_evolution.jars list [--spark-line 3.5]
+
+Each supported Spark line has its own Iceberg runtime jar. `fetch` defaults to the line of the installed
+pyspark; `list` defaults to every line.
 
 The repository defaults to $MAVEN_REPO_URL, then Maven Central. Any mirror that serves the
 standard Maven layout works (Nexus, Artifactory, CodeArtifact, ...). Credentials may be
@@ -27,7 +30,14 @@ import urllib.request
 from collections.abc import Iterable
 from pathlib import Path
 
-from iceberg_schema_evolution.catalogs.local.config import CONFIG, MavenJar
+from iceberg_schema_evolution.catalogs.local.config import (
+    CONFIG,
+    SPARK_LINES,
+    MavenJar,
+    UnsupportedSparkError,
+    find_spark_line,
+    select_spark_line,
+)
 
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2"
 MAVEN_REPO_URL_ENV = "MAVEN_REPO_URL"
@@ -118,11 +128,33 @@ def verify_jar(path: Path, jar: MavenJar) -> None:
         raise JarError(f"sha256 mismatch for {jar.file_name}: expected {jar.sha256}, got {actual}")
 
 
-def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar] = CONFIG.spark.JARS) -> list[Path]:
+def all_jars() -> list[MavenJar]:
+    """The jars of every supported Spark line, without duplicates (sqlite-jdbc is shared)."""
+    return list(dict.fromkeys(jar for line in SPARK_LINES for jar in line.jars))
+
+
+def jars_for_line(spark_line: str | None) -> tuple[MavenJar, ...]:
+    """Jars of the given Spark line ("3.5"), or of the installed pyspark's line when None."""
+    if spark_line is None:
+        try:
+            return select_spark_line().jars
+        except UnsupportedSparkError as e:
+            raise JarError(f"{e} Pass --spark-line to choose a line explicitly.") from e
+    line = find_spark_line(spark_line)
+    if line is None:
+        raise JarError(
+            f"Unsupported Spark line {spark_line}; supported: {', '.join(line.spark for line in SPARK_LINES)}"
+        )
+    return line.jars
+
+
+def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar] | None = None) -> list[Path]:
     """
     Download each jar into dest and verify its sha256. Jars already present with the right
-    checksum are skipped, so the call is idempotent.
+    checksum are skipped, so the call is idempotent. jars defaults to the installed pyspark's line.
     """
+    if jars is None:
+        jars = jars_for_line(None)
     base = resolve_repo_url(repo_url)
     if urllib.parse.urlsplit(base).scheme not in ("http", "https", "file"):
         raise JarError(f"Unsupported repository URL scheme: {redact_url(base)}")
@@ -160,14 +192,18 @@ def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar]
     return fetched
 
 
-def resolve_local_jars(jars_dir: Path, jars: Iterable[MavenJar] = CONFIG.spark.JARS) -> list[Path]:
-    """Return the manifest jars in jars_dir. Raises if any is missing, so Spark never falls back silently."""
+def resolve_local_jars(jars_dir: Path, jars: Iterable[MavenJar]) -> list[Path]:
+    """
+    Return the given jars (one Spark line's) from jars_dir. The dir may hold jars of other lines too.
+    Raises if any is missing, so Spark never falls back silently.
+    """
     paths = [jars_dir / jar.file_name for jar in jars]
     missing = [p.name for p in paths if not p.is_file()]
     if missing:
         raise JarError(
             f"{CONFIG.spark.JARS_DIR_ENV}={jars_dir} is missing: {', '.join(missing)}. "
-            "Run `python -m iceberg_schema_evolution.jars fetch --dest <dir>` to populate it."
+            "Run `python -m iceberg_schema_evolution.jars fetch --dest <dir>` with the pyspark you run "
+            "(or --spark-line X.Y) to populate it."
         )
     return paths
 
@@ -185,18 +221,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=None,
         help=f"Maven repository base URL (default: ${MAVEN_REPO_URL_ENV}, then {MAVEN_CENTRAL_URL})",
     )
-    sub.add_parser("list", help="Print the pinned jars as '<sha256>  <file name>' (SHA256SUMS format)")
+    lines = ", ".join(line.spark for line in SPARK_LINES)
+    fetch.add_argument("--spark-line", default=None, help=f"Spark line ({lines}). Default: the installed pyspark's")
+    list_cmd = sub.add_parser("list", help="Print the pinned jars as '<sha256>  <file name>' (SHA256SUMS format)")
+    list_cmd.add_argument("--spark-line", default=None, help=f"Spark line ({lines}). Default: every line")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    if args.command == "list":
-        for jar in CONFIG.spark.JARS:
-            print(f"{jar.sha256}  {jar.file_name}")
-        return 0
     try:
-        fetch_jars(args.dest, args.repo)
+        if args.command == "list":
+            for jar in all_jars() if args.spark_line is None else jars_for_line(args.spark_line):
+                print(f"{jar.sha256}  {jar.file_name}")
+            return 0
+        fetch_jars(args.dest, args.repo, jars_for_line(args.spark_line))
     except JarError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1

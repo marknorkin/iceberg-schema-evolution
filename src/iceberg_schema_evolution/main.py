@@ -15,6 +15,7 @@ from iceberg_schema_evolution.catalogs.target.target_catalog import (
     load_target_catalog,
 )
 from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args
+from iceberg_schema_evolution.compat import installed_stack
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
 from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
@@ -41,6 +42,8 @@ def main(argv: list[str] = None):
     setup_logging(args.log_level)
     console = shared_console
     logger.info(f"Starting tool with log level: {args.log_level}")
+    stack = installed_stack()
+    logger.info(stack.summary)
 
     console.print("[bold magenta]🚀 Iceberg Schema Evolution Tool[/bold magenta]")
     console.print(
@@ -51,6 +54,8 @@ def main(argv: list[str] = None):
         console.print("[bold red]⚠️  WARNING: DROP Operations are ENABLED[/bold red]")
     if getattr(args, "allow_format_upgrade", False):
         console.print("[bold red]⚠️  WARNING: Table FORMAT UPGRADES are ENABLED[/bold red]")
+    for warning in stack.warnings:
+        console.print(f"[yellow]⚠️  {warning}[/yellow]")
 
     try:
         run_schema_evolution_pipeline(args, console, args.allow_drops)
@@ -82,7 +87,9 @@ def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
         console.print("   [green]✓ Local staging & Target connection ready.[/green]\n")
 
         console.print("[bold]3. Calculating Evolution Plans...[/bold]")
-        plans = build_evolution_plans(loaded_ddls, local_catalog, target_catalog)
+        plans = build_evolution_plans(
+            loaded_ddls, local_catalog, target_catalog, getattr(args, "max_format_version", None)
+        )
         console.print(f"   Generated {len(plans)} execution plans.\n")
 
         _report_changes(console, plans)

@@ -37,7 +37,8 @@ permissions:
   contents: read
 
 env:
-  # Pin an exact version. The image already contains Java and the Spark jars.
+  # Pin an exact version. The image already contains Java and the Spark jars. To validate DDL with the Spark
+  # line your platform runs, use its variant, e.g. X.Y.Z-spark3.5 (see docs/versioning.md in the tool's repo).
   IMAGE: ghcr.io/OWNER/REPO:X.Y.Z
   SCHEMAS_PATH: schemas # directory with your .sql / .yaml schema files
   DDL_FORMAT: yaml

@@ -13,6 +13,12 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        help="Show the tool version, the installed Python/PySpark/PyIceberg stack and whether it is supported.",
+    )
+
     # --- Core Options ---
     parser.add_argument(
         "--schemas-dir",
@@ -67,6 +73,16 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--max-format-version",
+        type=int,
+        choices=[1, 2, 3],
+        default=None,
+        help="Highest table format version the engines reading the target support. Planning fails if a table "
+        "would be created or upgraded beyond it (a table whose files don't declare 'format-version' is created "
+        "with the engine default, v2). Default: no limit beyond what PyIceberg can write.",
+    )
+
+    parser.add_argument(
         "--spark-conf",
         action="append",
         default=[],
@@ -116,6 +132,19 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
         _validate_jdbc_args(args, parser)
 
     return args
+
+
+class _VersionAction(argparse.Action):
+    """Like action="version", but builds the report only when asked (it inspects the installed packages)."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from iceberg_schema_evolution.compat import describe_installed
+
+        print(describe_installed())  # stdout, like argparse's own version action
+        parser.exit()
 
 
 def _parse_spark_conf(value: str) -> tuple[str, str]:

@@ -13,16 +13,23 @@
 #   jars  the Spark jars (*.jar)   fallback: fetched and sha256-verified by
 #                                  `python -m iceberg_schema_evolution.jars`
 #
+# One image per supported Spark line (docs/versioning.md): SPARK_LINE picks the
+# pyspark extra from uv.lock and the matching Iceberg runtime jar. Release CI
+# passes PYTHON_IMAGE too: the newest Python tested for that line.
+#
 # ── Build ──────────────────────────────────────────────────────────────────
 #
 #   # From source (contributors, forks): needs PyPI + Maven Central or mirrors
-#   docker build -t schema-evolution:local .
+#   docker build -t schema-evolution:local .                          # default Spark line
+#   docker build --build-arg SPARK_LINE=3.5 \
+#     --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
 #
 #   # Release CI: reuse the exact wheel published to PyPI and the jars fetched once
 #   docker buildx build \
 #     --build-context dist=./dist \
-#     --build-context jars=./jars \
-#     -t ghcr.io/<owner>/<image>:X.Y.Z .
+#     --build-context jars=./jars/spark3.5 \
+#     --build-arg SPARK_LINE=3.5 \
+#     -t ghcr.io/<owner>/<image>:X.Y.Z-spark3.5 .
 #
 #   # A published version, or jars your security team has vetted
 #   pip download iceberg-schema-evolution==X.Y.Z --no-deps -d ./dist
@@ -60,9 +67,12 @@
 ###############################################################################
 
 # Base images are ARGs so that enterprises can point them at a registry mirror.
-ARG PYTHON_IMAGE=python:3.11-slim-bookworm
+# PYTHON_IMAGE: the newest Python tested for the Spark line (compat images): 3.5 -> 3.11, 4.0 -> 3.13, 4.1 -> 3.14.
+ARG PYTHON_IMAGE=python:3.14-slim-bookworm
 ARG JAVA_IMAGE=eclipse-temurin:17-jre
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
+# Spark line of the image: one of SPARK_LINES in catalogs/local/config.py. Default: the newest.
+ARG SPARK_LINE=4.1
 
 FROM ${UV_IMAGE} AS uv
 
@@ -86,18 +96,21 @@ COPY --from=wheel-build /out/*.whl /
 # Builder: a venv with the locked dependencies plus the CLI wheel
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS builder
+ARG SPARK_LINE
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_NO_CACHE=1
 RUN python -m venv /opt/venv
 
 # Dependencies come from uv.lock (exact versions + hashes), not from re-resolving
-# the version ranges in the wheel metadata, so the image is reproducible.
+# the version ranges in the wheel metadata, so the image is reproducible. The extra (spark35, spark40, ...) selects
+# the Spark line's resolution in the lock.
 RUN --mount=type=bind,source=pyproject.toml,target=/src/pyproject.toml \
     --mount=type=bind,source=uv.lock,target=/src/uv.lock \
     --mount=type=secret,id=pypi_index_url,required=false \
     if [ -s /run/secrets/pypi_index_url ]; then export UV_DEFAULT_INDEX="$(cat /run/secrets/pypi_index_url)"; fi && \
     cd /src && \
-    uv export --frozen --no-dev --no-emit-project --format requirements-txt -o /tmp/requirements.txt && \
+    uv export --frozen --no-dev --no-emit-project --extra "spark$(echo "${SPARK_LINE}" | tr -d .)" \
+        --format requirements-txt -o /tmp/requirements.txt && \
     uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements.txt && \
     rm /tmp/requirements.txt
 
@@ -111,9 +124,10 @@ RUN --mount=type=bind,from=dist,target=/dist \
 # Fallback for `jars`: fetch the pinned Spark jars, sha256-verified
 # ---------------------------------------------------------------------------
 FROM builder AS jars-fetch
+ARG SPARK_LINE
 RUN --mount=type=secret,id=maven_repo_url,required=false \
     if [ -s /run/secrets/maven_repo_url ]; then export MAVEN_REPO_URL="$(cat /run/secrets/maven_repo_url)"; fi && \
-    /opt/venv/bin/python -m iceberg_schema_evolution.jars fetch --dest /jars
+    /opt/venv/bin/python -m iceberg_schema_evolution.jars fetch --dest /jars --spark-line "${SPARK_LINE}"
 
 # Overridable with: --build-context jars=<dir containing the .jar files>
 FROM scratch AS jars
@@ -125,10 +139,12 @@ FROM ${JAVA_IMAGE} AS java
 # Runtime
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
+ARG SPARK_LINE
 
 LABEL org.opencontainers.image.title="iceberg-schema-evolution" \
       org.opencontainers.image.description="Declarative schema evolution CLI for Apache Iceberg" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      iceberg-schema-evolution.spark-line="${SPARK_LINE}"
 
 # Temurin JRE: same distribution as .sdkmanrc and CI, same path on amd64 and arm64.
 ENV JAVA_HOME=/opt/java/openjdk

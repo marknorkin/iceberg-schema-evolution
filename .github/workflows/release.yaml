@@ -1,8 +1,16 @@
 name: Release
 
 # Build once, ship twice: the wheel built here is the one published to PyPI *and* the
-# one installed in the Docker image. The Spark jars are fetched (sha256-verified) once
-# here, baked into the image, and attached to the GitHub Release for air-gapped pip users.
+# one installed in every Docker image. The Spark jars are fetched (sha256-verified) once
+# per Spark line here, baked into that line's image, and attached to the GitHub Release
+# for air-gapped pip users, together with compatibility.json. Versioning policy and the
+# support matrix: docs/versioning.md.
+#
+# Images (one per Spark line, see `python -m iceberg_schema_evolution.compat images`):
+#   X.Y.Z-sparkA.B, X.Y-sparkA.B, sparkA.B   every line (floating tags: stable releases only)
+#   X.Y.Z, X.Y, X (from 1.0), latest          the default (newest) line, stable releases only
+# Prereleases come from alpha/* and beta/* branches: PyPI X.Y.Z{a,b}N and images
+# X.Y.Z-beta.N[-sparkA.B]; they never move a floating tag.
 #
 # One-time setup:
 #   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
@@ -17,7 +25,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, "alpha/**", "beta/**"]
     paths-ignore:
       - ".github/**"
   workflow_dispatch:
@@ -45,6 +53,8 @@ jobs:
     outputs:
       released: ${{ steps.semver.outputs.release_needed }}
       tag: ${{ steps.semver.outputs.tag }}
+      prerelease: ${{ steps.semver.outputs.prerelease }}
+      images: ${{ steps.lines.outputs.images }}
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -74,6 +84,8 @@ jobs:
           else
             echo "release_needed=true" >> "$GITHUB_OUTPUT"
             echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+            case "$NEXT_TAG" in *-*) PRE=true ;; *) PRE=false ;; esac
+            echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
             echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
           fi
 
@@ -88,21 +100,51 @@ jobs:
         if: steps.semver.outputs.release_needed == 'true'
         run: uv build --out-dir dist
 
-      - name: Fetch Spark jars (sha256-verified)
+      - name: Spark lines of this release
+        id: lines
         if: steps.semver.outputs.release_needed == 'true'
-        run: uv run --frozen --no-dev python -m iceberg_schema_evolution.jars fetch --dest jars
+        env:
+          PYTHONPATH: src
+        run: |
+          echo "images=$(python -m iceberg_schema_evolution.compat images)" >> "$GITHUB_OUTPUT"
+          echo "lines=$(python -m iceberg_schema_evolution.compat images | python -c 'import json,sys; print(" ".join(r["spark"] for r in json.load(sys.stdin)["include"]))')" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Spark jars per line (sha256-verified)
+        if: steps.semver.outputs.release_needed == 'true'
+        env:
+          LINES: ${{ steps.lines.outputs.lines }}
+        run: |
+          for line in $LINES; do
+            uv run --frozen --no-dev python -m iceberg_schema_evolution.jars fetch --dest "jars/spark${line}" --spark-line "$line"
+          done
+
+      - name: Compatibility manifest and release notes
+        if: steps.semver.outputs.release_needed == 'true'
+        run: |
+          uv run --frozen --no-dev python -m iceberg_schema_evolution.compat manifest > compatibility.json
+          uv run --frozen --no-dev python -m iceberg_schema_evolution.compat notes > compatibility.md
+          cat compatibility.md
 
       - name: Attach artifacts to the GitHub Release
         if: steps.semver.outputs.release_needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.semver.outputs.tag }}
+          LINES: ${{ steps.lines.outputs.lines }}
         run: |
-          tar -czf "spark-jars-${TAG}.tar.gz" -C jars .
           (cd dist && sha256sum -- *) > SHA256SUMS
-          sha256sum "spark-jars-${TAG}.tar.gz" >> SHA256SUMS
-          (cd jars && sha256sum -- *.jar) >> SHA256SUMS
-          gh release upload "$TAG" dist/* "spark-jars-${TAG}.tar.gz" SHA256SUMS --clobber
+          bundles=()
+          for line in $LINES; do
+            bundle="spark-jars-${TAG}-spark${line}.tar.gz"
+            tar -czf "$bundle" -C "jars/spark${line}" .
+            sha256sum "$bundle" >> SHA256SUMS
+            bundles+=("$bundle")
+          done
+          (cd jars && sha256sum -- */*.jar) >> SHA256SUMS
+          sha256sum compatibility.json >> SHA256SUMS
+          gh release upload "$TAG" dist/* "${bundles[@]}" compatibility.json SHA256SUMS --clobber
+          { gh release view "$TAG" --json body --jq .body; echo; cat compatibility.md; } > notes.md
+          gh release edit "$TAG" --notes-file notes.md
 
       - name: Upload dist
         if: steps.semver.outputs.release_needed == 'true'
@@ -150,12 +192,16 @@ jobs:
           fi
 
   publish-image:
+    name: publish-image (Spark ${{ matrix.spark }})
     needs: release
     if: needs.release.outputs.released == 'true'
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.release.outputs.images) }}
     env:
       REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
       IMAGE_NAME: ${{ vars.IMAGE_NAME || github.repository }}
@@ -180,7 +226,7 @@ jobs:
 
       # The dist context must hold exactly one file type the Dockerfile picks up: the wheel.
       - name: Keep only the wheel
-        run: find dist -type f ! -name '*.whl' -delete && ls -l dist jars
+        run: find dist -type f ! -name '*.whl' -delete && ls -l dist "jars/spark${{ matrix.spark }}"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
@@ -195,15 +241,26 @@ jobs:
           username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
           password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
 
+      # Every line: X.Y.Z-sparkA.B, X.Y-sparkA.B and sparkA.B. The default line also: X.Y.Z, X.Y, X (from 1.0), latest.
+      # metadata-action only ever emits {{version}} for a prerelease, so {{major}}.{{minor}} and {{major}} add
+      # nothing then; the raw floating tags are disabled explicitly. latest=false: no automatic latest on every line.
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }}
-            type=raw,value=latest
+            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }},suffix=${{ matrix.suffix }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }},suffix=${{ matrix.suffix }}
+            type=raw,value=spark${{ matrix.spark }},enable=${{ needs.release.outputs.prerelease != 'true' }}
+            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default }}
+            type=semver,pattern={{major}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default && !startsWith(needs.release.outputs.tag, 'v0.') }}
+            type=raw,value=latest,enable=${{ matrix.default && needs.release.outputs.prerelease != 'true' }}
+          labels: |
+            iceberg-schema-evolution.spark-line=${{ matrix.spark }}
+            iceberg-schema-evolution.python=${{ matrix.python }}
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -211,7 +268,10 @@ jobs:
           context: .
           build-contexts: |
             dist=./dist
-            jars=./jars
+            jars=./jars/spark${{ matrix.spark }}
+          build-args: |
+            SPARK_LINE=${{ matrix.spark }}
+            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

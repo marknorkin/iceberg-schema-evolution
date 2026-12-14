@@ -7,7 +7,7 @@ from pathlib import Path
 from pyiceberg.catalog import Catalog, load_catalog
 from pyspark.sql import SparkSession
 
-from iceberg_schema_evolution.catalogs.local.config import CONFIG
+from iceberg_schema_evolution.catalogs.local.config import CONFIG, select_spark_line
 from iceberg_schema_evolution.jars import resolve_local_jars
 
 logger = logging.getLogger(__name__)
@@ -15,14 +15,17 @@ logger = logging.getLogger(__name__)
 
 def _get_spark_jars_config() -> dict[str, str]:
     """
-    Where Spark gets its jars from:
+    Which jars: the Iceberg runtime built for the installed pyspark's Spark line (an unsupported pyspark fails
+    here, before any JVM starts). Where Spark gets them from:
     - SCHEMA_EVOLUTION_JARS_DIR set: the pre-downloaded jars in that dir (no Ivy, no network).
     - otherwise: Ivy resolution of the Maven coordinates (repository configurable via
       spark.jars.repositories / spark.jars.ivySettings through --spark-conf).
     """
+    line = select_spark_line()
+    logger.debug(f"Spark line {line.spark}: {line.runtime_jar.coordinate}")
     jars_dir = os.environ.get(CONFIG.spark.JARS_DIR_ENV)
     if jars_dir:
-        paths = resolve_local_jars(Path(jars_dir))
+        paths = resolve_local_jars(Path(jars_dir), line.jars)
         logger.info(f"📦 Using pre-downloaded Spark jars from {jars_dir}")
         return {
             "spark.jars": ",".join(str(p.resolve()) for p in paths),
@@ -30,7 +33,7 @@ def _get_spark_jars_config() -> dict[str, str]:
             # $user.home/.ivy2, which is "?" for a UID without a passwd entry (e.g. OpenShift).
             "spark.jars.ivy": str(Path(tempfile.gettempdir()) / ".ivy2"),
         }
-    return {"spark.jars.packages": CONFIG.spark.REQUIRED_PKGS}
+    return {"spark.jars.packages": line.packages}
 
 
 def _get_spark_proxy_config() -> dict[str, str]:

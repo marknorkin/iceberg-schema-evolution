@@ -13,7 +13,7 @@
 #   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
 #
 # Optional:
-#   MODE, DDL_FORMAT, ALLOW_DROPS, ALLOW_FORMAT_UPGRADE, LOG_LEVEL, S3_REGION,
+#   MODE, DDL_FORMAT, ALLOW_DROPS, ALLOW_FORMAT_UPGRADE, MAX_FORMAT_VERSION, LOG_LEVEL, S3_REGION,
 #   SPARK_CONF (newline-separated KEY=VALUE), EXTRA_ARGS, SCHEMAS_GIT_SHA
 ###############################################################################
 set -euo pipefail
@@ -92,6 +92,11 @@ fi
 # Append --allow-format-upgrade only when explicitly enabled.
 if [[ "${ALLOW_FORMAT_UPGRADE:-false}" == "true" ]]; then
     CMD+=(--allow-format-upgrade)
+fi
+
+# Highest table format version the engines reading the target support.
+if [[ -n "${MAX_FORMAT_VERSION:-}" ]]; then
+    CMD+=(--max-format-version "${MAX_FORMAT_VERSION}")
 fi
 
 # Extra local Spark config: one KEY=VALUE per line (values may contain spaces), e.g.

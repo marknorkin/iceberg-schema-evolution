@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -7,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class MavenJar:
-    """A pinned Maven artifact. Both jars below are leaves (no transitive deps), so no resolver is needed."""
+    """A pinned Maven artifact. All jars below are leaves (no transitive deps), so no resolver is needed."""
 
     group: str
     artifact: str
@@ -27,33 +28,135 @@ class MavenJar:
         return f"{self.group.replace('.', '/')}/{self.artifact}/{self.version}/{self.file_name}"
 
 
-ICEBERG_VERSION = "1.5.2"
-SPARK_VERSION = "3.5"
-SCALA_VERSION = "2.12"
+class UnsupportedSparkError(RuntimeError):
+    """The installed pyspark is not one of the Spark versions this release supports."""
 
-# Single source of truth for the Spark jars: used by Ivy resolution (spark.jars.packages),
-# by the offline fetch helper (`python -m iceberg_schema_evolution.jars`) and
-# by SCHEMA_EVOLUTION_JARS_DIR (pre-downloaded jars). Bump version and sha256 together.
-SPARK_JARS: tuple[MavenJar, ...] = (
-    MavenJar(
-        group="org.apache.iceberg",
-        artifact=f"iceberg-spark-runtime-{SPARK_VERSION}_{SCALA_VERSION}",
-        version=ICEBERG_VERSION,
-        sha256="2aec4b78d806cc81d4e50325b351f6349c90de641544e644c6032f000938618b",
+
+@dataclass(frozen=True)
+class SparkLine:
+    """
+    One supported Spark minor version ("line") and the Iceberg runtime jar built for it.
+
+    This table is the single source of truth for the support matrix: the pyproject extras, the CI test matrix,
+    the Docker image variants, `--version` and the release's compatibility.json are all derived from (or checked
+    against) it. See docs/versioning.md.
+    """
+
+    spark: str  # Spark minor, e.g. "3.5": the part of the pyspark version that selects the jar
+    scala: str  # Scala build of the pyspark wheel for this line (3.5: 2.12, 4.x: 2.13)
+    iceberg: str  # iceberg-spark-runtime version; each line may lag behind when Iceberg drops it upstream
+    runtime_sha256: str
+    pyspark: str  # pyspark specifier of the matching pyproject extra (checked by a test)
+    pythons: tuple[str, ...]  # Python versions CI tests this line on, lowest first
+
+    @property
+    def extra(self) -> str:
+        """pyproject extra that pins pyspark to this line: spark35, spark40, ..."""
+        return "spark" + self.spark.replace(".", "")
+
+    @property
+    def runtime_jar(self) -> MavenJar:
+        return MavenJar(
+            group="org.apache.iceberg",
+            artifact=f"iceberg-spark-runtime-{self.spark}_{self.scala}",
+            version=self.iceberg,
+            sha256=self.runtime_sha256,
+        )
+
+    @property
+    def jars(self) -> tuple[MavenJar, ...]:
+        return (self.runtime_jar, SQLITE_JDBC_JAR)
+
+    @property
+    def packages(self) -> str:
+        """Maven coordinates for spark.jars.packages (Ivy resolution)."""
+        return ",".join(j.coordinate for j in self.jars)
+
+
+# Used by the local JdbcCatalog (SQLite) on every line.
+SQLITE_JDBC_JAR = MavenJar(
+    group="org.xerial",
+    artifact="sqlite-jdbc",
+    version="3.42.0.0",
+    sha256="53174d76087bb73cc29db9c02766fb921fd7fc652f7952f3609e0018e3dd5ded",
+)
+
+# Every Spark line that the pinned Iceberg release marks "Maintained" (https://iceberg.apache.org/multi-engine-support/),
+# oldest first; the last one is the default (a plain `pip install` and the unsuffixed Docker tags).
+# To add a line: an entry here, the matching extra in pyproject.toml, `uv lock`. Bump version and sha256 together:
+# the sha256 is `shasum -a 256` of the jar from Maven Central. All runtime jars are leaves (no transitive deps).
+SPARK_LINES: tuple[SparkLine, ...] = (
+    SparkLine(
+        spark="3.5",
+        scala="2.12",
+        iceberg="1.12.0",
+        runtime_sha256="8dd8c90e54ed1a20f2461309d047a255ee56382eb7c0a46162b27a4936fd86dc",
+        pyspark=">=3.5.7,<3.6",
+        pythons=("3.11",),
     ),
-    MavenJar(
-        group="org.xerial",
-        artifact="sqlite-jdbc",
-        version="3.42.0.0",
-        sha256="53174d76087bb73cc29db9c02766fb921fd7fc652f7952f3609e0018e3dd5ded",
+    SparkLine(
+        spark="4.0",
+        scala="2.13",
+        iceberg="1.12.0",
+        runtime_sha256="3f50e93e8ed322ae0da0e380f1b6c27116404329c62e55f0586697b1b8378306",
+        pyspark=">=4.0.0,<4.1",
+        pythons=("3.11", "3.13"),
+    ),
+    SparkLine(
+        spark="4.1",
+        scala="2.13",
+        iceberg="1.12.0",
+        runtime_sha256="3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82",
+        pyspark=">=4.1.0,<4.2",
+        pythons=("3.11", "3.14"),
     ),
 )
+DEFAULT_SPARK_LINE: SparkLine = SPARK_LINES[-1]
+
+
+def installed_pyspark_version() -> str | None:
+    """Version of the pyspark this process would import, or None when there is none."""
+    try:
+        return metadata.version("pyspark")
+    except metadata.PackageNotFoundError:
+        pass
+    try:  # pyspark on PYTHONPATH without dist metadata (e.g. $SPARK_HOME/python)
+        import pyspark
+
+        return pyspark.__version__
+    except ImportError:
+        return None
+
+
+def spark_minor(version: str) -> str:
+    return ".".join(version.split(".")[:2])
+
+
+def find_spark_line(spark: str) -> SparkLine | None:
+    """The line for a Spark minor ("3.5") or full version ("3.5.7")."""
+    minor = spark_minor(spark)
+    return next((line for line in SPARK_LINES if line.spark == minor), None)
+
+
+def select_spark_line(pyspark_version: str | None = None) -> SparkLine:
+    """The line matching pyspark_version (default: the installed pyspark). Raises for an unsupported version."""
+    version = pyspark_version or installed_pyspark_version()
+    if version is None:
+        raise UnsupportedSparkError("pyspark is not installed. Install iceberg-schema-evolution with its dependencies.")
+    line = find_spark_line(version)
+    if line is None:
+        supported = ", ".join(f"{line.spark} (pyspark{line.pyspark})" for line in SPARK_LINES)
+        raise UnsupportedSparkError(
+            f"pyspark {version} is not supported by this release. Supported Spark versions: {supported}. "
+            "Install a supported pyspark (e.g. `pip install 'iceberg-schema-evolution[spark35]'`), or see "
+            "docs/versioning.md for the release that supports your Spark version."
+        )
+    return line
 
 
 @dataclass(frozen=True)
 class LocalPySparkConfig:
-    JARS: tuple[MavenJar, ...] = SPARK_JARS
-    REQUIRED_PKGS: str = ",".join(j.coordinate for j in SPARK_JARS)
+    LINES: tuple[SparkLine, ...] = SPARK_LINES
     # When set, Spark loads the jars from this directory instead of resolving them through Ivy.
     JARS_DIR_ENV: str = "SCHEMA_EVOLUTION_JARS_DIR"
 

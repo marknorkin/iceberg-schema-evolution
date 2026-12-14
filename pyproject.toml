@@ -6,14 +6,39 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+# Support policy and matrix: docs/versioning.md. The Spark lines (and their jars) live in
+# src/iceberg_schema_evolution/catalogs/local/config.py (SPARK_LINES); a test keeps the extras below in sync.
 dependencies = [
-    "pyspark==3.5.7",
-    "pyiceberg[sql-postgres,sql-sqlite,pyarrow]==0.10.0",
-    "sqlglot==28.5.0",
+    # Any supported Spark line; the Iceberg runtime jar is chosen at runtime from the installed pyspark.
+    # Capped at the newest Spark line Iceberg ships a runtime jar for.
+    # A plain install resolves the newest line. Lines outside their tested Python range (3.5 on 3.12+) still
+    # install; `--version` and the run report them as untested.
+    "pyspark>=3.5.7,<4.2",
+    "pyiceberg[sql-postgres,sql-sqlite,pyarrow]>=0.10.0,<0.13",
+    "sqlglot>=28.5.0,<31",
     "pyyaml>=6.0.3",
     "jinja2>=3.1.6",
     "jsonschema>=4.25.1",
     "rich>=14.2.0",
+]
+
+# Pin the Spark line explicitly: pip install "iceberg-schema-evolution[spark35]".
+[project.optional-dependencies]
+spark35 = ["pyspark>=3.5.7,<3.6"]
+spark40 = ["pyspark>=4.0.0,<4.1"]
+spark41 = ["pyspark>=4.1.0,<4.2"]
+
+[tool.uv]
+# One extra per Spark line: uv.lock holds a separate, hashed resolution for each (CI and the Docker image use them).
+conflicts = [
+    [{ extra = "spark35" }, { extra = "spark40" }, { extra = "spark41" }],
 ]
 
 # --- 1. Semantic Release Configuration ---
@@ -46,10 +71,17 @@ upload_to_vcs_release = true
 match = "main"
 prerelease = false
 
-# Only do prereleases for branches starting with "alpha/" or "beta/"
-[tool.semantic_release.branches.prerelease]
-match = "(alpha|beta)/.*"
+# Prereleases from alpha/<topic> and beta/<topic> branches (e.g. to let a requester try a new Spark line or
+# PyIceberg before it reaches main): tag vX.Y.Z-beta.N, PyPI X.Y.ZbN. See docs/versioning.md.
+[tool.semantic_release.branches.alpha]
+match = "alpha/.*"
 prerelease = true
+prerelease_token = "alpha"
+
+[tool.semantic_release.branches.beta]
+match = "beta/.*"
+prerelease = true
+prerelease_token = "beta"
 
 [tool.semantic_release.changelog.default_templates]
 changelog_file = "CHANGELOG.md"

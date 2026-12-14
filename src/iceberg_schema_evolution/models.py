@@ -26,7 +26,9 @@ ENGINE_DEFAULT_TABLE_PROPERTIES: frozenset[str] = frozenset({"write.parquet.comp
 # The table format version is a field of the Iceberg table metadata, not a property: Iceberg consumes the
 # 'format-version' table property on create and never stores it. It is diffed only when declared.
 FORMAT_VERSION_PROPERTY = "format-version"
-# Highest version PyIceberg (which performs every write to the target) can create or upgrade to.
+# Highest version PyIceberg (which performs every write to the target) can create or upgrade to. Every PyIceberg in
+# the supported range (0.10-0.12) refuses to write v3 metadata. Raise it only with a PyIceberg floor that writes v3
+# (checked end to end); it is reported by --version and in compatibility.json.
 MAX_TARGET_FORMAT_VERSION = 2
 
 

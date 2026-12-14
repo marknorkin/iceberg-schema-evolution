@@ -59,25 +59,35 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
 
 ## 📥 Installation
 
-The tool is published in two forms built from the **same wheel**:
+The tool is published in two forms built from the **same wheel**. Each release supports every Spark line Apache
+Iceberg maintains (today **3.5, 4.0, 4.1**; 4.1 is the default). Pick the line your platform runs, so your DDL is
+validated by the same Spark version:
 
 ```bash
-# Python package (needs Java 17 on the machine; Temurin recommended)
-pip install iceberg-schema-evolution
-
 # Docker image: Python, Temurin 17 and the Spark jars inside; no network access needed at runtime
-docker pull ghcr.io/OWNER/REPO:X.Y.Z
+docker pull ghcr.io/OWNER/REPO:X.Y.Z-spark3.5     # or -spark4.0, -spark4.1; plain X.Y.Z = the default line
+
+# Python package (needs Java 17 on the machine; Temurin recommended), in its own environment
+uv tool install "iceberg-schema-evolution[spark35]==X.Y.Z"        # or pipx install ...
+# ...or into an environment that already has pyspark: pip keeps it and picks a compatible release
+pip install iceberg-schema-evolution -c platform-constraints.txt
+
+iceberg-schema-evolution --version   # the installed Python/PySpark/PyIceberg stack and whether it is supported
 ```
 
-On first use, the pip install downloads two pinned Spark jars from Maven Central (Iceberg runtime and
-SQLite JDBC). The Docker image already contains them. For offline setups and mirrors, see
+On first use, the pip install downloads two pinned Spark jars from Maven Central (the Iceberg runtime for the
+installed pyspark's line and SQLite JDBC). The Docker image already contains them. For offline setups and mirrors, see
 [Corporate & air-gapped networks](#-corporate--air-gapped-networks).
+
+**Which version should I use?** Image tags, pip extras, the support matrix of each release, table format
+compatibility (`--max-format-version`) and how new Python/Spark/PyIceberg versions are added:
+[docs/versioning.md](docs/versioning.md).
 
 ## 💻 Development Setup
 
 ### Prerequisites
 
-* **Python:** 3.11 (`.python-version`)
+* **Python:** 3.11 (`.python-version`); CI also tests up to 3.14 (see [docs/versioning.md](docs/versioning.md))
 * **Java:** 17. [SDKMAN!](https://sdkman.io) users: `sdk env install` uses the Temurin build pinned in `.sdkmanrc`.
 * **Docker:** required for E2E tests and for building the image.
 * **Package manager:** [uv](https://github.com/astral-sh/uv)
@@ -92,7 +102,8 @@ SQLite JDBC). The Docker image already contains them. For offline setups and mir
 
 2.  **Install dependencies:**
     ```bash
-    uv sync --all-groups   # app + test + dev tools
+    uv sync --all-groups                  # app + test + dev tools, default Spark line
+    uv sync --all-groups --extra spark35  # the same on another Spark line (spark35, spark40, spark41)
     ```
 
 3.  **Verify installation:**
@@ -186,6 +197,16 @@ iceberg-schema-evolution ... --mode apply --allow-format-upgrade jdbc ...
 
 In Docker: `-e ALLOW_FORMAT_UPGRADE=true`.
 
+#### 5. Cap the Table Format Version
+If some engines reading the target only support older table formats, state the highest version they read. Planning
+fails if a table would be created or upgraded above it:
+
+```bash
+iceberg-schema-evolution ... --max-format-version 1 jdbc ...
+```
+
+In Docker: `-e MAX_FORMAT_VERSION=1`.
+
 ### Docker
 
 The image builds the same command from environment variables (see `docker-entrypoint.sh` for the full list):
@@ -220,19 +241,21 @@ Every external dependency can be redirected to a mirror or removed:
 |---|---|---|
 | HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are passed through to Spark's JVM automatically |
 | Spark jars (pip install) | Maven Central via Ivy, at first run | `--spark-conf spark.jars.repositories=https://nexus.example.com/maven`, or `--spark-conf spark.jars.ivySettings=/path/ivysettings.xml` |
-| Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--repo URL]` on a connected host (or download `spark-jars-<tag>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars` |
+| Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]` on a connected host (or download `spark-jars-<tag>-spark<line>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars`. The jars depend on the Spark line: fetch again after switching pyspark lines |
 | Python packages | PyPI | the usual `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` |
 | Docker image | `ghcr.io` | mirror it into your registry, or build your own (next section) |
 | Custom CA | system trust store | Python: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
 
-The jars are pinned by version and SHA-256 in
+The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
 [`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). Both the fetch
 helper and `SCHEMA_EVOLUTION_JARS_DIR` check them against that list, and a missing jar fails fast with a clear error.
+`python -m iceberg_schema_evolution.jars list` prints them in `SHA256SUMS` format.
 
 ### Building your own image
 
 ```bash
-docker build -t schema-evolution:local .            # from source: needs PyPI + Maven Central
+docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI + Maven Central
+docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
 ```
 
 Mirrors are passed as BuildKit **secrets**, so URLs and credentials never land in a layer or in the image history.
@@ -252,7 +275,8 @@ To use a published wheel or jars your security team has vetted instead of buildi
 
 ```bash
 pip download iceberg-schema-evolution==X.Y.Z --no-deps -d ./dist
-docker buildx build --build-context dist=./dist --build-context jars=./approved-jars -t schema-evolution:X.Y.Z .
+docker buildx build --build-context dist=./dist --build-context jars=./approved-jars \
+  --build-arg SPARK_LINE=3.5 -t schema-evolution:X.Y.Z-spark3.5 .
 ```
 
 The image runs as UID 1000. Arbitrary UIDs (OpenShift) are supported too. With `readOnlyRootFilesystem`, mount a
@@ -274,7 +298,7 @@ writable `emptyDir` at `/tmp`.
 ## 🚀 Releases
 
 Releases are automated with [python-semantic-release](https://python-semantic-release.readthedocs.io) and conventional
-commits on `main`:
+commits on `main` (prereleases from `alpha/*` and `beta/*` branches):
 
 | Commit message contains | Bump |
 |---|---|
@@ -283,9 +307,12 @@ commits on `main`:
 | `BREAKING CHANGE` | major (minor while on 0.x) |
 | anything else | no release |
 
+Dependency changes follow the same rules; [docs/versioning.md](docs/versioning.md) says which bump each one is.
+
 [`release.yaml`](.github/workflows/release.yaml) builds the wheel once. It publishes that wheel to PyPI (Trusted Publishing,
-with no stored tokens) and bakes it into a multi-arch image on GHCR together with the SHA-256-verified Spark jars, and it
-attaches the jars bundle and `SHA256SUMS` to the GitHub Release.
+with no stored tokens) and bakes it into one multi-arch image per Spark line on GHCR, each with its SHA-256-verified
+Spark jars. It attaches a jars bundle per line, `compatibility.json` and `SHA256SUMS` to the GitHub Release, and adds a
+compatibility table to the release notes.
 
 ## 📄 License
 

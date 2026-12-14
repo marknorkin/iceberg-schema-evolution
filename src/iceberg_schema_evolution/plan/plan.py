@@ -23,11 +23,12 @@ from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 
 def build_evolution_plans(
-    loaded_ddls: LoadedDDLs, local_catalog: Catalog, target_catalog: Catalog
+    loaded_ddls: LoadedDDLs, local_catalog: Catalog, target_catalog: Catalog, max_format_version: int | None = None
 ) -> list[EvolutionPlan]:
     """
     Orchestrates the comparison process.
     Strategy: "Make Target look like Local".
+    max_format_version: the highest table format version the target's readers support (--max-format-version).
     """
     plans: list[EvolutionPlan] = []
 
@@ -45,7 +46,11 @@ def build_evolution_plans(
         # A2. Table Plans (Create/Update/No_Op/Drop)
         plans.extend(
             _sync_tables_in_database(
-                loaded_db, local_catalog, target_catalog, db_exists_in_target=(db_name in existing_remote_dbs)
+                loaded_db,
+                local_catalog,
+                target_catalog,
+                db_exists_in_target=(db_name in existing_remote_dbs),
+                max_format_version=max_format_version,
             )
         )
 
@@ -73,7 +78,11 @@ def build_evolution_plans(
 
 
 def _sync_tables_in_database(
-    loaded_db: LoadedDatabase, local: Catalog, target: Catalog, db_exists_in_target: bool
+    loaded_db: LoadedDatabase,
+    local: Catalog,
+    target: Catalog,
+    db_exists_in_target: bool,
+    max_format_version: int | None = None,
 ) -> list[EvolutionPlan]:
     """
     Handles Create, Update, and Drop for tables within a specific database.
@@ -87,7 +96,7 @@ def _sync_tables_in_database(
         local_table_names.add(t_name)
 
         # This will create Plans for Create/Update/No_Op
-        plans.append(_create_table_plan(loaded_table, local, target))
+        plans.append(_create_table_plan(loaded_table, local, target, max_format_version))
 
     # 2. Identify Target Tables
     if db_exists_in_target:
@@ -144,14 +153,19 @@ def _create_database_plan(
     )
 
 
-def _create_table_plan(loaded_table: LoadedTable, local_catalog: Catalog, target_catalog: Catalog) -> EvolutionPlan:
+def _create_table_plan(
+    loaded_table: LoadedTable, local_catalog: Catalog, target_catalog: Catalog, max_format_version: int | None = None
+) -> EvolutionPlan:
     table_ident = loaded_table.identifier
     desired_meta = extract_full_metadata(local_catalog, table_ident)
     _check_target_can_write_format_version(table_ident, desired_meta.format_version)
 
     try:
         current_meta = extract_full_metadata(target_catalog, table_ident)
-        diff = calculate_table_diff(current_meta, _as_declared(desired_meta, loaded_table.declared_properties))
+        declared = _as_declared(desired_meta, loaded_table.declared_properties)
+        # An existing table only changes version when its file declares one.
+        _check_readers_support_format_version(table_ident, declared.format_version, max_format_version)
+        diff = calculate_table_diff(current_meta, declared)
 
         return EvolutionPlan(
             identifier=table_ident,
@@ -162,6 +176,8 @@ def _create_table_plan(loaded_table: LoadedTable, local_catalog: Catalog, target
         )
 
     except NoSuchTableError:
+        # A new table is created with whatever version the local run produced (declared or the engine default).
+        _check_readers_support_format_version(table_ident, desired_meta.format_version, max_format_version)
         return EvolutionPlan(identifier=table_ident, action=PlanAction.CREATE, desired_metadata=desired_meta)
 
 
@@ -170,6 +186,17 @@ def _check_target_can_write_format_version(table_ident: IcebergIdentifier, forma
         raise ValueError(
             f"Table {table_ident.fully_qualified_name}: format version {format_version} cannot be written to the "
             f"target (PyIceberg supports up to v{MAX_TARGET_FORMAT_VERSION})."
+        )
+
+
+def _check_readers_support_format_version(
+    table_ident: IcebergIdentifier, format_version: int | None, max_format_version: int | None
+) -> None:
+    if max_format_version is not None and format_version is not None and format_version > max_format_version:
+        raise ValueError(
+            f"Table {table_ident.fully_qualified_name}: format version {format_version} is above "
+            f"--max-format-version {max_format_version}. Declare 'format-version'='{max_format_version}' "
+            "in its schema file, or raise the limit once every engine reading the target supports it."
         )
 
 

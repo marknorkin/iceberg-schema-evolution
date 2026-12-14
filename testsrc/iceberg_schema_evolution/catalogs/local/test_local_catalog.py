@@ -3,7 +3,12 @@ from unittest import mock
 
 import pytest
 
-from iceberg_schema_evolution.catalogs.local.config import CONFIG
+from iceberg_schema_evolution.catalogs.local.config import (
+    CONFIG,
+    SPARK_LINES,
+    UnsupportedSparkError,
+    select_spark_line,
+)
 from iceberg_schema_evolution.catalogs.local.local_catalog import (
     _get_spark_proxy_config,
     apply_ddl_locally,
@@ -163,21 +168,37 @@ def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
 
 def test_create_spark_session_resolves_jars_through_ivy_by_default():
     applied = _applied_spark_conf({})
-    assert applied["spark.jars.packages"] == CONFIG.spark.REQUIRED_PKGS
+    assert applied["spark.jars.packages"] == select_spark_line().packages
     assert "spark.jars" not in applied
 
 
+@pytest.mark.parametrize("line", SPARK_LINES, ids=lambda line: line.spark)
+def test_create_spark_session_uses_the_runtime_of_the_installed_pyspark(line, monkeypatch):
+    monkeypatch.setattr(
+        "iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: f"{line.spark}.9"
+    )
+    applied = _applied_spark_conf({})
+    assert applied["spark.jars.packages"].split(",")[0] == line.runtime_jar.coordinate
+
+
+def test_create_spark_session_rejects_an_unsupported_pyspark_before_starting_spark(monkeypatch):
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: "3.4.4")
+    with pytest.raises(UnsupportedSparkError, match=r"pyspark 3\.4\.4 is not supported.*3\.5"):
+        _applied_spark_conf({})
+
+
 def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
-    for jar in CONFIG.spark.JARS:
+    for jar in select_spark_line().jars:
         (tmp_path / jar.file_name).write_bytes(b"jar")
 
     applied = _applied_spark_conf({CONFIG.spark.JARS_DIR_ENV: str(tmp_path)})
 
     assert "spark.jars.packages" not in applied
     assert os.path.isabs(applied["spark.jars.ivy"])
-    assert applied["spark.jars"].split(",") == [str((tmp_path / j.file_name).resolve()) for j in CONFIG.spark.JARS]
+    expected = [str((tmp_path / j.file_name).resolve()) for j in select_spark_line().jars]
+    assert applied["spark.jars"].split(",") == expected
 
 
 def test_create_spark_session_fails_fast_when_jars_dir_is_incomplete(tmp_path):
-    with pytest.raises(JarError, match=CONFIG.spark.JARS[0].file_name):
+    with pytest.raises(JarError, match=select_spark_line().runtime_jar.file_name):
         _applied_spark_conf({CONFIG.spark.JARS_DIR_ENV: str(tmp_path)})

@@ -1,3 +1,4 @@
+import io
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,7 +17,9 @@ from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
 @pytest.fixture
 def console():
-    return Console(record=True, width=120)
+    # An in-memory file, not the captured stdout: a flush to pytest's capture fd can fail with EBADF while the
+    # JVM runs (seen on Python 3.14 + Spark 4.1). record=True still serves export_text().
+    return Console(record=True, width=120, file=io.StringIO())
 
 
 @pytest.fixture

@@ -7,7 +7,7 @@ import urllib.error
 import pytest
 
 from iceberg_schema_evolution import jars
-from iceberg_schema_evolution.catalogs.local.config import CONFIG, MavenJar
+from iceberg_schema_evolution.catalogs.local.config import SPARK_LINES, SQLITE_JDBC_JAR, MavenJar
 
 CONTENT = b"fake jar bytes"
 
@@ -24,9 +24,29 @@ def _publish(repo, jar: MavenJar, content: bytes = CONTENT) -> None:
     path.write_bytes(content)
 
 
-def test_manifest_matches_ivy_coordinates():
-    assert CONFIG.spark.REQUIRED_PKGS == ",".join(j.coordinate for j in CONFIG.spark.JARS)
-    assert all(len(j.sha256) == 64 for j in CONFIG.spark.JARS)
+@pytest.mark.parametrize("line", SPARK_LINES, ids=lambda line: line.spark)
+def test_each_line_pins_its_runtime_and_the_shared_sqlite_jar(line):
+    assert line.packages == ",".join(j.coordinate for j in line.jars)
+    assert line.jars == (line.runtime_jar, SQLITE_JDBC_JAR)
+    assert line.runtime_jar.artifact == f"iceberg-spark-runtime-{line.spark}_{line.scala}"
+    assert all(len(j.sha256) == 64 for j in line.jars)
+
+
+def test_all_jars_lists_each_jar_once():
+    # Runtime of the first line, the shared sqlite jar, then the other runtimes.
+    others = [line.runtime_jar for line in SPARK_LINES[1:]]
+    assert jars.all_jars() == [SPARK_LINES[0].runtime_jar, SQLITE_JDBC_JAR, *others]
+
+
+def test_jars_for_line(monkeypatch):
+    assert jars.jars_for_line("3.5") == SPARK_LINES[0].jars
+    with pytest.raises(jars.JarError, match="Unsupported Spark line 3.4"):
+        jars.jars_for_line("3.4")
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: "4.0.1")
+    assert jars.jars_for_line(None) == next(line for line in SPARK_LINES if line.spark == "4.0").jars
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: "3.3.0")
+    with pytest.raises(jars.JarError, match="--spark-line"):
+        jars.jars_for_line(None)
 
 
 def test_repo_path_uses_standard_maven_layout():
@@ -185,7 +205,14 @@ def test_resolve_local_jars(tmp_path):
 def test_main_list_prints_sha256sums(capsys):
     assert jars.main(["list"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines == [f"{j.sha256}  {j.file_name}" for j in CONFIG.spark.JARS]
+    assert lines == [f"{j.sha256}  {j.file_name}" for j in jars.all_jars()]
+
+    assert jars.main(["list", "--spark-line", "3.5"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [f"{j.sha256}  {j.file_name}" for j in SPARK_LINES[0].jars]
+
+    assert jars.main(["list", "--spark-line", "9.9"]) == 1
+    assert "Unsupported Spark line 9.9" in capsys.readouterr().err
 
 
 def test_main_fetch_returns_error_code_on_failure(tmp_path, capsys):
@@ -198,7 +225,14 @@ def test_main_fetch_success(tmp_path, monkeypatch):
     repo, jar = tmp_path / "repo", _jar()
     _publish(repo, jar)
     real_fetch = jars.fetch_jars
-    monkeypatch.setattr(jars, "fetch_jars", lambda dest, repo_url: real_fetch(dest, repo_url, [jar]))
+    requested = []
 
-    assert jars.main(["fetch", "--dest", str(tmp_path / "out"), "--repo", repo.as_uri()]) == 0
+    def fake_fetch(dest, repo_url, line_jars):
+        requested.append(line_jars)
+        return real_fetch(dest, repo_url, [jar])
+
+    monkeypatch.setattr(jars, "fetch_jars", fake_fetch)
+
+    assert jars.main(["fetch", "--dest", str(tmp_path / "out"), "--repo", repo.as_uri(), "--spark-line", "4.1"]) == 0
+    assert requested == [SPARK_LINES[-1].jars]
     assert (tmp_path / "out" / jar.file_name).read_bytes() == CONTENT

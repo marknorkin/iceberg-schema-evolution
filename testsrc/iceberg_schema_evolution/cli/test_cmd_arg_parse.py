@@ -176,3 +176,21 @@ def test_spark_conf_is_repeatable_and_keeps_equals_in_value(global_args, jdbc_ar
 def test_spark_conf_rejects_malformed_values(global_args, jdbc_args, bad):
     with pytest.raises(SystemExit):
         parse_args(global_args + ["--spark-conf", bad, "jdbc"] + jdbc_args + _CREDS)
+
+
+def test_version_prints_the_installed_stack_without_other_args(capsys):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--version"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert out.startswith("iceberg-schema-evolution ")
+    assert "pyspark" in out and "pyiceberg" in out
+
+
+def test_max_format_version(global_args, jdbc_args):
+    creds = ["--db-user", "u", "--db-password", "p", "--s3-access-key", "a", "--s3-secret-key", "s"]
+    assert parse_args(global_args + ["jdbc"] + jdbc_args + creds).max_format_version is None
+    args = parse_args(global_args + ["--max-format-version", "1", "jdbc"] + jdbc_args + creds)
+    assert args.max_format_version == 1
+    with pytest.raises(SystemExit):
+        parse_args(global_args + ["--max-format-version", "4", "jdbc"] + jdbc_args + creds)

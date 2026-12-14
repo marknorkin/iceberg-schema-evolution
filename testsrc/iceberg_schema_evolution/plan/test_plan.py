@@ -219,3 +219,65 @@ def test_plan_fails_when_target_cannot_write_format_version(mock_extract, mock_l
     # then
     with pytest.raises(ValueError, match=r"db1\.t1: format version 3 cannot be written to the target"):
         build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog)
+
+
+def _format_guard_ddls(declared_properties: dict[str, str]) -> LoadedDDLs:
+    ddls = create_loaded_ddls()
+    ddls.databases["db1"].tables[0].declared_properties.update(declared_properties)
+    return ddls
+
+
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+def test_max_format_version_rejects_creating_a_table_above_it(mock_extract, mock_local_catalog, mock_target_catalog):
+    """
+    Scenario: --max-format-version 1 and a new table whose file declares no version (the local run made it v2).
+    Expected: Planning fails, pointing at the declaration that would fix it.
+    """
+    mock_target_catalog.list_namespaces.return_value = []
+
+    def extract(catalog, ident):
+        if ident.type == IcebergSupportedObjectType.NAMESPACE:
+            return _table_meta(None, {})
+        if catalog is mock_target_catalog:
+            raise NoSuchTableError(ident.table)
+        return _table_meta(2, {})
+
+    mock_extract.side_effect = extract
+
+    expected = r"db1\.t1: format version 2 is above --max-format-version 1.*'format-version'"
+    with pytest.raises(ValueError, match=expected):
+        build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog, max_format_version=1)
+
+    # within the limit
+    plans = build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog, max_format_version=2)
+    assert [p.action for p in plans] == [PlanAction.CREATE, PlanAction.CREATE]
+
+
+@patch("iceberg_schema_evolution.plan.plan.calculate_table_diff")
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+def test_max_format_version_checks_only_declared_versions_of_existing_tables(
+    mock_extract, mock_table_diff, mock_local_catalog, mock_target_catalog
+):
+    """
+    Scenario: The table exists at v1 in the target, --max-format-version 1.
+    Expected: Undeclared, the local v2 is never applied, so planning passes; a declared upgrade to v2 fails.
+    """
+    mock_target_catalog.list_namespaces.return_value = [("db1",)]
+    mock_target_catalog.list_tables.return_value = [("db1", "t1")]
+
+    def extract(catalog, ident):
+        if ident.type == IcebergSupportedObjectType.NAMESPACE:
+            return _table_meta(None, {})
+        return _table_meta(2 if catalog is mock_local_catalog else 1, {})
+
+    mock_extract.side_effect = extract
+    mock_table_diff.return_value.has_changes = False
+
+    plans = build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog, max_format_version=1)
+    assert plans[1].action == PlanAction.NO_OP
+    assert mock_table_diff.call_args.args[1].format_version is None  # undeclared: not diffed
+
+    with pytest.raises(ValueError, match="above --max-format-version 1"):
+        build_evolution_plans(
+            _format_guard_ddls({"format-version": "2"}), mock_local_catalog, mock_target_catalog, max_format_version=1
+        )
