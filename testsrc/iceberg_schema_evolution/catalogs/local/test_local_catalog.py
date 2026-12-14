@@ -1,4 +1,6 @@
 import os
+import shutil
+import uuid
 from unittest import mock
 
 import pytest
@@ -13,6 +15,7 @@ from iceberg_schema_evolution.catalogs.local.local_catalog import (
     _get_spark_proxy_config,
     apply_ddl_locally,
     create_spark_session,
+    load_local_catalog,
 )
 from iceberg_schema_evolution.jars import JarError
 
@@ -32,6 +35,19 @@ def test_end_to_end_ddl_flow(spark_session, source_ice_catalog, source_test_cata
     # then:
     identifier = f"{db_name}.{table_name}"
     assert source_ice_catalog.table_exists(identifier) is True
+
+
+def test_load_local_catalog_uses_only_driver_arguments():
+    # The real URI, not a patched catalog: SQLAlchemy warns (an error under pytest's filterwarnings) about any query
+    # argument its pysqlite driver would silently ignore.
+    run_id = f"test-{uuid.uuid4().hex}"
+    try:
+        catalog = load_local_catalog("local_uri_check", run_id)
+        assert catalog.engine.url.query == {"timeout": "30"}
+        assert catalog.list_namespaces() == []
+    finally:
+        shutil.rmtree(f"/tmp/iceberg_db/{run_id}", ignore_errors=True)
+        shutil.rmtree(f"/tmp/iceberg_warehouse/{run_id}", ignore_errors=True)
 
 
 def test_no_proxy_environment():

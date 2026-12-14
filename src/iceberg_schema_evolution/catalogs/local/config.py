@@ -176,7 +176,10 @@ class LocalIcebergCatalogConfig:
         return p
 
     def get_pyiceberg_uri(self, run_id: str) -> str:
-        return f"sqlite:///{self.get_sqllite_db_path(run_id)}?journal_mode=WAL&busy_timeout=30000"
+        # SQLAlchemy's pysqlite dialect takes only sqlite3.connect() arguments here: `timeout` (seconds) is its
+        # busy timeout. Pragmas such as journal_mode are ignored (SQLAlchemy 2.1 warns); WAL is a property of the
+        # database file, which the Spark side (get_spark_uri) creates and sets first.
+        return f"sqlite:///{self.get_sqllite_db_path(run_id)}?timeout=30"
 
     def get_spark_uri(self, run_id: str) -> str:
         return f"jdbc:sqlite:{self.get_sqllite_db_path(run_id)}?journal_mode=WAL&busy_timeout=30000"
