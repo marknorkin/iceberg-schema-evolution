@@ -381,6 +381,7 @@ def _fake_column(**overrides) -> mock.Mock:
     column.generationExpression.return_value = _empty_option()
     column.metadata.return_value.json.return_value = "{}"
     column.dataType.return_value.json.return_value = '"integer"'
+    column.dataType.return_value.sql.return_value = "INT"
     for name, value in overrides.items():
         setattr(column, name, value)
     return column
@@ -424,3 +425,12 @@ def test_spark_check_rejects_an_unknown_plan_class_with_the_same_simple_name():
     plan.getClass.return_value = _FakeClass("org.example.CreateTable", [])
     with pytest.raises(DisallowedDDLError, match="as CreateTable, not as a declaration"):
         check_declared_ddl_with_spark(_spark_parsing_to(plan), "CREATE TABLE t (id INT)")
+
+
+def test_spark_check_finds_a_collation_that_only_the_sql_form_shows():
+    # Spark 4.0.0: a top-level collated string serializes to JSON as plain "string"
+    column = _fake_column()
+    column.dataType.return_value.json.return_value = '"string"'
+    column.dataType.return_value.sql.return_value = "STRING COLLATE UTF8_LCASE"
+    with pytest.raises(DisallowedDDLError, match="a collation on column id"):
+        check_declared_ddl_with_spark(_spark_parsing_to(_fake_create_table([], column)), "CREATE TABLE t (id STRING)")

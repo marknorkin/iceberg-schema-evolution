@@ -290,8 +290,13 @@ def _column_problems(column) -> list[str]:
         for field in sorted(fields - _COLUMN_FIELDS - _COLUMN_EXPRESSION_FIELDS.keys())
     ]
     problems += _metadata_problems(json.loads(column.metadata().json()), name)
-    problems += _data_type_problems(json.loads(column.dataType().json()), name)
-    return problems
+    data_type = column.dataType()
+    problems += _data_type_problems(json.loads(data_type.json()), name)
+    # Spark 4.0.0 writes a top-level collated string to JSON as plain "string"; its SQL form keeps the COLLATE clause.
+    # (A false positive, such as a quoted field name containing " COLLATE ", only rejects a harmless file.)
+    if " COLLATE " in data_type.sql():
+        problems.append(f"a collation on column {name}")
+    return list(dict.fromkeys(problems))
 
 
 def _metadata_problems(metadata: dict, column: str) -> list[str]:
