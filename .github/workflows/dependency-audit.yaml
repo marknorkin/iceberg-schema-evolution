@@ -96,7 +96,8 @@ jobs:
                 status=1
                 echo "::error::pip-audit found vulnerable packages (or failed) in $extra, $scope."
               else
-                echo "::warning::pip-audit found vulnerable dev/test packages in $extra (not shipped; reported only)."
+                # all-groups includes the runtime packages: a runtime advisory shows up here too, so don't name a cause.
+                echo "::warning::pip-audit found vulnerable packages in $extra, $scope (reported only; gate=$GATE)."
               fi
             done
           done
