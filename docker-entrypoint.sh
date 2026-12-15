@@ -9,8 +9,11 @@
 #   SCHEMAS_DIR, TARGET_CATALOG_NAME,
 #   JDBC_URI, WAREHOUSE, S3_ENDPOINT
 #
-# Secrets (via env or K8S secrets):
-#   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
+# Secrets: read by the CLI itself from the environment, never put on its command line
+# (arguments are visible to every process through ps and /proc/<pid>/cmdline):
+#   DB_USER, DB_PASSWORD        merged into JDBC_URI; leave unset to use the URI as is
+#   S3_ACCESS_KEY, S3_SECRET_KEY leave both unset for the default AWS credential chain (IRSA, instance profile)
+# Each one also has a *_FILE variant holding the path of a file with the value (Docker/K8S secret files).
 #
 # Optional:
 #   MODE, DDL_FORMAT, ALLOW_DROPS, ALLOW_FORMAT_UPGRADE, MAX_FORMAT_VERSION, LOG_LEVEL, S3_REGION,
@@ -51,10 +54,6 @@ REQUIRED_VARS=(
     "JDBC_URI"
     "WAREHOUSE"
     "S3_ENDPOINT"
-    "DB_USER"
-    "DB_PASSWORD"
-    "S3_ACCESS_KEY"
-    "S3_SECRET_KEY"
 )
 
 missing=()
@@ -112,19 +111,18 @@ CMD+=(
     jdbc
     --uri          "${JDBC_URI}"
     --warehouse    "${WAREHOUSE}"
-    --db-user      "${DB_USER}"
-    --db-password  "${DB_PASSWORD}"
     --s3-endpoint  "${S3_ENDPOINT}"
-    --s3-access-key "${S3_ACCESS_KEY}"
-    --s3-secret-key "${S3_SECRET_KEY}"
     --s3-region    "${S3_REGION:-us-east-1}"
 )
+# DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY (and their *_FILE variants) reach the CLI through the
+# inherited environment.
 
-# Allow callers to append arbitrary extra flags.
+# Allow callers to append extra flags: split on whitespace only, no glob or other expansion.
+# Don't put secrets here: they would end up on the command line.
 if [[ -n "${EXTRA_ARGS:-}" ]]; then
-    # Word-split EXTRA_ARGS intentionally.
-    # shellcheck disable=SC2206
-    CMD+=(${EXTRA_ARGS})
+    # -d '': read every line (read then returns 1 at end of input, hence || true).
+    IFS=$' \t\n' read -r -d '' -a extra_args <<< "${EXTRA_ARGS}" || true
+    CMD+=("${extra_args[@]}")
 fi
 
 # ---------------------------------------------------------------------------

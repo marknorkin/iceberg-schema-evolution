@@ -10,6 +10,7 @@ import pytest
 import yaml
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+from sqlalchemy.engine import URL, make_url
 
 from iceberg_schema_evolution.main import main
 
@@ -20,6 +21,9 @@ S3_PORT = 9090
 # S3Mock does not validate credentials; any non-empty values work.
 S3_ACCESS_KEY = "test-access-key"
 S3_SECRET_KEY = "test-secret-key"
+# Special characters prove the password is escaped when it is merged into the catalog URI.
+PG_USER = "schema_admin"
+PG_PASSWORD = "p@ss:w/rd%#?"
 TARGET_CATALOG_NAME = "prod_catalog"
 
 logger = logging.getLogger(__name__)
@@ -84,7 +88,7 @@ def e2e_postgres(docker_setup):
     """
     from testcontainers.postgres import PostgresContainer
 
-    with PostgresContainer("postgres:15-alpine") as postgres:
+    with PostgresContainer("postgres:15-alpine", username=PG_USER, password=PG_PASSWORD) as postgres:
         yield postgres
 
 
@@ -123,8 +127,15 @@ def e2e_infrastructure(e2e_postgres, e2e_s3):
     """
     Combines connection details from both containers into a dictionary
     suitable for passing as environment variables to the CLI.
+
+    PG_URI holds no credentials: the CLI gets them from DB_USER / DB_PASSWORD_FILE and has to merge them in.
     """
-    pg_url = e2e_postgres.get_connection_url()
+    pg_url = URL.create(
+        "postgresql+psycopg2",
+        host=e2e_postgres.get_container_host_ip(),
+        port=int(e2e_postgres.get_exposed_port(5432)),
+        database=e2e_postgres.dbname,
+    ).render_as_string()
 
     return {
         "PG_URI": pg_url,
@@ -137,16 +148,37 @@ def e2e_infrastructure(e2e_postgres, e2e_s3):
     }
 
 
+@pytest.fixture(autouse=True)
+def cli_credentials_env(e2e_infrastructure, monkeypatch, tmp_path):
+    """
+    Hands the secrets to the CLI the way the Docker image does: env vars and a secret file, never argv.
+    """
+    for name in ("DB_USER", "DB_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(f"{name}_FILE", raising=False)
+    password_file = tmp_path / "db_password"
+    password_file.write_text(e2e_infrastructure["PG_PASSWORD"] + "\n", encoding="utf-8")
+    monkeypatch.setenv("DB_USER", e2e_infrastructure["PG_USER"])
+    monkeypatch.setenv("DB_PASSWORD_FILE", str(password_file))
+    monkeypatch.setenv("S3_ACCESS_KEY", e2e_infrastructure["S3_ACCESS_KEY"])
+    monkeypatch.setenv("S3_SECRET_KEY", e2e_infrastructure["S3_SECRET_KEY"])
+
+
 @pytest.fixture
 def catalog_client(e2e_infrastructure):
     """
     Returns a PyIceberg catalog client connected to the test infrastructure.
     """
+    uri_with_credentials = (
+        make_url(e2e_infrastructure["PG_URI"])
+        .set(username=e2e_infrastructure["PG_USER"], password=e2e_infrastructure["PG_PASSWORD"])
+        .render_as_string(hide_password=False)
+    )
     return load_catalog(
         TARGET_CATALOG_NAME,
         **{
             "type": "sql",
-            "uri": e2e_infrastructure["PG_URI"],
+            "uri": uri_with_credentials,
             "warehouse": e2e_infrastructure["WAREHOUSE_PATH"],
             "s3.endpoint": e2e_infrastructure["S3_ENDPOINT"],
             "s3.access-key-id": e2e_infrastructure["S3_ACCESS_KEY"],
@@ -204,14 +236,7 @@ def build_cli_args(schemas_dir, infrastructure, mode="apply", allow_drops=False,
         infrastructure["S3_ENDPOINT"],
         "--s3-region",
         "us-east-1",
-        "--db-user",
-        infrastructure["PG_USER"],
-        "--db-password",
-        infrastructure["PG_PASSWORD"],
-        "--s3-access-key",
-        infrastructure["S3_ACCESS_KEY"],
-        "--s3-secret-key",
-        infrastructure["S3_SECRET_KEY"],
+        # Credentials come from the env (cli_credentials_env), not from argv.
     ]
     if allow_drops:
         cmd.insert(4, "--allow-drops")

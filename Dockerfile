@@ -55,15 +55,16 @@
 #     -e JDBC_URI=postgresql+psycopg2://host.docker.internal:5432/iceberg \
 #     -e WAREHOUSE=s3a://bucket/warehouse \
 #     -e S3_ENDPOINT=http://host.docker.internal:9000 \
-#     -e S3_ACCESS_KEY=... -e S3_SECRET_KEY=... \
-#     -e DB_USER=... -e DB_PASSWORD=... \
+#     -e S3_ACCESS_KEY -e S3_SECRET_KEY \
+#     -e DB_USER -e DB_PASSWORD \
 #     schema-evolution:local                       # MODE=dry-run by default
 #
 #   docker run --rm ... -e MODE=apply -e ALLOW_DROPS=true schema-evolution:local
 #   docker run --rm schema-evolution:local --help  # flags go straight to the CLI
 #   docker run --rm -it schema-evolution:local bash
 #
-# See docker-entrypoint.sh for every supported environment variable.
+# Secrets: `-e NAME` copies them from your shell; *_FILE variants (DB_PASSWORD_FILE, ...) read Docker/K8S
+# secret files. See docker-entrypoint.sh for every supported environment variable.
 ###############################################################################
 
 # Base images are ARGs so that enterprises can point them at a registry mirror.
