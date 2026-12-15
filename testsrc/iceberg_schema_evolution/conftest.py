@@ -1,4 +1,5 @@
 import fcntl
+import logging
 import sqlite3
 import tempfile
 import uuid
@@ -8,6 +9,11 @@ import pytest
 from pyiceberg.catalog import load_catalog
 
 from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
+
+# As the CLI does (logging.setup_logging), from the start of the session rather than from the first test that
+# happens to call it: py4j's background finalizer thread logs every garbage-collected Java object at DEBUG,
+# and a log handler that touches output capture (live logging) must not run off the main thread.
+logging.getLogger("py4j").setLevel(logging.WARNING)
 
 
 def pytest_collection_modifyitems(items):
