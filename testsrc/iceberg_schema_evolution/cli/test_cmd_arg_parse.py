@@ -1,9 +1,10 @@
+import os
 import sys
 from unittest.mock import patch
 
 import pytest
 
-from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args
+from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args, scrub_secret_env
 
 
 @pytest.fixture
@@ -23,6 +24,25 @@ def jdbc_args():
         "--s3-endpoint",
         "http://minio:9000",
     ]
+
+
+class _ParserError(Exception):
+    pass
+
+
+def _raise_parser_error(message: str):
+    raise _ParserError(message)
+
+
+def _parse_error(argv: list[str], env: dict[str, str]) -> str:
+    """The message parse_args fails with, read from parser.error itself (not from the captured stderr)."""
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch("argparse.ArgumentParser.error", side_effect=_raise_parser_error),
+        pytest.raises(_ParserError) as exc,
+    ):
+        parse_args(argv)
+    return str(exc.value)
 
 
 def test_parse_args_success_with_cli_credentials(global_args, jdbc_args):
@@ -109,10 +129,8 @@ def test_parse_args_s3_keys_are_optional(global_args, jdbc_args):
     "env",
     [{"S3_ACCESS_KEY": "only-access"}, {"S3_SECRET_KEY": "only-secret"}, {"MINIO_ACCESS_KEY": "only-access"}],
 )
-def test_parse_args_fails_with_only_one_s3_key(global_args, jdbc_args, env, capsys):
-    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit):
-        parse_args(global_args + ["jdbc"] + jdbc_args)
-    assert "Set both S3 keys" in capsys.readouterr().err
+def test_parse_args_fails_with_only_one_s3_key(global_args, jdbc_args, env):
+    assert "Set both S3 keys" in _parse_error(global_args + ["jdbc"] + jdbc_args, env)
 
 
 def test_parse_args_reads_s3_env_vars(global_args, jdbc_args):
@@ -172,28 +190,49 @@ def test_parse_args_secret_file_keeps_inner_whitespace(global_args, jdbc_args, t
     assert args.db_password == " two\nlines \n"
 
 
-def test_parse_args_fails_when_env_and_file_are_both_set(global_args, jdbc_args, tmp_path, capsys):
+def test_parse_args_fails_when_env_and_file_are_both_set(global_args, jdbc_args, tmp_path):
     path = tmp_path / "pw"
     path.write_text("from-file", encoding="utf-8")
     env = {"DB_PASSWORD": "from-env", "DB_PASSWORD_FILE": str(path)}
-    with patch.dict("os.environ", env, clear=True), pytest.raises(SystemExit):
-        parse_args(global_args + ["jdbc"] + jdbc_args)
-    err = capsys.readouterr().err
+    err = _parse_error(global_args + ["jdbc"] + jdbc_args, env)
     assert "Both DB_PASSWORD and DB_PASSWORD_FILE are set" in err
     assert "from-env" not in err and "from-file" not in err
 
 
-@pytest.mark.parametrize("content", [None, "", "\n"])
-def test_parse_args_fails_on_missing_or_empty_secret_file(global_args, jdbc_args, tmp_path, content, capsys):
+@pytest.mark.parametrize(
+    "content", [None, b"", b"\n", b"ab\xffSECRET\n"], ids=["missing", "empty", "newline-only", "not-utf8"]
+)
+def test_parse_args_fails_on_unusable_secret_file(global_args, jdbc_args, tmp_path, content):
     path = tmp_path / "secret"
     if content is not None:
-        path.write_text(content, encoding="utf-8")
-    with patch.dict("os.environ", {"S3_SECRET_KEY_FILE": str(path)}, clear=True), pytest.raises(SystemExit):
-        parse_args(global_args + ["jdbc"] + jdbc_args)
-    assert "S3_SECRET_KEY_FILE" in capsys.readouterr().err
+        path.write_bytes(content)
+    err = _parse_error(global_args + ["jdbc"] + jdbc_args, {"S3_SECRET_KEY_FILE": str(path)})
+    assert "S3_SECRET_KEY_FILE" in err
+    assert "0x" not in err and "SECRET\n" not in err
 
 
-def test_parse_args_fails_when_uri_has_other_credentials(global_args, capsys):
+def test_parse_args_reads_file_when_the_plain_var_is_empty(global_args, jdbc_args, tmp_path):
+    """CI systems expand an unset secret to "": that must not count as setting both NAME and NAME_FILE."""
+    path = tmp_path / "pw"
+    path.write_text("from-file", encoding="utf-8")
+    with patch.dict("os.environ", {"DB_PASSWORD": "", "DB_PASSWORD_FILE": str(path)}, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+    assert args.db_password == "from-file"
+
+
+def test_scrub_secret_env_removes_only_the_credential_vars():
+    secret_vars = {
+        name: "x"
+        for base in ("DB_USER", "DB_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY")
+        for name in (base, f"{base}_FILE")
+    }
+    kept_vars = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b", "AWS_SESSION_TOKEN": "c", "PATH": "/bin"}
+    with patch.dict("os.environ", {**secret_vars, **kept_vars}, clear=True):
+        scrub_secret_env()
+        assert dict(os.environ) == kept_vars
+
+
+def test_parse_args_fails_when_uri_has_other_credentials(global_args):
     argv = global_args + [
         "jdbc",
         "--uri",
@@ -203,9 +242,7 @@ def test_parse_args_fails_when_uri_has_other_credentials(global_args, capsys):
         "--s3-endpoint",
         "http://minio:9000",
     ]
-    with patch.dict("os.environ", {"DB_PASSWORD": "env-password"}, clear=True), pytest.raises(SystemExit):
-        parse_args(argv)
-    err = capsys.readouterr().err
+    err = _parse_error(argv, {"DB_PASSWORD": "env-password"})
     assert "already contains a password" in err
     assert "uri-password" not in err and "env-password" not in err
 

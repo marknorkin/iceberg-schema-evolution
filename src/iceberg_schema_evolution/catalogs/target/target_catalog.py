@@ -51,7 +51,7 @@ def merge_credentials_into_uri(uri: str, user: str | None, password: str | None)
         return uri
     try:
         url = make_url(uri)
-    except ArgumentError:
+    except (ArgumentError, ValueError):  # ValueError: e.g. a non-numeric port
         raise CatalogCredentialsError(
             "The catalog --uri is not a valid SQLAlchemy URL (expected e.g. postgresql+psycopg2://host:5432/db, "
             "without a 'jdbc:' prefix)."
@@ -59,8 +59,11 @@ def merge_credentials_into_uri(uri: str, user: str | None, password: str | None)
     if url.get_backend_name() == "sqlite":
         raise CatalogCredentialsError("A SQLite catalog takes no credentials: unset --db-user/--db-password.")
 
-    for field, embedded, given in (("user", url.username, user), ("password", url.password, password)):
-        if embedded is not None and given and embedded != given:
+    # The driver also takes ?user= / ?password=, and those override the userinfo, so check both places.
+    for field, userinfo_value, given in (("user", url.username, user), ("password", url.password, password)):
+        query_value = url.query.get(field)
+        embedded_values = [userinfo_value, *(query_value if isinstance(query_value, tuple) else (query_value,))]
+        if given and any(embedded is not None and embedded != given for embedded in embedded_values):
             raise CatalogCredentialsError(
                 f"The catalog --uri already contains a {field} that differs from the one given with "
                 f"--db-{field} / DB_{field.upper()}. Remove the credentials from the URI."

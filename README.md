@@ -240,7 +240,9 @@ docker run --rm -t \
 
 `-e NAME` without a value copies the variable from your shell, so the secret stays off the `docker run` command line.
 The entrypoint passes secrets to the CLI through the environment only. With Docker or Kubernetes secrets, mount them
-as files and set `DB_PASSWORD_FILE=/run/secrets/...` (and so on) instead.
+as files and set `DB_PASSWORD_FILE=/run/secrets/...` (and so on) instead. To use the default AWS credential chain
+instead of static S3 keys, forward it into the container: e.g. `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY
+-e AWS_SESSION_TOKEN -e AWS_REGION` after `aws-actions/configure-aws-credentials`, or a mounted web-identity token.
 
 Arguments that start with `-` go straight to the CLI (`docker run <image> --help`). `EXTRA_ARGS` is split on
 whitespace (no quoting, no globbing); don't put secrets in it.

@@ -88,6 +88,7 @@ def test_build_catalog_props_handles_missing_optional_s3_args():
         ("postgresql://h/db", "u", None, "postgresql://u@h/db"),
         # Matching credentials in the URI are accepted
         ("postgresql://u:p@h/db", "u", "p", "postgresql://u:p@h/db"),
+        ("postgresql://h/db?password=p", "u", "p", "postgresql://u:p@h/db?password=p"),
         # Nothing given: the URI is kept verbatim, whatever it holds
         ("postgresql://u:p@h/db", None, None, "postgresql://u:p@h/db"),
         ("sqlite:///:memory:", None, None, "sqlite:///:memory:"),
@@ -109,7 +110,11 @@ def test_merge_credentials_escapes_special_characters():
     [
         ("postgresql://other:p@h/db", "u", "p", "already contains a user"),
         ("postgresql://u:other@h/db", "u", "p", "already contains a password"),
+        ("postgresql://h/db?password=other", "u", "p", "already contains a password"),
+        ("postgresql://h/db?user=other", "u", "p", "already contains a user"),
+        ("postgresql://h/db?password=p&password=other", "u", "p", "already contains a password"),
         ("jdbc:postgresql://h/db", "u", "p", "not a valid SQLAlchemy URL"),
+        ("postgresql://h:abc/db", "u", "p", "not a valid SQLAlchemy URL"),
         ("sqlite:////tmp/catalog.db", "u", "p", "SQLite catalog takes no credentials"),
     ],
 )

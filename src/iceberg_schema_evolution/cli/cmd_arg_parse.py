@@ -217,8 +217,22 @@ def _secret_from_env(env_names: tuple[str, ...]) -> str | None:
                 content = Path(file_name).read_text(encoding="utf-8")
             except OSError as e:
                 raise ValueError(f"Cannot read {name}_FILE ({file_name}): {e.strerror or e}") from None
+            except UnicodeDecodeError:  # its message would quote a byte of the secret
+                raise ValueError(f"{name}_FILE ({file_name}) is not valid UTF-8.") from None
             content = content.removesuffix("\n").removesuffix("\r")
             if not content:
                 raise ValueError(f"{name}_FILE ({file_name}) is empty.")
             return content
     return None
+
+
+def scrub_secret_env() -> None:
+    """
+    Removes the credential env vars (and their *_FILE variants) once parse_args has read them, so that child
+    processes such as the local Spark JVM don't inherit them. AWS_* stay: PyArrow's default credential chain
+    reads them.
+    """
+    for env_names in SECRET_ENV_FALLBACKS.values():
+        for name in env_names:
+            os.environ.pop(name, None)
+            os.environ.pop(f"{name}_FILE", None)
