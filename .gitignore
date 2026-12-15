@@ -17,5 +17,6 @@ junit-report.xml
 *.coverage
 coverage/
 
-# Local review files of the implementer/reviewer agents (docs/agents/README.md)
+# Implementer/reviewer agents (docs/agents/README.md): worktrees and local review history
+.worktrees/
 code-review/

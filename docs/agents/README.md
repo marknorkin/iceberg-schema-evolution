@@ -19,8 +19,8 @@ uv run python .github/scripts/sync_agents.py
 
 ```text
 you ──request──▶ implementer (main session)
-                  1. asks questions, writes requirements, waits for your OK
-                  2. git worktree add ../<repo>.worktrees/<branch>
+                  1. reads the ticket, asks questions, writes requirements, waits for your OK
+                  2. git worktree add .worktrees/<ticket>-<short-desc>
                   3. code + tests, all checks green, commit (no push)
                   4. round 1 ─▶ reviewer (new subagent) ─▶ findings in review file
                      fixes, checks green
@@ -28,7 +28,7 @@ you ──request──▶ implementer (main session)
                      fixes, checks green
                   6. final   ─▶ reviewer (new subagent) ─▶ approved-for-push | blocked
                   7. push, open PR
-                  8. publish ─▶ reviewer (new subagent) ─▶ posts open minor findings on the PR
+                  8. publish ─▶ reviewer (new subagent) ─▶ posts open minor findings and recommendations on the PR
 ```
 
 ### How the agents "wake up"
@@ -41,10 +41,22 @@ independent.
 The implementer must be the main session because it must ask you questions. A Claude Code subagent cannot ask the
 user questions.
 
+See [Other ways to connect the agents](#other-ways-to-connect-the-agents) for file watching and direct messages.
+
+### Requirements
+
+The requirements come from a ticket (GitHub Issue, Jira, or another tracker) or from your request to the
+implementer. The implementer writes them into section 1 of the review file and you confirm them. The reviewer reads
+the ticket itself and checks section 1 against it. If the reviewer cannot read the ticket, it stops with `status:
+blocked`. It never writes requirements itself. So give both agents access to the tracker (for example `gh` for
+GitHub Issues, or a Jira connector).
+
 ### The review file
 
-Path: `<worktree>/code-review/<branch with / replaced by ->.md`. Template: `docs/agents/review-template.md`. Git
-ignores `code-review/`, so the file stays local.
+Path: `code-review/<work name>.md` in the main checkout. The work name is `<ticket id>-<short-desc>`, or
+`<short-desc>` without a ticket. The worktree is `.worktrees/<work name>`. Template:
+`docs/agents/review-template.md`. Git ignores `code-review/` and `.worktrees/`. The review file stays after the
+worktree is removed, as local history.
 
 The `status` field in the front matter is the handoff signal. The template lists each value and who sets it.
 Severities: **critical** and **major** block the push. **minor** needs a fix or an answer. **recommendation** is
@@ -70,17 +82,32 @@ Claude Code:
 claude --agent implementer "Add <feature>. Issue: <link>"
 ```
 
-Codex (custom agents are subagents, so the main session takes the role from the prompt file):
+Codex (custom agents are subagents, so the main session takes the role from `AGENTS.md`):
 
 ```bash
-codex "Act as the implementer agent: read .claude/agents/implementer.md and follow it. Task: add <feature>."
+codex "Act as the implementer. Ticket: <link>"
 ```
 
 You can also run the reviewer by hand in a second session, for example to review your own branch:
 
 ```bash
-claude --agent reviewer "Review round 1. Worktree: $PWD. Review file: $PWD/code-review/<branch>.md. Base: origin/main"
+claude --agent reviewer "Review round 1. Worktree: $PWD/.worktrees/<work name>. Review file: $PWD/code-review/<work name>.md. Requirements: <ticket URL>. Base: origin/main"
 ```
+
+## Other ways to connect the agents
+
+The default is "one fresh reviewer subagent per round". It is the only way that works the same in Claude Code and
+in Codex. It needs no polling, and each review starts without bias. These are the other ways, checked on
+2026-12-15:
+
+| Way | Tools | How it works | Why it is not the default |
+|---|---|---|---|
+| Watch the review file | Claude Code | Two live sessions. Each runs the [Monitor tool](https://code.claude.com/docs/en/tools-reference#monitor-tool) on the review file and reacts when `status` changes. | A watch ends after at most 30 minutes and must be started again. The reviewer session keeps its context between rounds, so it is less independent. Codex has no equivalent. |
+| Direct messages | Claude Code | [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) (`SendMessage`, on by default) lets one session tell the other "round 1 is ready". | Same limits on independence. Codex has no equivalent. |
+| Agent team | Claude Code | [Agent teams](https://code.claude.com/docs/en/agent-teams) (experimental) give teammates a shared task list and a mailbox. A teammate can use the `reviewer` definition. | Experimental. The docs say that for sequential work, subagents are more effective. |
+| External orchestrator | Both | A script or the Agents SDK runs each step headless (`claude -p --agent reviewer`, `codex exec`) and reads `status` to choose the next step. OpenAI shows this with [Codex as an MCP server and the Agents SDK](https://developers.openai.com/codex/guides/agents-sdk). | Good for CI. But the implementer must ask you questions, so it must stay interactive. |
+
+The review file is the record in every option, so you can change the mechanism later without changing the agents.
 
 ## Sources
 
@@ -92,7 +119,7 @@ The design follows these published practices (read 2026-12-15).
 | Anthropic, [Claude Code best practices](https://code.claude.com/docs/en/best-practices) | Interview the user before you build; a reviewer that did not write the code; a read-limited reviewer; "skip style" so the reviewer does not create noise; one worktree per parallel task. |
 | Anthropic, [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) | Evaluator-optimizer loop with clear stop criteria. |
 | OpenAI, [Codex subagents](https://developers.openai.com/codex/subagents) | `.codex/agents/*.toml` with `name`, `description`, `developer_instructions`, `model_reasoning_effort`; one narrow job per agent; no per-agent sandbox. |
-| OpenAI, [Codex AGENTS.md](https://developers.openai.com/codex/guides/agents-md) | Codex reads `AGENTS.md`, not `CLAUDE.md`. |
+| OpenAI, [Codex AGENTS.md](https://developers.openai.com/codex/guides/agents-md) | Codex reads `AGENTS.md`, not `CLAUDE.md`. So `AGENTS.md` holds the project guide, and `CLAUDE.md` imports it with `@AGENTS.md`. |
 | GitHub, [How to write a great agents.md](https://github.blog/ai-and-ml/github-copilot/how-to-write-a-great-agents-md-lessons-from-over-2,500-repositories) | One clear role; exact commands early; "always / ask first / never" limits; project facts. |
 | Google, [Engineering practices: what to look for in a code review](https://google.github.io/eng-practices/review/reviewer/looking-for.html) | Review dimensions: design, functionality, complexity, tests, naming, docs, every line, context. |
 | Amazon, [Kiro specs](https://kiro.dev/docs/specs/) | Requirements and acceptance criteria before code. |

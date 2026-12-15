@@ -102,18 +102,20 @@ def _run(guard, mode, payload, monkeypatch):
 
 @pytest.fixture
 def worktree(tmp_path):
-    """A git repository on branch feat/x, with an empty review file directory."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
-    subprocess.run([*git, "init", "-q", "-b", "feat/x"], check=True)
+    """A main checkout with a worktree at .worktrees/gh-1-x (branch feat/gh-1-x), as the implementer makes it."""
+    main = tmp_path / "repo"
+    main.mkdir()
+    git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
-    (repo / "code-review").mkdir()
-    return repo
+    subprocess.run([*git, "worktree", "add", "-q", "-b", "feat/gh-1-x", ".worktrees/gh-1-x"], check=True)
+    (main / "code-review").mkdir()
+    return main / ".worktrees" / "gh-1-x"
 
 
-def _set_status(repo, status):
-    (repo / "code-review" / "feat-x.md").write_text(f"---\nbranch: feat/x\nstatus: {status}\n---\n", encoding="utf-8")
+def _set_status(worktree, status):
+    review_file = worktree.parents[1] / "code-review" / f"{worktree.name}.md"
+    review_file.write_text(f"---\nbranch: feat/{worktree.name}\nstatus: {status}\n---\n", encoding="utf-8")
 
 
 PUBLISH_COMMANDS = [
@@ -170,10 +172,10 @@ def test_push_gate_uses_the_directory_the_command_names(guard, worktree, tmp_pat
     assert _run(guard, "push-gate", payload, monkeypatch) == 0
 
 
-def test_push_gate_blocks_outside_a_git_branch(guard, tmp_path, monkeypatch, capsys):
+def test_push_gate_blocks_outside_a_git_repository(guard, tmp_path, monkeypatch, capsys):
     payload = {"tool_input": {"command": "git push"}, "cwd": str(tmp_path)}
     assert _run(guard, "push-gate", payload, monkeypatch) == 2
-    assert "cannot find the branch" in capsys.readouterr().err
+    assert "not in a git repository" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -239,3 +241,11 @@ def test_agent_hooks_point_to_existing_guard_modes(sync_agents, guard):
         assert commands, source
         for command in commands:
             assert command.split()[-1] in guard.MODES, command
+
+
+def test_push_gate_reads_the_review_file_of_this_worktree_only(guard, worktree, monkeypatch):
+    other = worktree.parent / "gh-2-y"
+    subprocess.run(["git", "-C", str(worktree), "worktree", "add", "-q", "-b", "feat/gh-2-y", str(other)], check=True)
+    _set_status(other, "approved-for-push")
+    payload = {"tool_input": {"command": "git push"}, "cwd": str(worktree)}
+    assert _run(guard, "push-gate", payload, monkeypatch) == 2

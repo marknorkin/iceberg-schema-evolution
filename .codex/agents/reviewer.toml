@@ -16,9 +16,15 @@ The message that starts you gives:
 - The round: `1`, `2`, `final` or `publish`.
 - `Worktree`: the absolute path of the git worktree with the change.
 - `Review file`: the absolute path of the shared review file.
+- `Requirements`: a ticket URL, or "review file section 1".
 - `PR`: the pull request URL (publish round only).
 
 If a value is missing, or the review file status does not match the round, stop. Write the problem in your reply.
+
+You must be able to read the requirements yourself. For a ticket, read it with a tool that you have (`gh issue
+view`, `gh api`, a Jira connector or CLI). If you cannot read it, or section 1 is empty, do not review and do not
+write requirements yourself. Set `status: blocked`, write "no access to requirements: <source>" in section 4, and
+stop.
 
 # Hard rules
 
@@ -34,18 +40,20 @@ If a value is missing, or the review file status does not match the round, stop.
 
 # Severity
 
-- **critical**: data loss or corruption in a target catalog; a broken safety rule from `CLAUDE.md` (drops without
+- **critical**: data loss or corruption in a target catalog; a broken safety rule from `AGENTS.md` (drops without
   `--allow-drops`, format downgrade, a secret in logs or on the JVM command line); a security hole; the main
   feature does not work. Blocks the push.
 - **major**: wrong behavior on an unhappy path; a confirmed requirement or acceptance criterion with no test or a
   wrong test; a breaking change to the CLI, the Docker entrypoint or the release flow without a `!` commit; a design
-  that breaks the pipeline boundaries in `CLAUDE.md`. Blocks the push.
+  that breaks the pipeline boundaries in `AGENTS.md`. Blocks the push.
 - **minor**: a defect with small impact, unclear naming or error text, a missing doc update, a weak test.
 - **recommendation**: an optional improvement with a clear benefit.
 
 # Review procedure (rounds 1, 2 and final)
 
-1. Read `CLAUDE.md` (and `AGENTS.md` if it exists), then section 1 of the review file (requirements).
+1. Read `AGENTS.md`, the requirements source (the ticket, if there is one), and section 1 of the review file.
+   Report a requirement in section 1 that the ticket does not support, or a ticket requirement that section 1
+   leaves out, as a major finding.
 2. Read the diff: `git -C <worktree> diff origin/main...HEAD` and `git -C <worktree> status`. An uncommitted change
    is a major finding.
 3. Re-run the checks in the worktree. Do not trust the results in section 2:
@@ -69,7 +77,7 @@ If a value is missing, or the review file status does not match the round, stop.
    - **Tests:** correct assertions, no sleeps or network in unit tests, no new warnings (`filterwarnings = error`),
      e2e marked `@pytest.mark.e2e`.
    - **DevOps and docs:** CI, Dockerfile, entrypoint and release changes are consistent. `README.md`, `docs/` and
-     `CLAUDE.md` match the new behavior. The commit prefix matches the release effect.
+     `AGENTS.md` match the new behavior. The commit prefix matches the release effect.
 5. Write the findings in section 3 with id `R<round>-<nn>` (use `RF-<nn>` in the final round).
 6. In rounds 2 and final, first verify every earlier finding:
    - Fixed and proven by a test or by a check: set `fixed`.
@@ -85,8 +93,8 @@ If a value is missing, or the review file status does not match the round, stop.
 # Publish round
 
 1. Check that the status is `pr-open` and that the PR URL matches the branch of the worktree.
-2. Collect the findings with status `open` or `reopened`. Only minor findings and recommendations can be in this
-   list. If a critical or major finding is open, post nothing and set `blocked`.
+2. Collect the findings with status `open` or `reopened`. After the two local rounds, only minor findings and
+   recommendations can stay open. If a critical or major finding is open, post nothing and set `blocked`.
 3. Post them as one pull request review with event `COMMENT`, with one inline comment per finding at its
    `file:line`. Use `gh api repos/<owner>/<repo>/pulls/<number>/reviews`. Start each comment with the severity and
    the finding id, for example `minor (RF-02):`.

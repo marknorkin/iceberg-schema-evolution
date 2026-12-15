@@ -1,15 +1,17 @@
 ---
 branch: <branch>
 worktree: <absolute path of the worktree>
+requirements: <ticket URL, or "review file">
 base: origin/main @ <short sha>
 status: requirements-agreed
 round: 0
 ---
 
-# Code review: <branch>
+# Code review: <work name>
 
 The implementer and the reviewer agents share this file. The workflow and the rules are in
-`docs/agents/README.md`. Keep this file in `<worktree>/code-review/`. Git ignores it: never commit it.
+`docs/agents/README.md`. Keep this file in `code-review/<work name>.md` in the main checkout (not in the
+worktree). Git ignores it: never commit it. It stays as local history.
 
 Status values, in order (the owner sets it):
 
@@ -22,14 +24,16 @@ Status values, in order (the owner sets it):
 | `changes-requested-2` | reviewer | Round 2 findings are in section 3. |
 | `ready-for-final` | implementer | All round 2 findings have a response. All checks are green. |
 | `approved-for-push` | reviewer | No open critical or major finding. The implementer can push and open the PR. |
-| `blocked` | reviewer | Critical or major findings stay open after the final round. The user must decide. |
+| `blocked` | reviewer | The reviewer cannot read the requirements, or critical or major findings stay open after the final round. The user must decide. |
 | `pr-open` | implementer | The PR is open. The PR URL is in section 2. |
 | `done` | reviewer | The open minor findings and recommendations are on the PR. |
 
 ## 1. Requirements (implementer, confirmed by the user)
 
-Each item has an id. Each item names its source: the user's message, an issue, a file in the repo, or a cited doc.
-Do not write an item without a source.
+Source: <ticket URL (GitHub Issue, Jira, ...), or "user request, <date>">
+
+Each item has an id. Each item names its source: the ticket, the user's message, a file in the repo, or a cited
+doc. Do not write an item without a source. The reviewer checks this section against the ticket.
 
 ### Functional requirements
 

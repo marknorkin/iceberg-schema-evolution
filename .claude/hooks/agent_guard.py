@@ -6,7 +6,8 @@ Standard library only: the hook runs before the project environment exists in a 
 
 Modes:
   push-gate         Bash: block `git push` and pull-request creation until the review file of the current
-                    branch has `status: approved-for-push` (or a later status).
+                    worktree (`code-review/<worktree name>.md` in the main checkout) has `status: approved-for-push`
+                    (or a later status).
   review-file-only  Edit/Write: allow only Markdown files in a `code-review/` directory.
   reviewer-bash     Bash: block git and gh commands that change the repository or the pull request state.
 
@@ -186,11 +187,12 @@ def _command_dir(command: str, cwd: Path) -> Path:
 
 
 def review_file_for(directory: Path) -> Path | None:
+    """`code-review/<worktree name>.md` in the main checkout (the parent of the shared .git directory)."""
     top = _git(directory, "rev-parse", "--show-toplevel")
-    branch = _git(directory, "rev-parse", "--abbrev-ref", "HEAD")
-    if not top or not branch or branch == "HEAD":
+    common = _git(directory, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not top or not common:
         return None
-    return Path(top) / "code-review" / f"{branch.replace('/', '-')}.md"
+    return Path(common).parent / "code-review" / f"{Path(top).name}.md"
 
 
 def review_status(review_file: Path) -> str | None:
@@ -215,7 +217,7 @@ def push_gate(payload: dict) -> int:
     directory = _command_dir(command, Path(payload.get("cwd") or ".").resolve())
     review_file = review_file_for(directory)
     if review_file is None:
-        return _block(f"Blocked: cannot find the branch for {directory}. Push from the worktree of the change.")
+        return _block(f"Blocked: {directory} is not in a git repository. Push from the worktree of the change.")
     status = review_status(review_file)
     if status not in PUSH_ALLOWED_STATUSES:
         return _block(
