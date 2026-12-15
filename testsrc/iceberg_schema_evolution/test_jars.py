@@ -227,7 +227,7 @@ def _in(seconds: float) -> str:
         pytest.param("-5", 4.0, id="negative-falls-back-to-backoff"),
         pytest.param("1.5", 4.0, id="fraction-falls-back-to-backoff"),
         pytest.param("", 4.0, id="empty-falls-back-to-backoff"),
-        # parsedate_to_datetime raises OverflowError for this zone on Python 3.11-3.13
+        # parsedate_to_datetime raises OverflowError for this zone on Python 3.11-3.12, ValueError on 3.13+
         pytest.param("Fri, 02 Jan 2026 03:04:35 +99999999999999999999", 4.0, id="overflowing-zone-falls-back"),
     ],
 )
