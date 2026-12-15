@@ -4,6 +4,7 @@ import uuid
 from unittest import mock
 
 import pytest
+from py4j.protocol import Py4JError
 
 from iceberg_schema_evolution.catalogs.local.config import (
     CONFIG,
@@ -295,8 +296,131 @@ def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_sessi
         ("CREATE TABLE db.t (id INT GENERATED ALWAYS AS (1)) USING iceberg", "generated column id"),
         ("CREATE TABLE db.t (id INT); CREATE TABLE db.u (id INT)", "could not parse"),
         ("CREATE VIEW db.v AS SELECT 1", "as Create"),
+        # Spark 4.1 parses constraints, 4.x collations and CLUSTER BY into a CreateTable; older lines cannot parse them
+        ("CREATE TABLE db.t (id INT, CONSTRAINT c CHECK (id > 0)) USING iceberg", "table constraints|could not parse"),
+        ("CREATE TABLE db.t (id INT PRIMARY KEY) USING iceberg", "table constraints|could not parse"),
+        ("CREATE TABLE db.t (s STRING COLLATE UTF8_LCASE) USING iceberg", "collation on column s|could not parse"),
+        ("CREATE TABLE db.t (s STRUCT<x: STRING COLLATE UTF8_LCASE>) USING iceberg", "collation on column s|could not"),
+        (
+            "CREATE TABLE db.t (s STRING) USING iceberg DEFAULT COLLATION UTF8_LCASE",
+            "DEFAULT COLLATION|could not parse",
+        ),
+        ("CREATE TABLE db.t (id INT) USING iceberg CLUSTER BY (id)", r"transform cluster_by|could not parse"),
+        ("CREATE TABLE db.t (id INT) USING iceberg PARTITIONED BY (java_method('a', 'b'))", "transform java_method"),
+        ("CREATE TABLE db.t (id INT) USING iceberg PARTITIONED BY (truncate(4, 2))", "transform truncate"),
     ],
 )
 def test_check_declared_ddl_with_spark_reports_what_it_found(spark_session, ddl, match):
     with pytest.raises(DisallowedDDLError, match=match):
         check_declared_ddl_with_spark(spark_session, ddl)
+
+
+# --- The Spark check fails closed: fakes stand in for Spark's plan objects -------------------------------------------
+
+
+class _FakeClass:
+    def __init__(self, name: str, fields: list[str]):
+        self._name, self._fields = name, fields
+
+    def getName(self):
+        return self._name
+
+    def getSimpleName(self):
+        return self._name.rsplit(".", 1)[-1]
+
+    def getDeclaredFields(self):
+        return [mock.Mock(**{"getName.return_value": f}) for f in self._fields]
+
+
+class _FakeSeq:
+    def __init__(self, items):
+        self._items = items
+
+    def size(self):
+        return len(self._items)
+
+    def apply(self, i):
+        return self._items[i]
+
+    def isEmpty(self):
+        return not self._items
+
+
+def _empty_option():
+    return mock.Mock(**{"nonEmpty.return_value": False})
+
+
+def _fake_create_table(spec_fields: list[str], column) -> mock.Mock:
+    spec = mock.Mock()
+    spec.getClass.return_value = _FakeClass("UnresolvedTableSpec", spec_fields)
+    for option in ("provider", "serde", "location", "collation"):
+        getattr(spec, option).return_value = _empty_option()
+    spec.external.return_value = False
+    spec.optionExpression.return_value.options.return_value = _FakeSeq([])
+    spec.constraints.return_value = _FakeSeq([])
+
+    plan = mock.Mock()
+    plan.getClass.return_value = _FakeClass(
+        "org.apache.spark.sql.catalyst.plans.logical.CreateTable",
+        ["name", "columns", "tableSchema", "partitioning", "tableSpec", "ignoreIfExists"],
+    )
+    plan.tableSpec.return_value = spec
+    plan.columns.return_value = _FakeSeq([column])
+    plan.partitioning.return_value = _FakeSeq([])
+    return plan
+
+
+def _fake_column(**overrides) -> mock.Mock:
+    column = mock.Mock()
+    column.name.return_value = "id"
+    column.getClass.return_value = _FakeClass(
+        "ColumnDefinition",
+        ["name", "dataType", "nullable", "comment", "metadata", "defaultValue", "generationExpression"],
+    )
+    column.defaultValue.return_value = _empty_option()
+    column.generationExpression.return_value = _empty_option()
+    column.metadata.return_value.json.return_value = "{}"
+    column.dataType.return_value.json.return_value = '"integer"'
+    for name, value in overrides.items():
+        setattr(column, name, value)
+    return column
+
+
+def _spark_parsing_to(plan) -> mock.Mock:
+    spark = mock.Mock()
+    spark._jsparkSession.sessionState.return_value.sqlParser.return_value.parsePlan.return_value = plan
+    return spark
+
+
+def test_spark_check_accepts_a_fake_plan_with_only_known_fields():
+    plan = _fake_create_table(["properties", "provider", "comment", "location", "external"], _fake_column())
+    check_declared_ddl_with_spark(_spark_parsing_to(plan), "CREATE TABLE t (id INT)")
+
+
+def test_spark_check_rejects_an_unknown_table_spec_field():
+    # e.g. a clause a later Spark release adds to the table spec: rejected until a rule for it is written
+    plan = _fake_create_table(["properties", "provider", "newClause"], _fake_column())
+    with pytest.raises(DisallowedDDLError, match="unrecognized table spec field 'newClause'"):
+        check_declared_ddl_with_spark(_spark_parsing_to(plan), "CREATE TABLE t (id INT)")
+
+
+def test_spark_check_rejects_an_unknown_column_field():
+    column = _fake_column()
+    column.getClass.return_value = _FakeClass("ColumnDefinition", ["name", "dataType", "defaultExpression"])
+    with pytest.raises(DisallowedDDLError, match="unrecognized column field 'defaultExpression' on column id"):
+        check_declared_ddl_with_spark(_spark_parsing_to(_fake_create_table([], column)), "CREATE TABLE t (id INT)")
+
+
+def test_spark_check_fails_closed_when_an_accessor_fails():
+    # a renamed or broken accessor rejects the statement instead of skipping the rule
+    broken = mock.Mock(side_effect=Py4JError("Method defaultValue([]) does not exist"))
+    plan = _fake_create_table([], _fake_column(defaultValue=broken))
+    with pytest.raises(DisallowedDDLError, match="could not be checked"):
+        check_declared_ddl_with_spark(_spark_parsing_to(plan), "CREATE TABLE t (id INT)")
+
+
+def test_spark_check_rejects_an_unknown_plan_class_with_the_same_simple_name():
+    plan = _fake_create_table([], _fake_column())
+    plan.getClass.return_value = _FakeClass("org.example.CreateTable", [])
+    with pytest.raises(DisallowedDDLError, match="as CreateTable, not as a declaration"):
+        check_declared_ddl_with_spark(_spark_parsing_to(plan), "CREATE TABLE t (id INT)")

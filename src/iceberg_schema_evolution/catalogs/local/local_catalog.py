@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import tempfile
@@ -151,88 +152,184 @@ def apply_declared_ddl_locally(spark: SparkSession, ddl_statement: str):
     spark.sql(ddl_statement)
 
 
-# Logical plans a schema file may produce. Everything else (CreateTableAsSelect, ReplaceTable, CreateTableLikeCommand,
-# CreateTempViewUsing, views, functions, ...) is rejected.
-_DECLARATIVE_PLANS = frozenset({"CreateTable", "CreateNamespace"})
+# The check below is an allow-list over Spark's parsed plan, like sql_parse's over sqlglot's: every class and field it
+# meets must be one it knows to be declarative, so a clause or field a later Spark release adds is rejected until it is
+# reviewed, instead of passing unexamined. Probed on Spark 3.5, 4.0 and 4.1.
+_LOGICAL_PLANS = "org.apache.spark.sql.catalyst.plans.logical."
+_CREATE_TABLE = _LOGICAL_PLANS + "CreateTable"
+_CREATE_NAMESPACE = _LOGICAL_PLANS + "CreateNamespace"
+
+# Fields of the plan nodes. `children` and `nodePatterns` are derived (lazy) values, not parsed input; `columns`
+# (ColumnDefinition) exists from Spark 4.0, before which the columns are the StructFields of `tableSchema`.
+_CREATE_TABLE_FIELDS = frozenset(
+    {"name", "columns", "tableSchema", "partitioning", "tableSpec", "ignoreIfExists", "children", "nodePatterns"}
+)
+_CREATE_NAMESPACE_FIELDS = frozenset({"name", "ifNotExists", "properties", "children", "nodePatterns"})
+
+# Fields of a column: allowed as they are, or (expressions) allowed only when empty.
+_COLUMN_FIELDS = frozenset({"name", "dataType", "nullable", "comment", "metadata"})
+_COLUMN_EXPRESSION_FIELDS = {
+    "defaultValue": "a DEFAULT value on column {}",
+    "generationExpression": "a generated column {}",
+    "identityColumnSpec": "an identity column {}",
+}
+# Column (and struct field) metadata: only a comment. Spark 3.5 keeps defaults and generation expressions here, and
+# Spark 4.x the collation of a nested string.
+_COLUMN_METADATA_KEYS = frozenset({"comment"})
+_KNOWN_METADATA_KEYS = {
+    "CURRENT_DEFAULT": "a DEFAULT value on column {}",
+    "EXISTS_DEFAULT": "a DEFAULT value on column {}",
+    "GENERATION_EXPRESSION": "a generated column {}",
+    "__COLLATIONS": "a collation on column {}",
+}
+
+# Iceberg partition transforms (Spark keeps the name as written), over column references and literal parameters.
+_PARTITION_TRANSFORMS = frozenset(
+    {"identity", "bucket", "truncate", "years", "months", "days", "hours", "date_hour", "year", "month", "day", "hour"}
+)
+_TRANSFORM_ARGUMENTS = frozenset({"FieldReference", "LiteralValue"})
 
 
 def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> None:
     """
     Parses the statement with the session's own parser, which does not execute anything, and raises
-    DisallowedDDLError unless it is a plain CREATE DATABASE or a CREATE TABLE of an Iceberg table without options,
-    column defaults or generated columns.
+    DisallowedDDLError unless it is a plain CREATE DATABASE or a CREATE TABLE of an Iceberg table: provider iceberg or
+    none, no OPTIONS, SerDe, EXTERNAL, LOCATION, constraints or collations, columns without defaults, generated or
+    identity values, and Iceberg partition transforms only.
 
-    The loaders already check every statement with sqlglot (sql_parse), which gives precise error messages; this is the
-    authoritative check, because it is Spark that executes the text: a difference between the two parsers cannot let
-    anything else through.
+    The loaders already check every statement with sqlglot (sql_parse), which gives precise error messages. This check
+    is the authoritative one, because Spark executes the text, and it does not rely on sqlglot: it accepts only what it
+    recognizes in Spark's own plan.
     """
     try:
         plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(ddl_statement)
     except ParseException as e:
         raise DisallowedDDLError(f"Spark could not parse the statement: {str(e).strip().splitlines()[0]}") from e
 
-    plan_name = plan.getClass().getSimpleName()
-    if plan_name not in _DECLARATIVE_PLANS:
-        raise DisallowedDDLError(f"Spark reads this statement as {plan_name}, not as a declaration:\n {ddl_statement}")
-    if plan_name == "CreateTable":
-        _check_spark_create_table(plan, ddl_statement)
-
-
-def _check_spark_create_table(plan, ddl_statement: str) -> None:
-    spec = plan.tableSpec()
-    provider = spec.provider()
-    problems = []
-    if provider.nonEmpty() and provider.get().lower() != "iceberg":
-        problems.append(f"provider {provider.get()}")
-    if spec.serde().nonEmpty():
-        problems.append("a Hive SerDe/storage format")
-    if not spec.optionExpression().options().isEmpty():
-        problems.append("OPTIONS")
-    if spec.external():
-        problems.append("EXTERNAL")
-    if spec.location().nonEmpty():
-        problems.append("LOCATION")
-
-    problems.extend(_column_problems(plan))
+    plan_class = plan.getClass().getName()
+    try:
+        if plan_class == _CREATE_TABLE:
+            problems = _create_table_problems(plan)
+        elif plan_class == _CREATE_NAMESPACE:
+            problems = _unknown_fields(plan, _CREATE_NAMESPACE_FIELDS, "CREATE DATABASE")
+        else:
+            plan_name = plan.getClass().getSimpleName()
+            raise DisallowedDDLError(
+                f"Spark reads this statement as {plan_name}, not as a declaration:\n {ddl_statement}"
+            )
+    except Py4JError as e:
+        # A plan this check cannot read (for example a Spark API change) is rejected, never waved through.
+        raise DisallowedDDLError(
+            f"Spark's plan for this statement could not be checked ({e}):\n {ddl_statement}"
+        ) from e
 
     if problems:
-        raise DisallowedDDLError(f"Spark reads this CREATE TABLE with {', '.join(problems)}:\n {ddl_statement}")
+        raise DisallowedDDLError(f"Spark reads this statement with {', '.join(problems)}:\n {ddl_statement}")
 
 
-# Column metadata keys that carry an expression: Spark 3.5 keeps defaults and generation expressions here.
-_EXPRESSION_METADATA_KEYS = {
-    "CURRENT_DEFAULT": "a DEFAULT value on column {}",
-    "EXISTS_DEFAULT": "a DEFAULT value on column {}",
-    "GENERATION_EXPRESSION": "a generated column {}",
-}
+def _declared_fields(java_object) -> set[str]:
+    """The fields of a Scala case class instance, by name (compiler-generated ones contain a $)."""
+    return {f.getName() for f in java_object.getClass().getDeclaredFields() if "$" not in f.getName()}
 
 
-def _column_problems(plan) -> list[str]:
-    problems = []
-    try:
-        columns = plan.columns()  # Spark 4.x: ColumnDefinition, with these clauses as fields
-    except Py4JError:
-        columns = plan.tableSchema()  # Spark 3.5: StructField, with these clauses in the field metadata
+def _unknown_fields(java_object, allowed: frozenset[str], what: str) -> list[str]:
+    return [f"an unrecognized {what} field '{name}'" for name in sorted(_declared_fields(java_object) - allowed)]
+
+
+def _create_table_problems(plan) -> list[str]:
+    fields = _declared_fields(plan)
+    problems = _unknown_fields(plan, _CREATE_TABLE_FIELDS, "CREATE TABLE")
+    problems += _table_spec_problems(plan.tableSpec())
+    columns = plan.columns() if "columns" in fields else plan.tableSchema()
     for i in range(columns.size()):
-        column = columns.apply(i)
-        name = column.name()
-        if _optional_nonempty(column, "defaultValue"):
-            problems.append(f"a DEFAULT value on column {name}")
-        if _optional_nonempty(column, "generationExpression"):
-            problems.append(f"a generated column {name}")
-        if _optional_nonempty(column, "identityColumnSpec"):
-            problems.append(f"an identity column {name}")
-        metadata = column.metadata()
-        problems.extend(what.format(name) for key, what in _EXPRESSION_METADATA_KEYS.items() if metadata.contains(key))
+        problems += _column_problems(columns.apply(i))
+    problems += _partitioning_problems(plan.partitioning())
     return list(dict.fromkeys(problems))
 
 
-def _optional_nonempty(java_object, method: str) -> bool:
-    """`java_object.method()` is a non-empty Scala Option; False when this Spark version has no such method."""
-    try:
-        return bool(getattr(java_object, method)().nonEmpty())
-    except Py4JError:
-        return False
+def _table_spec_problems(spec) -> list[str]:
+    """Every field of the table spec has a rule; a field without one is rejected."""
+
+    def provider():
+        value = spec.provider()
+        return f"provider {value.get()}" if value.nonEmpty() and value.get().lower() != "iceberg" else None
+
+    rules = {
+        "properties": lambda: None,  # string key/value pairs (TBLPROPERTIES)
+        "comment": lambda: None,
+        "provider": provider,
+        "serde": lambda: "a Hive SerDe/storage format" if spec.serde().nonEmpty() else None,
+        "optionExpression": lambda: "OPTIONS" if not spec.optionExpression().options().isEmpty() else None,
+        "external": lambda: "EXTERNAL" if spec.external() else None,
+        "location": lambda: "LOCATION" if spec.location().nonEmpty() else None,
+        "collation": lambda: "a DEFAULT COLLATION" if spec.collation().nonEmpty() else None,
+        "constraints": lambda: (
+            "table constraints (CHECK, PRIMARY KEY, ...)" if not spec.constraints().isEmpty() else None
+        ),
+    }
+    fields = _declared_fields(spec)
+    problems = [problem for name, rule in rules.items() if name in fields and (problem := rule())]
+    return problems + [f"an unrecognized table spec field '{name}'" for name in sorted(fields - rules.keys())]
+
+
+def _column_problems(column) -> list[str]:
+    name = column.name()
+    column_class = column.getClass().getSimpleName()
+    if column_class not in ("ColumnDefinition", "StructField"):
+        return [f"an unrecognized column type {column_class} for column {name}"]
+
+    fields = _declared_fields(column)
+    problems = [
+        what.format(name)
+        for field, what in _COLUMN_EXPRESSION_FIELDS.items()
+        # Called directly: if the accessor fails, the Py4JError rejects the statement instead of skipping the rule.
+        if field in fields and getattr(column, field)().nonEmpty()
+    ]
+    problems += [
+        f"an unrecognized column field '{field}' on column {name}"
+        for field in sorted(fields - _COLUMN_FIELDS - _COLUMN_EXPRESSION_FIELDS.keys())
+    ]
+    problems += _metadata_problems(json.loads(column.metadata().json()), name)
+    problems += _data_type_problems(json.loads(column.dataType().json()), name)
+    return problems
+
+
+def _metadata_problems(metadata: dict, column: str) -> list[str]:
+    return [
+        _KNOWN_METADATA_KEYS.get(key, f"column metadata {key!r} on column {{}}").format(column)
+        for key in sorted(metadata.keys() - _COLUMN_METADATA_KEYS)
+    ]
+
+
+def _data_type_problems(data_type, column: str) -> list[str]:
+    """Walks a data type's JSON form: nested struct fields' metadata, and collations (`string collate X`)."""
+    problems = []
+    if isinstance(data_type, str):
+        if "collate" in data_type.lower():
+            problems.append(f"a collation on column {column}")
+    elif isinstance(data_type, dict):
+        for field in data_type.get("fields", []):
+            problems += _metadata_problems(field.get("metadata", {}), column)
+            problems += _data_type_problems(field.get("type"), column)
+        for key in ("elementType", "keyType", "valueType"):
+            if key in data_type:
+                problems += _data_type_problems(data_type[key], column)
+    return problems
+
+
+def _partitioning_problems(partitioning) -> list[str]:
+    problems = []
+    for i in range(partitioning.size()):
+        transform = partitioning.apply(i)
+        name = transform.name()
+        arguments = [a.getClass().getSimpleName() for a in transform.arguments()]
+        if (
+            name not in _PARTITION_TRANSFORMS
+            or not set(arguments) <= _TRANSFORM_ARGUMENTS
+            or "FieldReference" not in arguments
+        ):
+            problems.append(f"the partition transform {name}({', '.join(arguments)})")
+    return problems
 
 
 def load_local_catalog(catalog_name: str, run_id: str, config_overrides: dict[str, str] | None = None) -> Catalog:
