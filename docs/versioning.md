@@ -160,7 +160,9 @@ The CI matrix only tests; it never publishes. Every release ships one wheel and 
   that Iceberg dropped can stay on the last Iceberg release that ships its runtime, until we drop the line.
 * **New Python:** append it to `pythons` of the lines whose pyspark supports it, and add the classifier.
 * **New PyIceberg / sqlglot:** widen the cap in `pyproject.toml`, then `uv lock --upgrade-package <name>`. The locked
-  rows test the newest version and the lowest rows test the floor.
+  rows test the newest version and the lowest rows test the floor. The lowest rows lower only direct dependencies,
+  plus SQLAlchemy, pinned to pyiceberg's floor (`SQLALCHEMY_FLOOR` in `ci.yaml`): it is transitive, but how it reads
+  the local catalog's URI has changed between its minors. Raise it when pyiceberg raises its floor.
 * **Dropping a line or Python:** remove it from `SPARK_LINES` and `pyproject.toml`, add the last supporting release
   to the table above, and commit as `feat(deps)!:`.
 
@@ -174,12 +176,24 @@ before it reaches `main`.
 ### Upstream canary
 
 [`upstream-canary.yaml`](../.github/workflows/upstream-canary.yaml) runs weekly and keeps a single issue
-labelled `upstream-canary` up to date. It reports newer Iceberg runtimes per line, new Spark lines that Iceberg
-ships a runtime for, and PyIceberg/sqlglot releases beyond our caps. It also runs the suite on the newest
-PyIceberg and sqlglot, ignoring the caps; green means the cap can be widened. And it runs `pip-audit` over
-`uv.lock` (one export per Spark line, all dependency groups included), so an advisory published against an
-unchanged lock still opens the issue. The same audit
-([`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml)) runs on every PR that changes `uv.lock`.
+labelled `upstream-canary` up to date. It reports newer Iceberg runtimes per line, a newer release of the jars
+every line shares (sqlite-jdbc, which no other report or bot tracks), new Spark lines that Iceberg ships a runtime
+for, and PyIceberg/sqlglot releases beyond our caps. It also runs the suite on the newest PyIceberg and sqlglot,
+ignoring the caps; green means the cap can be widened. And it runs `pip-audit` over `uv.lock`, so an advisory
+published against an unchanged lock still opens the issue.
+
+### Dependency audit
+
+[`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml) runs `pip-audit` over `uv.lock` for each Spark
+line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools).
+
+| Where | When it audits | What fails it |
+|---|---|---|
+| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes `uv.lock` | any advisory |
+| `ci.yaml` in a release | always | a runtime advisory; dev/test ones are only reported |
+| `upstream-canary.yaml`, weekly | always | any advisory (opens the canary issue) |
+
+An advisory that doesn't apply goes into `PIP_AUDIT_ARGS` in the workflow as `--ignore-vuln <ID>`, with the reason.
 
 ## Alternatives considered
 

@@ -62,6 +62,14 @@ jobs:
       - name: Ruff
         run: uv run --no-sync ruff check --output-format=github .
 
+  audit:
+    # pip-audit over uv.lock (dependency-audit.yaml). On a PR: only if it changes uv.lock, and any advisory fails it.
+    # On a release (release.yaml reuses this workflow): always, and only what the wheel and images ship can fail it.
+    uses: ./.github/workflows/dependency-audit.yaml
+    with:
+      changed-only: ${{ github.event_name == 'pull_request' }}
+      gate: ${{ github.event_name == 'pull_request' && 'all' || 'runtime' }}
+
   tests:
     # One row per (Spark line, end of its tested Python range): the lowest Python with the lowest versions
     # pyproject.toml allows (proves the floors, e.g. pyiceberg 0.10.0), the highest Python with uv.lock.
@@ -100,10 +108,14 @@ jobs:
           EXTRA: ${{ matrix.extra }}
           PYTHON: ${{ matrix.python }}
           RESOLUTION: ${{ matrix.resolution }}
+          # pyiceberg's floor for its sql-* extras (>=2.0.18 in 0.10-0.12). lowest-direct lowers only direct
+          # dependencies, so without this both rows would test the newest SQLAlchemy and never 2.0.x.
+          SQLALCHEMY_FLOOR: "2.0.18"
         run: |
           if [ "$RESOLUTION" = lowest ]; then
             # Re-resolves (and rewrites uv.lock in this checkout only) with the lowest allowed direct dependencies.
             uv sync --resolution lowest-direct --all-groups --extra "$EXTRA" --python "$PYTHON"
+            uv pip install "sqlalchemy==$SQLALCHEMY_FLOOR"
           else
             uv sync --frozen --all-groups --extra "$EXTRA" --python "$PYTHON"
           fi
@@ -249,7 +261,7 @@ jobs:
     # The one check that branch rulesets require. The matrix job names change with SPARK_LINES; this name does not.
     # always(): a failed or skipped dependency must report a failure here, not leave the check missing.
     name: ci-ok
-    needs: [matrix, lint, tests, e2e, docker]
+    needs: [matrix, lint, audit, tests, e2e, docker]
     if: always()
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     steps:
