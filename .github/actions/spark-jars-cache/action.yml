@@ -1,0 +1,46 @@
+name: Spark jars cache
+description: >
+  Restores (and with save, also saves) one Spark line's pinned jars from the Actions cache. The key is the line's
+  pinned sha256 list (`jars list`), so a pin bump gets a new entry. Every user runs `jars fetch` on the directory
+  afterwards, which re-verifies each jar against its pin: a cache entry can save a download but never change what
+  runs. Needs the repo checked out and a Python on PATH (jars.py and its config are standard library only).
+
+inputs:
+  spark-line:
+    description: Spark line, e.g. "4.1"
+    required: true
+  path:
+    description: Directory the jars are restored to
+    required: true
+  save:
+    description: '"true" to save the directory at the end of the job on a cache miss (the `jars` job); others only restore'
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # shell: bash runs with -o pipefail, so a failing `jars list` fails here instead of hashing empty input into a
+    # key that never changes.
+    - name: Spark jars cache key
+      id: key
+      shell: bash
+      env:
+        SPARK_LINE: ${{ inputs.spark-line }}
+        PYTHONPATH: ${{ github.workspace }}/src
+      run: |
+        pins=$(python -m iceberg_schema_evolution.jars list --spark-line "$SPARK_LINE" | sha256sum | cut -c1-16)
+        echo "key=spark-jars-${SPARK_LINE}-${pins}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore and save Spark jars
+      if: inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Restore Spark jars
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}
