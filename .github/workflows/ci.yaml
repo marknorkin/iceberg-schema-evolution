@@ -70,11 +70,48 @@ jobs:
       changed-only: ${{ github.event_name == 'pull_request' }}
       gate: ${{ github.event_name == 'pull_request' && 'all' || 'runtime' }}
 
+  jars:
+    # Fetches each Spark line's pinned jars once per run and saves them to the Actions cache; tests, e2e and docker
+    # wait for it and only restore. Without it, a cold cache (a PR's first run, a pin bump, an entry GitHub evicted)
+    # had every job of a line download from Maven Central at once, which is what it rate-limits (HTTP 429), and race
+    # to save the same entry. Caches saved on a PR are visible to that PR only; release.yaml's run (it reuses this
+    # workflow) saves main's, which every PR can restore.
+    name: jars (Spark ${{ matrix.spark }})
+    needs: matrix
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Spark jars cache
+        uses: ./.github/actions/spark-jars-cache
+        with:
+          spark-line: ${{ matrix.spark }}
+          path: ${{ runner.temp }}/spark-jars
+          save: "true"
+
+      # On a miss: downloads with retries and verifies each sha256; the cache action saves the result after the job.
+      # On a hit: only re-verifies.
+      - name: Fetch Spark jars
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+          PYTHONPATH: src
+        run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
+
   tests:
     # One row per (Spark line, end of its tested Python range): the lowest Python with the lowest versions
     # pyproject.toml allows (proves the floors, e.g. pyiceberg 0.10.0), the highest Python with uv.lock.
     name: tests (Spark ${{ matrix.spark }}, Python ${{ matrix.python }}, ${{ matrix.resolution }})
-    needs: matrix
+    needs: [matrix, jars]
     # Self-hosted users: set the repository variable RUNNER (e.g. "self-hosted").
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
@@ -120,6 +157,13 @@ jobs:
             uv sync --frozen --all-groups --extra "$EXTRA" --python "$PYTHON"
           fi
           uv run --no-sync iceberg-schema-evolution --version
+
+      # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
+      - name: Restore Spark jars
+        uses: ./.github/actions/spark-jars-cache
+        with:
+          spark-line: ${{ matrix.spark }}
+          path: ${{ runner.temp }}/spark-jars
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
       # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
@@ -183,7 +227,7 @@ jobs:
   e2e:
     # The full CLI against Postgres + an S3-compatible store (testcontainers), once per Spark line.
     name: e2e (Spark ${{ matrix.spark }}, Python ${{ matrix.python }})
-    needs: matrix
+    needs: [matrix, jars]
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -209,6 +253,13 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-groups --extra "${{ matrix.extra }}" --python "${{ matrix.python }}"
 
+      # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
+      - name: Restore Spark jars
+        uses: ./.github/actions/spark-jars-cache
+        with:
+          spark-line: ${{ matrix.spark }}
+          path: ${{ runner.temp }}/spark-jars
+
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
       # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
       # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
@@ -222,9 +273,12 @@ jobs:
         run: uv run --no-sync task e2e
 
   docker:
-    # Builds each Spark line's image from source (the fallback path for dist and jars) to catch Dockerfile breakage.
+    # Builds each Spark line's image from source (the fallback path for dist) to catch Dockerfile breakage. The jars
+    # come in through the `jars` build context, as in release.yaml: restored from the cache the jars job saved, so
+    # the image builds don't each download them. The Dockerfile's own jar fetch (its fallback for a plain
+    # `docker build .`, which release.yaml overrides too) is built once, for the default line, in the last step.
     name: docker (Spark ${{ matrix.spark }})
-    needs: matrix
+    needs: [matrix, jars]
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -233,6 +287,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Restore Spark jars
+        uses: ./.github/actions/spark-jars-cache
+        with:
+          spark-line: ${{ matrix.spark }}
+          path: ${{ runner.temp }}/spark-jars
+
+      # Verifies every restored jar against its pinned sha256 and downloads (with retries) only what is missing.
+      - name: Fetch Spark jars
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+          PYTHONPATH: src
+        run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
 
@@ -240,6 +313,8 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
+          build-contexts: |
+            jars=${{ runner.temp }}/spark-jars
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
             PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
@@ -257,11 +332,25 @@ jobs:
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
 
+      # The Dockerfile's fallback jar fetch (`jars-fetch` stage: builder venv, maven_repo_url secret mount,
+      # --spark-line), which the build above skips because it supplies the `jars` context. One download per run, on
+      # the default line; it reuses the builder layers of the build above.
+      - name: Build the Dockerfile's own jar fetch
+        if: matrix.default
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: jars-fetch
+          build-args: |
+            SPARK_LINE=${{ matrix.spark }}
+            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+          push: false
+
   ci-ok:
     # The one check that branch rulesets require. The matrix job names change with SPARK_LINES; this name does not.
     # always(): a failed or skipped dependency must report a failure here, not leave the check missing.
     name: ci-ok
-    needs: [matrix, lint, audit, tests, e2e, docker]
+    needs: [matrix, lint, audit, jars, tests, e2e, docker]
     if: always()
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     steps:

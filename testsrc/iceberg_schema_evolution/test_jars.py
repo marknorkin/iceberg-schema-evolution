@@ -1,8 +1,11 @@
 import base64
+import email.message
+import email.utils
 import hashlib
 import http.client
 import io
 import urllib.error
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -117,10 +120,14 @@ def test_fetch_rejects_unsupported_scheme(tmp_path):
 
 
 HTTPS_REPO = "https://repo.example.com/m2"
+NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
-def _http_error(code: int) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError(HTTPS_REPO, code, "boom", None, None)
+def _http_error(code: int, retry_after: str | None = None, msg: str = "boom") -> urllib.error.HTTPError:
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(HTTPS_REPO, code, msg, headers, None)
 
 
 class _TruncatedResponse(io.BytesIO):
@@ -135,8 +142,12 @@ class _TruncatedResponse(io.BytesIO):
 
 @pytest.fixture
 def fake_http(monkeypatch):
-    """Patch the network: each call to _open_url consumes the next scripted outcome (exception or bytes body)."""
-    state = {"outcomes": [], "calls": 0, "sleeps": []}
+    """
+    Patch the network: each call to _open_url consumes the next scripted outcome (exception or bytes body).
+    Sleeps are recorded, not slept; the jitter picks the top of its range (state["jitter"] can change that);
+    the clock is frozen at NOW.
+    """
+    state = {"outcomes": [], "calls": 0, "sleeps": [], "jitter_ranges": [], "jitter": lambda low, high: high}
 
     def open_url(url):
         state["calls"] += 1
@@ -145,19 +156,110 @@ def fake_http(monkeypatch):
             raise outcome
         return outcome if isinstance(outcome, io.BytesIO) else io.BytesIO(outcome)
 
+    def uniform(low, high):
+        state["jitter_ranges"].append((low, high))
+        return state["jitter"](low, high)
+
     monkeypatch.setattr(jars, "_open_url", open_url)
     monkeypatch.setattr(jars, "_sleep", state["sleeps"].append)
+    monkeypatch.setattr(jars, "_uniform", uniform)
+    monkeypatch.setattr(jars, "_now", lambda: NOW)
     return state
 
 
-def test_fetch_retries_transient_errors_with_backoff(tmp_path, fake_http):
-    fake_http["outcomes"] = [_http_error(503), _http_error(429), CONTENT]
+def _transient_errors() -> list[BaseException]:
+    return [
+        _http_error(503),
+        _http_error(429),
+        urllib.error.URLError("connection refused"),
+        _http_error(500),
+        TimeoutError("read timed out"),
+    ]
+
+
+def test_fetch_retries_transient_errors_with_capped_exponential_backoff(tmp_path, fake_http):
+    fake_http["outcomes"] = [*_transient_errors(), CONTENT]
 
     jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
 
-    assert fake_http["calls"] == 3
-    assert fake_http["sleeps"] == [2.0, 4.0]
+    assert jars._ATTEMPTS == 6
+    assert fake_http["calls"] == 6
+    # Ceilings 4 * 2^(n-1), the last one capped at 60s; each delay is drawn from [ceiling/2, ceiling].
+    assert fake_http["jitter_ranges"] == [(2.0, 4.0), (4.0, 8.0), (8.0, 16.0), (16.0, 32.0), (30.0, 60.0)]
+    assert fake_http["sleeps"] == [4.0, 8.0, 16.0, 32.0, 60.0]
     assert (tmp_path / _jar().file_name).read_bytes() == CONTENT
+
+
+def test_fetch_backoff_lower_bound(tmp_path, fake_http):
+    fake_http["outcomes"] = [*_transient_errors(), CONTENT]
+    fake_http["jitter"] = lambda low, high: low
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["sleeps"] == [2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+def test_backoff_is_jittered_within_its_range_and_capped():
+    error = urllib.error.URLError("connection reset")
+    for attempt, (low, high) in enumerate([(2, 4), (4, 8), (8, 16), (16, 32), (30, 60), (30, 60), (30, 60)], 1):
+        delays = {jars._retry_delay(error, attempt)[0] for _ in range(50)}
+        assert all(low <= d <= high for d in delays)
+        assert len(delays) > 1  # actually random, so parallel jobs spread out
+
+
+def _in(seconds: float) -> str:
+    return email.utils.format_datetime(NOW + timedelta(seconds=seconds), usegmt=True)
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected"),
+    [
+        pytest.param("7", 7.0, id="seconds"),
+        pytest.param(" 12 ", 12.0, id="seconds-with-spaces"),
+        pytest.param("0", 4.0, id="zero-keeps-the-backoff"),
+        pytest.param("3600", 60.0, id="seconds-capped"),
+        pytest.param(_in(25), 25.0, id="http-date"),
+        pytest.param(_in(900), 60.0, id="http-date-capped"),
+        pytest.param(_in(-30), 4.0, id="http-date-in-the-past-keeps-the-backoff"),
+        pytest.param("2", 4.0, id="shorter-than-the-backoff-keeps-the-backoff"),
+        pytest.param("Fri, 02 Jan 2026 03:04:35 -0000", 30.0, id="http-date-no-zone"),
+        pytest.param("soon", 4.0, id="garbage-falls-back-to-backoff"),
+        pytest.param("-5", 4.0, id="negative-falls-back-to-backoff"),
+        pytest.param("1.5", 4.0, id="fraction-falls-back-to-backoff"),
+        pytest.param("", 4.0, id="empty-falls-back-to-backoff"),
+        # parsedate_to_datetime raises OverflowError for this zone on Python 3.11-3.12, ValueError on 3.13+
+        pytest.param("Fri, 02 Jan 2026 03:04:35 +99999999999999999999", 4.0, id="overflowing-zone-falls-back"),
+    ],
+)
+@pytest.mark.parametrize("code", [429, 503])
+def test_fetch_honors_retry_after(tmp_path, fake_http, code, retry_after, expected):
+    fake_http["outcomes"] = [_http_error(code, retry_after), CONTENT]
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["calls"] == 2
+    assert fake_http["sleeps"] == [expected]
+
+
+def test_fetch_ignores_retry_after_on_other_errors(tmp_path, fake_http):
+    fake_http["outcomes"] = [_http_error(500, "45"), _http_error(429), CONTENT]  # second: 429 without Retry-After
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["sleeps"] == [4.0, 8.0]
+
+
+def test_fetch_logs_each_retry(tmp_path, fake_http, capsys):
+    fake_http["outcomes"] = [_http_error(429, "7", msg="Too Many Requests"), _http_error(502), CONTENT]
+    fake_http["jitter"] = lambda low, high: 6.27
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    err = capsys.readouterr().err.splitlines()
+    assert err == [
+        "  attempt 1/6 failed (HTTP Error 429: Too Many Requests); retrying in 7.0s (Retry-After)",
+        "  attempt 2/6 failed (HTTP Error 502: boom); retrying in 6.3s (backoff)",
+    ]
 
 
 def test_fetch_retry_rewrites_truncated_download_from_scratch(tmp_path, fake_http):
@@ -168,13 +270,15 @@ def test_fetch_retry_rewrites_truncated_download_from_scratch(tmp_path, fake_htt
     assert (tmp_path / _jar().file_name).read_bytes() == CONTENT
 
 
-def test_fetch_does_not_retry_client_errors(tmp_path, fake_http):
-    fake_http["outcomes"] = [_http_error(404)]
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 410])
+def test_fetch_does_not_retry_client_errors(tmp_path, fake_http, code):
+    fake_http["outcomes"] = [_http_error(code, retry_after="5")]
 
-    with pytest.raises(jars.JarError, match="HTTP Error 404"):
+    with pytest.raises(jars.JarError, match=f"HTTP Error {code}"):
         jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
     assert fake_http["calls"] == 1
     assert fake_http["sleeps"] == []
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_fetch_gives_up_after_max_attempts_and_cleans_up(tmp_path, fake_http):
@@ -183,6 +287,7 @@ def test_fetch_gives_up_after_max_attempts_and_cleans_up(tmp_path, fake_http):
     with pytest.raises(jars.JarError, match="HTTP Error 503"):
         jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
     assert fake_http["calls"] == jars._ATTEMPTS
+    assert len(fake_http["sleeps"]) == jars._ATTEMPTS - 1  # no sleep after the last attempt
     assert list(tmp_path.iterdir()) == []
 
 

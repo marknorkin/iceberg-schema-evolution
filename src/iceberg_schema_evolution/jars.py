@@ -14,13 +14,18 @@ pyspark; `list` defaults to every line.
 The repository defaults to $MAVEN_REPO_URL, then Maven Central. Any mirror that serves the
 standard Maven layout works (Nexus, Artifactory, CodeArtifact, ...). Credentials may be
 embedded in the URL (https://user:token@host/path); they are never printed.
+
+Transient failures (rate limiting, 5xx, dropped connections) are retried for a few minutes (see _ATTEMPTS).
+Keep this module (and config.py, which it imports) standard-library only.
 """
 
 import argparse
 import base64
+import email.utils
 import hashlib
 import http.client
 import os
+import random
 import sys
 import tempfile
 import time
@@ -28,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from iceberg_schema_evolution.catalogs.local.config import (
@@ -42,10 +48,19 @@ from iceberg_schema_evolution.catalogs.local.config import (
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2"
 MAVEN_REPO_URL_ENV = "MAVEN_REPO_URL"
 _CHUNK = 1024 * 1024
-# Transient failures (429, 5xx, dropped connections) are retried with exponential backoff: 2s, 4s.
-_ATTEMPTS = 3
-_BACKOFF_SECONDS = 2.0
+# Retry policy for transient failures (429, 5xx, dropped connections). Many CI jobs fetch from Maven Central at
+# once and it answers 429 for a while, so: up to 6 attempts, with exponential backoff and "equal" jitter between
+# them. Retry n waits a random time in [ceiling/2, ceiling], ceiling = 4s * 2^(n-1) capped at 60s (4, 8, 16, 32,
+# 60): 1 to 2 minutes of waiting in all, and the jitter keeps parallel jobs from retrying in lockstep. A 429 or 503
+# with a valid Retry-After header (seconds or HTTP-date) waits what the server asks when that is longer, capped at
+# 60s too, so at most 5 minutes of waiting in all. The backoff stays the floor: "Retry-After: 0" or a past date must
+# not turn the retries into a burst.
+_ATTEMPTS = 6
+_BACKOFF_BASE_SECONDS = 4.0
+_MAX_DELAY_SECONDS = 60.0
+_RETRY_AFTER_CODES = (429, 503)
 _sleep = time.sleep  # patched in tests
+_uniform = random.uniform  # patched in tests
 
 
 class JarError(RuntimeError):
@@ -105,8 +120,45 @@ def _is_transient(error: BaseException) -> bool:
     return isinstance(error, (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError))
 
 
+def _now() -> datetime:  # patched in tests
+    return datetime.now(UTC)
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Seconds to wait from a Retry-After value (delta-seconds or HTTP-date), or None if missing or invalid."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except Exception:  # any unparsable date (e.g. OverflowError on a huge zone) means "no hint"
+        return None
+    if when.tzinfo is None:  # "-0000" zone: RFC 5322 says UTC
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - _now()).total_seconds())
+
+
+def _retry_delay(error: BaseException, attempt: int) -> tuple[float, str]:
+    """
+    Seconds to wait after failed attempt number `attempt` (1-based), and where that number came from: the jittered
+    backoff, or a server's Retry-After when it asks for longer.
+    """
+    ceiling = min(_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), _MAX_DELAY_SECONDS)
+    backoff = _uniform(ceiling / 2, ceiling)
+    if isinstance(error, urllib.error.HTTPError) and error.code in _RETRY_AFTER_CODES and error.headers is not None:
+        retry_after = _parse_retry_after(error.headers.get("Retry-After"))
+        if retry_after is not None and retry_after > backoff:
+            return min(retry_after, _MAX_DELAY_SECONDS), "Retry-After"
+    return backoff, "backoff"
+
+
 def _download(url: str, target: Path, label: str) -> None:
-    """Stream url into target, retrying transient errors on http(s). Each attempt rewrites target from scratch."""
+    """
+    Stream url into target, retrying transient errors on http(s) (policy above _ATTEMPTS).
+    Each attempt rewrites target from scratch.
+    """
     attempts = _ATTEMPTS if urllib.parse.urlsplit(url).scheme in ("http", "https") else 1
     for attempt in range(1, attempts + 1):
         try:
@@ -117,8 +169,8 @@ def _download(url: str, target: Path, label: str) -> None:
         except Exception as e:
             if attempt == attempts or not _is_transient(e):
                 raise JarError(f"Failed to download {label} from {redact_url(url)}: {e}") from e
-            delay = _BACKOFF_SECONDS * 2 ** (attempt - 1)
-            print(f"  attempt {attempt}/{attempts} failed ({e}); retrying in {delay:g}s", file=sys.stderr)
+            delay, source = _retry_delay(e, attempt)
+            print(f"  attempt {attempt}/{attempts} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
             _sleep(delay)
 
 
