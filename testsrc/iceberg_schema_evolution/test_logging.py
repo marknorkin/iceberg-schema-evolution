@@ -1,3 +1,4 @@
+import io
 import logging
 from unittest.mock import MagicMock, patch
 
@@ -64,3 +65,25 @@ def test_conftest_quiets_py4j(monkeypatch):
     monkeypatch.setattr(py4j, "level", logging.NOTSET)
     quiet_background_loggers()
     assert py4j.getEffectiveLevel() >= logging.WARNING
+
+
+def test_log_messages_are_not_rich_markup():
+    """The handler setup_logging installs prints a message with markup in it as is (data, not styling)."""
+    from rich.console import Console
+
+    from iceberg_schema_evolution import logging as tool_logging
+
+    out = Console(record=True, width=200, file=io.StringIO())
+    # Only the handler is used, on a private logger: the root logger (and pytest's capture on it) stays untouched.
+    with patch.object(tool_logging, "console", out), patch("logging.basicConfig") as basic_config:
+        setup_logging()
+    (handler,) = basic_config.call_args.kwargs["handlers"]
+    logger = logging.getLogger("iceberg_schema_evolution.test.markup_check")
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.warning("Loaded [bold red]FAKE[/bold red] from '[link=x]y[/link]'")
+    finally:
+        logger.removeHandler(handler)
+
+    assert "Loaded [bold red]FAKE[/bold red] from '[link=x]y[/link]'" in out.export_text()

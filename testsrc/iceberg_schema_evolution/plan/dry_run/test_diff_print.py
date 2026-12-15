@@ -159,3 +159,59 @@ def test_print_table_diff_format_version_upgrade_and_downgrade(console):
     assert "Format Version Upgrade v1 -> v2" in output
     assert "--allow-format-upgrade" in output
     assert "Format Version v2 -> v1: no downgrades" in output
+
+
+MARKUP = "[red]x[/red]"
+
+
+def test_print_visual_diff_table_shows_markup_in_data_literally(console):
+    schema_diff = SchemaDiff(
+        columns_to_add=[NestedField(1, f"new_{MARKUP}", IntegerType(), required=False)],
+        columns_to_drop=[f"old_{MARKUP}"],
+        columns_to_alter=[{"column": f"alt_{MARKUP}", "desired": f"type {MARKUP}"}],
+    )
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=schema_diff,
+        properties_to_set={"p": MARKUP, f"k_{MARKUP}": "v"},
+        properties_to_remove=[f"gone_{MARKUP}"],
+    )
+
+    print_visual_diff(console, f"db.{MARKUP}", diff)
+    output = console.export_text()
+
+    for literal in (
+        f"TABLE UPDATE: db.{MARKUP}",
+        f"new_{MARKUP}",
+        f"old_{MARKUP}",
+        f"alt_{MARKUP}",
+        f"type {MARKUP}",
+        f"k_{MARKUP}",
+        f"gone_{MARKUP}",
+    ):
+        assert literal in output
+    assert MARKUP in output.split("Table Properties")[1]  # the property value
+
+
+def test_print_visual_diff_database_shows_markup_in_data_literally(console):
+    diff = DatabaseDiff(
+        has_changes=True, properties_to_set={f"k_{MARKUP}": MARKUP}, properties_to_remove=[f"gone_{MARKUP}"]
+    )
+
+    print_visual_diff(console, f"db_{MARKUP}", diff)
+    output = console.export_text()
+
+    assert f"DATABASE UPDATE: db_{MARKUP}" in output
+    assert f"k_{MARKUP}" in output
+    assert f"SET '{MARKUP}'" in output
+    assert f"gone_{MARKUP}" in output
+
+
+def test_print_visual_diff_value_cannot_forge_a_row(console):
+    """A value cannot close the cell's style and print its own colored text."""
+    forged = "x[/green] [red]REMOVED[/red]"
+    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": forged})
+
+    print_visual_diff(console, "t", diff)
+
+    assert forged in console.export_text()

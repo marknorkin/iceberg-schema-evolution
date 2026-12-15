@@ -26,7 +26,8 @@ def setup_logging(log_level: str = "INFO"):
                 console=console,  # pass the shared console here
                 rich_tracebacks=True,
                 show_path=False,
-                markup=True,
+                # No markup: log messages interpolate data (paths, names, exception text), which must print as is.
+                markup=False,
             )
         ],
     )

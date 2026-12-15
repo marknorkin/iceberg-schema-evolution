@@ -1,10 +1,11 @@
 import logging
 import sys
 import traceback
-import uuid
 
 from rich.console import Console
+from rich.markup import escape
 
+from iceberg_schema_evolution.catalogs.local.config import local_run_dir
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files import yaml_schemas_file_loader
@@ -66,25 +67,28 @@ def main(argv: list[str] = None):
 
     except Exception as e:
         console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
-        console.print(f"Error: {str(e)}")
+        # Exception text carries data (names, values, paths) from the schema files and the target: never markup.
+        console.print(f"Error: {escape(str(e))}")
         if args.mode == "apply":
             traceback.print_exc()
         sys.exit(1)
 
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
-    run_id = f"run_id_{uuid.uuid4().hex}"
-
     console.print("[bold]1. Loading Local Definitions...[/bold]")
     loaded_ddls = _load_ddl_files(args.schemas_dir, args.ddl_format)
     console.print(f"   Found {len(loaded_ddls.databases)} databases to process.")
 
     console.print("[bold]2. Materializing Local State...[/bold]")
     spark_overrides = dict(getattr(args, "spark_conf", None) or [])
-    with create_spark_session(LOCAL_ICEBERG_CATALOG_NAME, run_id, spark_overrides or None) as spark:
+    # The run dir is removed only after the Spark session has stopped, also when the run fails.
+    with (
+        local_run_dir() as run_dir,
+        create_spark_session(LOCAL_ICEBERG_CATALOG_NAME, run_dir, spark_overrides or None) as spark,
+    ):
         materialize_local_state(spark, loaded_ddls, DDLsFileFormat[args.ddl_format.upper()])
 
-        local_catalog = load_local_catalog(LOCAL_ICEBERG_CATALOG_NAME, run_id)
+        local_catalog = load_local_catalog(LOCAL_ICEBERG_CATALOG_NAME, run_dir)
         target_catalog = _init_target_catalog(args)
         console.print("   [green]✓ Local staging & Target connection ready.[/green]\n")
 
@@ -124,7 +128,7 @@ def _report_changes(console: Console, plans: list[EvolutionPlan]):
             continue
         changes_found = True
         if plan.action == PlanAction.DROP:
-            console.print(f"[bold red]DROP DETECTED[/bold red]: {plan.identifier.fully_qualified_name}")
+            console.print(f"[bold red]DROP DETECTED[/bold red]: {escape(plan.identifier.fully_qualified_name)}")
         else:
             print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
 
@@ -153,7 +157,7 @@ def _execute_plans(
         return
 
     for plan in pending_plans:
-        ident_str = plan.identifier.fully_qualified_name
+        ident_str = escape(plan.identifier.fully_qualified_name)
         action_str = f"{plan.action.value}"
         console.print(f"Applying [bold]{action_str}[/bold] on [cyan]{ident_str}[/cyan]...", end=" ")
 
@@ -213,9 +217,8 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
         try:
             tables = catalog.list_tables(plan.identifier.db)
             if tables:
-                console.print(
-                    f"\n      [dim]Recursively dropping {len(tables)} tables in {plan.identifier.db}...[/dim]", end=" "
-                )
+                db_name = escape(str(plan.identifier.db))
+                console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
                 for tbl in tables:
                     catalog.drop_table(tbl)
         except Exception:

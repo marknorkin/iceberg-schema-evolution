@@ -10,7 +10,7 @@ from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
-from iceberg_schema_evolution.main import _execute_plans, run_schema_evolution_pipeline
+from iceberg_schema_evolution.main import _execute_plans, _report_changes, main, run_schema_evolution_pipeline
 from iceberg_schema_evolution.plan.models import PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
@@ -392,3 +392,79 @@ def test_pipeline_sql_database_reserved_dbproperty_fails_before_spark(pipeline_a
     ):
         run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
     spark.assert_not_called()
+
+
+def _run_dirs_seen_by(spark_factory):
+    return [c.args[1] for c in spark_factory.call_args_list]
+
+
+def test_pipeline_removes_the_run_dir_when_it_fails(pipeline_args, console, unique_db_name):
+    write_valid_yaml_configs(Path(pipeline_args.schemas_dir), unique_db_name, "t")
+    seen_while_running = []
+
+    def fail(*_):
+        run_dir = _run_dirs_seen_by(spark)[0]
+        seen_while_running.append(run_dir.root.is_dir())
+        raise RuntimeError("materialization failed")
+
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main.materialize_local_state", side_effect=fail),
+        pytest.raises(RuntimeError, match="materialization failed"),
+    ):
+        run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
+
+    (run_dir,) = _run_dirs_seen_by(spark)
+    assert seen_while_running == [True]
+    assert not run_dir.root.exists()
+    # The session is stopped (context exit) before its directory is removed.
+    spark.return_value.__exit__.assert_called_once()
+
+
+def test_pipeline_removes_the_run_dir_after_success(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    write_valid_yaml_configs(Path(pipeline_args.schemas_dir), unique_db_name, "t")
+    pipeline_args.mode = "dry-run"
+    mock_spark_ctx = MagicMock()
+    mock_spark_ctx.__enter__.return_value = isolated_spark_session
+    with (
+        patch("iceberg_schema_evolution.main._init_target_catalog", return_value=isolated_target_catalog),
+        patch("iceberg_schema_evolution.main.load_local_catalog", return_value=isolated_source_catalog) as local,
+        patch("iceberg_schema_evolution.main.create_spark_session", return_value=mock_spark_ctx) as spark,
+    ):
+        run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
+
+    (run_dir,) = _run_dirs_seen_by(spark)
+    assert local.call_args.args[1] == run_dir
+    assert not run_dir.root.exists()
+
+
+def test_main_prints_the_error_literally(pipeline_args, monkeypatch):
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.mode = "dry-run"
+    pipeline_args.log_level = "INFO"
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch(
+            "iceberg_schema_evolution.main.run_schema_evolution_pipeline",
+            side_effect=ValueError("bad value '[green]✅ Schema Evolution Completed Successfully![/green]'"),
+        ),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
+
+    assert exit_info.value.code == 1
+    assert "Error: bad value '[green]✅ Schema Evolution Completed Successfully![/green]'" in out.export_text()
+
+
+def test_report_changes_prints_a_dropped_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    plan = MagicMock(action=PlanAction.DROP)
+    plan.identifier.fully_qualified_name = "db.[bold green]t[/bold green]"
+
+    _report_changes(out, [plan])
+
+    assert "DROP DETECTED: db.[bold green]t[/bold green]" in out.export_text()

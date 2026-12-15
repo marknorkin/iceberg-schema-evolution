@@ -1,4 +1,8 @@
 import logging
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -161,34 +165,68 @@ class LocalPySparkConfig:
     JARS_DIR_ENV: str = "SCHEMA_EVOLUTION_JARS_DIR"
 
 
+RUN_DIR_PREFIX = "iceberg-schema-evolution-"
+
+
 @dataclass(frozen=True)
-class LocalIcebergCatalogConfig:
-    def get_warehouse_path(self, run_id: str) -> str:
-        p = f"/tmp/iceberg_warehouse/{run_id}"
-        Path(p).mkdir(parents=True, exist_ok=True)
-        logger.debug(f"Local Iceberg warehouse: {p}")
-        return p
+class LocalRunDir:
+    """
+    The private working directory of one run: the local catalog's SQLite DB and warehouse, Spark's scratch space and
+    (with pre-downloaded jars) the Ivy settings dir. It holds the desired state between materialization and the
+    PyIceberg read, so no other user may be able to read or replace anything in it.
+    """
 
-    def get_sqllite_db_path(self, run_id: str) -> str:
-        p = f"/tmp/iceberg_db/{run_id}/iceberg_local.db"
-        Path(p).parent.mkdir(parents=True, exist_ok=True)
-        logger.debug(f"Local Iceberg catalog DB: {p}")
-        return p
+    root: Path
 
-    def get_pyiceberg_uri(self, run_id: str) -> str:
+    @property
+    def warehouse(self) -> Path:
+        return self.root / "warehouse"
+
+    @property
+    def sqlite_db(self) -> Path:
+        return self.root / "iceberg_local.db"
+
+    @property
+    def spark_local_dir(self) -> Path:
+        return self.root / "spark-local"
+
+    @property
+    def ivy_dir(self) -> Path:
+        return self.root / "ivy"
+
+    @property
+    def pyiceberg_uri(self) -> str:
         # SQLAlchemy's pysqlite dialect takes only sqlite3.connect() arguments here: `timeout` (seconds) is its
         # busy timeout. Pragmas such as journal_mode are ignored (SQLAlchemy 2.1 warns); WAL is a property of the
-        # database file, which the Spark side (get_spark_uri) creates and sets first.
-        return f"sqlite:///{self.get_sqllite_db_path(run_id)}?timeout=30"
+        # database file, which the Spark side (spark_uri) creates and sets first.
+        return f"sqlite:///{self.sqlite_db}?timeout=30"
 
-    def get_spark_uri(self, run_id: str) -> str:
-        return f"jdbc:sqlite:{self.get_sqllite_db_path(run_id)}?journal_mode=WAL&busy_timeout=30000"
+    @property
+    def spark_uri(self) -> str:
+        return f"jdbc:sqlite:{self.sqlite_db}?journal_mode=WAL&busy_timeout=30000"
+
+
+@contextmanager
+def local_run_dir() -> Iterator[LocalRunDir]:
+    """
+    Creates the run's directory with tempfile.mkdtemp (a fresh, unpredictable name, mode 0700, owned by this user),
+    and removes it on exit, whether the run succeeded or not.
+    """
+    run_dir = LocalRunDir(Path(tempfile.mkdtemp(prefix=RUN_DIR_PREFIX)))
+    try:
+        run_dir.warehouse.mkdir()
+        logger.debug(f"Local run directory: {run_dir.root}")
+        yield run_dir
+    finally:
+        try:
+            shutil.rmtree(run_dir.root)
+        except OSError as e:
+            logger.warning(f"Could not remove the local run directory {run_dir.root}: {e}")
 
 
 @dataclass(frozen=True)
 class GlobalConfig:
     spark: LocalPySparkConfig = LocalPySparkConfig()
-    local_ice_catalog: LocalIcebergCatalogConfig = LocalIcebergCatalogConfig()
 
 
 CONFIG = GlobalConfig()

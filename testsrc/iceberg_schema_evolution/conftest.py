@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from pyiceberg.catalog import load_catalog
 
+from iceberg_schema_evolution.catalogs.local.config import LocalRunDir
 from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
 
 
@@ -94,7 +95,9 @@ def _create_spark_session_helper(env_config_entry):
     with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            return create_spark_session(catalog_name, "not_needed_will_be_overridden", spark_config_overrides=overrides)
+            # The catalog URI and warehouse are overridden; the run dir still holds the session's scratch space.
+            run_dir = LocalRunDir(Path(warehouse).parent / f"spark_run_{catalog_name}")
+            return create_spark_session(catalog_name, run_dir, spark_config_overrides=overrides)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
