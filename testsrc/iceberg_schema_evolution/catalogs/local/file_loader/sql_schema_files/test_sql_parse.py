@@ -387,6 +387,10 @@ REJECTED_DDL = [
     ("CREATE TABLE sales.t (id INT PRIMARY KEY) USING iceberg", "column constraint"),
     ("CREATE TABLE sales.t (s STRING COLLATE UTF8_LCASE) USING iceberg", "column constraint"),
     ("CREATE TABLE sales.t (s STRUCT<x: STRING COLLATE UTF8_LCASE>) USING iceberg", "column constraint"),
+    # collations in element positions (Spark 4.0.0 leaves these out of the type's JSON form; sqlglot 28.5
+    # cannot parse them, which rejects them too)
+    ("CREATE TABLE sales.t (s ARRAY<STRING COLLATE UNICODE_CI>) USING iceberg", "data type|parse"),
+    ("CREATE TABLE sales.t (m MAP<STRING, STRING COLLATE UNICODE_CI>) USING iceberg", "data type|parse"),
     ("CREATE TABLE sales.t (s STRING) USING iceberg DEFAULT COLLATION UTF8_LCASE", "Unsupported CREATE syntax"),
     ("CREATE TABLE sales.t (id INT) USING iceberg CLUSTER BY (id)", "clause"),
     # function calls outside partition transforms, or transforms over something other than a column

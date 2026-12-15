@@ -11,7 +11,10 @@ from pyspark.errors import ParseException
 from pyspark.sql import SparkSession
 
 from iceberg_schema_evolution.catalogs.local.config import CONFIG, select_spark_line
-from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import DisallowedDDLError
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
+    ICEBERG_PARTITION_TRANSFORMS,
+    DisallowedDDLError,
+)
 from iceberg_schema_evolution.jars import resolve_local_jars
 
 logger = logging.getLogger(__name__)
@@ -183,10 +186,8 @@ _KNOWN_METADATA_KEYS = {
     "__COLLATIONS": "a collation on column {}",
 }
 
-# Iceberg partition transforms (Spark keeps the name as written), over column references and literal parameters.
-_PARTITION_TRANSFORMS = frozenset(
-    {"identity", "bucket", "truncate", "years", "months", "days", "hours", "date_hour", "year", "month", "day", "hour"}
-)
+# Partition transforms: the same Iceberg transform names as the sqlglot check (Spark keeps the name as written), over
+# column references and literal parameters.
 _TRANSFORM_ARGUMENTS = frozenset({"FieldReference", "LiteralValue"})
 
 
@@ -329,7 +330,7 @@ def _partitioning_problems(partitioning) -> list[str]:
         name = transform.name()
         arguments = [a.getClass().getSimpleName() for a in transform.arguments()]
         if (
-            name not in _PARTITION_TRANSFORMS
+            name not in ICEBERG_PARTITION_TRANSFORMS
             or not set(arguments) <= _TRANSFORM_ARGUMENTS
             or "FieldReference" not in arguments
         ):

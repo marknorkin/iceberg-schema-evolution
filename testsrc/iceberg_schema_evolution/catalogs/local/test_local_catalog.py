@@ -302,6 +302,14 @@ def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_sessi
         ("CREATE TABLE db.t (s STRING COLLATE UTF8_LCASE) USING iceberg", "collation on column s|could not parse"),
         ("CREATE TABLE db.t (s STRUCT<x: STRING COLLATE UTF8_LCASE>) USING iceberg", "collation on column s|could not"),
         (
+            "CREATE TABLE db.t (s ARRAY<STRING COLLATE UNICODE_CI>) USING iceberg",
+            "collation on column s|could not parse",
+        ),
+        (
+            "CREATE TABLE db.t (m MAP<STRING, STRING COLLATE UNICODE_CI>) USING iceberg",
+            "collation on column m|could not",
+        ),
+        (
             "CREATE TABLE db.t (s STRING) USING iceberg DEFAULT COLLATION UTF8_LCASE",
             "DEFAULT COLLATION|could not parse",
         ),

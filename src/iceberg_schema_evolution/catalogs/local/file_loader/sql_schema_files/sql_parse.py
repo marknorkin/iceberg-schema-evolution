@@ -190,7 +190,8 @@ _ALLOWED_CREATE_ARGS = frozenset({"this", "kind", "exists", "properties"})
 _ALLOWED_TABLE_ARGS = frozenset({"this", "db", "catalog"})
 
 # Iceberg partition transforms accepted by Spark's PARTITIONED BY, by name (sqlglot parses most as exp.Anonymous).
-_PARTITION_TRANSFORMS = frozenset(
+# Shared with the Spark-side check (local_catalog), so both accept the same transforms.
+ICEBERG_PARTITION_TRANSFORMS = frozenset(
     {"identity", "bucket", "truncate", "years", "months", "days", "hours", "date_hour", "year", "month", "day", "hour"}
 )
 # Transforms sqlglot recognizes as typed nodes instead of exp.Anonymous.
@@ -381,7 +382,7 @@ def _check_partition_field(field: exp.Expression, identifier: IcebergIdentifier)
     if isinstance(field, exp.Identifier) or (isinstance(field, exp.Column) and isinstance(field.this, exp.Identifier)):
         return
     is_transform = isinstance(field, _PARTITION_TRANSFORM_NODES) or (
-        isinstance(field, exp.Anonymous) and field.name.lower() in _PARTITION_TRANSFORMS
+        isinstance(field, exp.Anonymous) and field.name.lower() in ICEBERG_PARTITION_TRANSFORMS
     )
     arguments = list(field.iter_expressions()) if is_transform else []
     if (
