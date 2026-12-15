@@ -3,6 +3,8 @@ import logging
 import os
 import tempfile
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from py4j.protocol import Py4JError
@@ -141,7 +143,30 @@ def create_spark_session(
     for key, value in base_conf.items():
         builder = builder.config(key, value)
 
-    return builder.getOrCreate()
+    with _env_hidden_from_jvm():
+        return builder.getOrCreate()
+
+
+# Credentials the tool reads but doesn't manage: PyArrow reads AWS_* (default credential chain) and libpq reads PG*
+# (PGPASSWORD, PGPASSFILE, ...) lazily, so they stay in os.environ. The local Spark run needs none of them (SQLite and a
+# local warehouse), so the JVM, which runs next to untrusted schema input, is started without them. The tool's own
+# credential variables are already gone by then (cmd_arg_parse.scrub_secret_env).
+_ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG")
+
+
+@contextmanager
+def _env_hidden_from_jvm() -> Iterator[None]:
+    """
+    Removes the credential env vars while the Spark JVM is launched, then restores them. PySpark copies os.environ
+    once, when it starts the gateway, so the JVM never sees them.
+    """
+    hidden = {name: value for name, value in os.environ.items() if name.startswith(_ENV_PREFIXES_HIDDEN_FROM_JVM)}
+    for name in hidden:
+        del os.environ[name]
+    try:
+        yield
+    finally:
+        os.environ.update(hidden)
 
 
 def apply_ddl_locally(spark: SparkSession, ddl_statement: str):
