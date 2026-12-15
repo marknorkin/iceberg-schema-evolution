@@ -11,7 +11,10 @@
     },
     "database_name": {
       "type": "string",
-      "pattern": "^[a-z0-9_]+$"
+      "pattern": "^[a-z0-9_]+$",
+      "not": {
+        "pattern": "[\r\n]"
+      }
     },
     "location": {
       "type": "string"

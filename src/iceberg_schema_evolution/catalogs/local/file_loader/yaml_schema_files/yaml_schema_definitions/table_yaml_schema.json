@@ -14,11 +14,17 @@
     },
     "database_name": {
       "type": "string",
-      "pattern": "^[a-z0-9_]+$"
+      "pattern": "^[a-z0-9_]+$",
+      "not": {
+        "pattern": "[\r\n]"
+      }
     },
     "table_name": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_]+$"
+      "pattern": "^[A-Za-z0-9_]+$",
+      "not": {
+        "pattern": "[\r\n]"
+      }
     },
     "format": {
       "enum": [
@@ -40,10 +46,16 @@
         "properties": {
           "name": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_]+$"
+            "pattern": "^[A-Za-z0-9_]+$",
+            "not": {
+              "pattern": "[\r\n]"
+            }
           },
           "type": {
-            "type": "string"
+            "type": "string",
+            "not": {
+              "pattern": "[\r\n]"
+            }
           },
           "comment": {
             "type": "string"
@@ -57,7 +69,10 @@
     "partitioning": {
       "type": "array",
       "items": {
-        "type": "string"
+        "type": "string",
+        "not": {
+          "pattern": "[\r\n]"
+        }
       }
     },
     "sort_order": {

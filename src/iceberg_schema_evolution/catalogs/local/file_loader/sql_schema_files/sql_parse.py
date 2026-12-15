@@ -1,7 +1,9 @@
+import re
+
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.spark import Spark
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import Token, TokenType
 
 from iceberg_schema_evolution.models import (
@@ -23,6 +25,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
     The statement is also checked against an allow-list (see `_check_table_ddl` / `_check_namespace_ddl`): schema
     files are executed by a local Spark session, so they may only declare objects, never run anything.
     """
+    _reject_lexer_differences(ddl_sql)
     sql_without_db_properties, db_properties = _split_namespace_properties(ddl_sql)
     parsed = _parse_single_statement(sql_without_db_properties, ddl_sql)
 
@@ -204,6 +207,30 @@ _PARTITION_TRANSFORM_NODES = (
 _PARTITION_ARGUMENT_NODES = (exp.Column, exp.Identifier, exp.TsOrDsToDate, exp.Literal)
 
 
+# Spark continues a `--` comment onto the next line when the line ends with a backslash; sqlglot ends it at the
+# newline. A string that sqlglot sees starting on that next line would be comment text to Spark, and its contents
+# code. A false positive (the pattern inside a string literal) only rejects a harmless file.
+_CONTINUED_LINE_COMMENT = re.compile(r"--[^\n]*\\\r?\n")
+
+
+def _reject_lexer_differences(ddl_sql: str) -> None:
+    """
+    The allow-list checks how sqlglot reads a statement, but Spark executes the original text. Reject the inputs on
+    which the two lexers are known to disagree. (The local Spark session also re-checks every statement with Spark's
+    own parser before running it: `local_catalog.apply_declared_ddl_locally`.)
+    """
+    if "${" in ddl_sql:
+        # Spark expands ${...} (including ${env:NAME} and ${system:prop}) before lexing, even inside string literals.
+        # The local session turns substitution off; the text is rejected anyway so that no file depends on it.
+        raise DisallowedDDLError(
+            f"'${{' is not allowed in schema files: Spark would treat it as a variable reference:\n {ddl_sql}"
+        )
+    if _CONTINUED_LINE_COMMENT.search(ddl_sql):
+        raise DisallowedDDLError(
+            f"A '--' comment ending with a backslash is not allowed: Spark continues it onto the next line:\n {ddl_sql}"
+        )
+
+
 def _parse_single_statement(sql: str, ddl_sql: str) -> exp.Expression:
     try:
         statements = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
@@ -262,10 +289,8 @@ def _is_string_literal(node: exp.Expression | None) -> bool:
 
 
 def _is_property_entry(prop: exp.Property) -> bool:
-    """A 'key' = value entry: a quoted or dotted key, and a string, number or boolean value."""
+    """A 'key' = value entry: a quoted or dotted key, and a string, unsigned number or boolean value, as in Spark."""
     key, value = prop.this, prop.args.get("value")
-    if isinstance(value, exp.Neg):
-        value = value.this if isinstance(value.this, exp.Literal) and not value.this.is_string else None
     key_ok = (
         _is_string_literal(key)
         or isinstance(key, exp.Var | exp.Identifier)
@@ -381,6 +406,7 @@ _PROBE_IDENTIFIER = IcebergIdentifier(None, "yaml", "fragment", IcebergSupported
 
 def check_column_type(type_sql: str, context: str) -> None:
     """Raises DisallowedDDLError unless `type_sql` is exactly one data type, such as decimal(10, 2) or array<string>."""
+    _check_fragment_text(type_sql, context, f"column type {type_sql!r}")
     parsed = _parse_fragment(f"CREATE TABLE _probe (_c {type_sql})", context, f"column type {type_sql!r}")
     columns = parsed.this.expressions if isinstance(parsed.this, exp.Schema) else []
     if (
@@ -396,12 +422,28 @@ def check_column_type(type_sql: str, context: str) -> None:
 def check_partition_field(field_sql: str, context: str) -> None:
     """Raises DisallowedDDLError unless `field_sql` is one column or Iceberg transform, such as days(ts)."""
     what = f"partition field {field_sql!r}"
+    _check_fragment_text(field_sql, context, what)
     parsed = _parse_fragment(f"CREATE TABLE _probe (_c INT) PARTITIONED BY ({field_sql})", context, what)
     partitions = [p for p in _properties(parsed) if isinstance(p, exp.PartitionedByProperty)]
     fields = partitions[0].this.expressions if partitions and isinstance(partitions[0].this, exp.Schema) else []
     if len(_properties(parsed)) != 1 or len(fields) != 1:
         raise DisallowedDDLError(f"{context}: {what} is not a single column or partition transform.")
     _check_fragment(lambda: _check_table_ddl(parsed, _PROBE_IDENTIFIER), context, what)
+
+
+def _check_fragment_text(fragment: str, context: str, what: str) -> None:
+    """
+    A probe statement only confines a fragment that cannot change how the text after it is read. A type or a
+    partition field is one line of SQL without comments, so line breaks, comments and ${ are rejected outright.
+    """
+    if any(marker in fragment for marker in ("\r", "\n", "--", "/*", "${")):
+        raise DisallowedDDLError(f"{context}: {what} must be a single line without comments.")
+    try:
+        tokens = Spark().tokenize(fragment)
+    except TokenError as e:
+        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from e
+    if any(token.comments for token in tokens):
+        raise DisallowedDDLError(f"{context}: {what} must be a single line without comments.")
 
 
 def _parse_fragment(probe_sql: str, context: str, what: str) -> exp.Create:

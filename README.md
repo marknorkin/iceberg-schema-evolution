@@ -9,7 +9,7 @@ A declarative schema evolution tool for Apache Iceberg tables. This utility auto
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
-* **Declarations only:** Schema files may only declare Iceberg databases and tables. Each statement must be a single `CREATE DATABASE`/`CREATE SCHEMA` or `CREATE TABLE` (provider `iceberg` or none). Queries (`AS SELECT`), `LIKE`, `OPTIONS`, `TEMPORARY`, column defaults and function calls other than partition transforms are rejected before Spark runs anything. YAML values are quoted and escaped, and the generated SQL goes through the same check.
+* **Declarations only:** Schema files may only declare Iceberg databases and tables. Each statement must be a single `CREATE DATABASE`/`CREATE SCHEMA` or `CREATE TABLE` (provider `iceberg` or none). Queries (`AS SELECT`), `LIKE`, `OPTIONS`, `TEMPORARY`, column defaults and function calls other than partition transforms are rejected before Spark runs anything, and so is `${` (Spark variable syntax). YAML values are quoted and escaped, and the generated SQL goes through the same check. Each statement is checked again with Spark's own parser right before it runs, and the local Spark session has variable substitution turned off.
 * **Transactional Execution:** Leverages the PyIceberg library to apply schema updates directly to the target catalog using native, ACID-compliant transactions.
 
 ## 🛠️ Supported Operations

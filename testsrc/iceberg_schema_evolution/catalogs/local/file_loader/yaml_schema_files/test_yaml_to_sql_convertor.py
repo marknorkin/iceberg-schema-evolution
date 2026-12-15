@@ -252,6 +252,13 @@ def _table(**overrides) -> dict:
         (_table(partitioning=["id) AS SELECT 1 --"]), "partition field"),
         (_table(partitioning=["java_method('java.lang.System', 'getenv', 'X')"]), "partition field"),
         (_table(partitioning=["id) TBLPROPERTIES ('k' = 'v'"]), "partition field"),
+        # a comment continued by a trailing backslash would swallow the start of the next rendered line in Spark
+        (_table(columns=[{"name": "id", "type": "int -- \\", "comment": "x"}]), "column type"),
+        (_table(partitioning=["days(ts) -- \\"], comment="x"), "partition field"),
+        # variable references, which Spark would expand before parsing if substitution were on
+        (_table(comment="${env:HOME}"), "variable reference"),
+        (_table(columns=[{"name": "id", "type": "int", "comment": "${system:user.home}"}]), "variable reference"),
+        (_table(properties={"k": "${env:HOME}"}), "variable reference"),
     ],
 )
 def test_convert_table_rejects_injected_sql(yaml_content, match):
@@ -280,3 +287,8 @@ def test_convert_namespace_quotes_values_that_look_like_sql():
         IcebergSupportedObjectType.NAMESPACE,
     )
     assert "LOCATION" not in _normalize_sql(result).replace(r"x\' LOCATION \'y", "")
+
+
+def test_convert_namespace_rejects_variable_references():
+    with pytest.raises(DisallowedDDLError, match="variable reference"):
+        convert({"database_name": "marketing", "comment": "${env:HOME}"}, IcebergSupportedObjectType.NAMESPACE)

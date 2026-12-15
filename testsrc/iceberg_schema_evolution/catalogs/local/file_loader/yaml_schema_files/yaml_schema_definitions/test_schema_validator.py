@@ -307,5 +307,23 @@ def test_validate_table_rejects_names_outside_the_identifier_pattern(content):
         validate_yaml_schema(content)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        # `$` in a pattern also matches before a trailing newline, so line breaks are excluded separately
+        _table_yaml(database_name="marketing\n"),
+        _table_yaml(table_name="events\n"),
+        _table_yaml(columns=[{"name": "id\n", "type": "int"}]),
+        _table_yaml(columns=[{"name": "id", "type": "int\n"}]),
+        _table_yaml(columns=[{"name": "id", "type": "int\r"}]),
+        _table_yaml(partitioning=["id\n"]),
+        {"kind": "Database", "database_name": "marketing\n"},
+    ],
+)
+def test_validate_rejects_line_breaks_in_names_types_and_partitions(content):
+    with pytest.raises(ValidationError, match="should not be valid"):
+        validate_yaml_schema(content)
+
+
 def test_validate_table_accepts_comment_and_mixed_case_names():
     validate_yaml_schema(_table_yaml(table_name="Events_2024", comment="customer's events"))

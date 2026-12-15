@@ -8,6 +8,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     extract_declared_properties,
     extract_iceberg_object_identifier,
 )
+from iceberg_schema_evolution.catalogs.local.local_catalog import check_declared_ddl_with_spark
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
 
 
@@ -323,90 +324,143 @@ def test_extract_declared_properties_concatenated_string_literals():
 
 
 # --- Allow-list: schema files may only declare Iceberg databases and tables -------------------------------------------
+#
+# The lists are module constants so that the same statements can also be fed to Spark's own parser (see the
+# differential tests below): sqlglot is the pre-filter, but Spark executes the text.
+
+ACCEPTED_TABLE_DDL = [
+    # every column shape: nested types, NOT NULL, comments with escaped quotes, quoted identifiers
+    """CREATE TABLE IF NOT EXISTS cat.`sales`.`orders` (
+           id BIGINT NOT NULL COMMENT 'it\\'s the key',
+           amount DECIMAL(10, 2),
+           device STRUCT<os: STRING NOT NULL COMMENT 'name', version: STRING>,
+           tags ARRAY<STRING>,
+           counts MAP<STRING, ARRAY<BIGINT>>,
+           `order date` DATE,
+           ts TIMESTAMP
+       ) USING iceberg
+       PARTITIONED BY (days(ts), bucket(16, id), truncate(4, tags), `order date`)
+       COMMENT 'All orders'
+       TBLPROPERTIES ('format-version' = '2', write.format.default = 'parquet', a = true, b = 2, c = 1.5);""",
+    # every partition transform Spark accepts
+    """CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) PARTITIONED BY
+       (years(ts), months(ts), days(ts), hours(ts), date_hour(ts), year(ts), month(ts), day(ts), hour(ts),
+        identity(id), bucket(4, id), truncate(2, s), id)""",
+    "CREATE TABLE sales.orders (id INT)",
+    "-- a leading comment\nCREATE TABLE sales.orders (id INT) /* a trailing one */;",
+    # a backslash in a comment that is not at the end of the line, and one inside a string literal
+    "CREATE TABLE sales.orders (id INT) -- C:\\path\\ here\nCOMMENT 'ends with a backslash \\\\'",
+]
+
+ACCEPTED_NAMESPACE_DDL = [
+    "CREATE DATABASE IF NOT EXISTS cat.sales COMMENT 'c' LOCATION 's3://b/sales.db' WITH DBPROPERTIES ('k'='v')",
+    "CREATE SCHEMA sales",
+]
+
+REJECTED_DDL = [
+    # a query, which Spark would run while creating the table
+    ("CREATE TABLE sales.t AS SELECT reflect('java.lang.System', 'getenv', 'X') AS x", "a query"),
+    ("CREATE TABLE sales.t USING iceberg AS SELECT 1 AS x", "a query"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = 'v') AS SELECT 1", "a query"),
+    # other providers, and their options
+    # (older sqlglot versions cannot parse this OPTIONS syntax at all, which is rejected too)
+    ("CREATE TABLE sales.t USING jdbc OPTIONS (url 'jdbc:postgresql://h/db', dbtable 't')", "provider|parse"),
+    ("CREATE TABLE sales.t (id INT) USING parquet", "provider"),
+    ("CREATE TABLE sales.t (id INT) STORED AS PARQUET", "provider"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS"),
+    # shapes that read other objects or are not a persistent Iceberg table
+    ("CREATE TABLE sales.t LIKE sales.other", "LIKE"),
+    ("CREATE TEMPORARY TABLE sales.t (id INT)", "TEMPORARY"),
+    ("CREATE OR REPLACE TABLE sales.t (id INT) USING iceberg", "CREATE OR REPLACE"),
+    ("CREATE EXTERNAL TABLE sales.t (id INT)", "EXTERNAL"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg CLUSTERED BY (id) INTO 4 BUCKETS", "CLUSTERED BY"),
+    ("CREATE TABLE sales.t (id INT) ROW FORMAT DELIMITED", "ROW FORMAT"),
+    # expressions in column definitions
+    ("CREATE TABLE sales.t (id INT DEFAULT 1)", "column constraint"),
+    ("CREATE TABLE sales.t (id INT GENERATED ALWAYS AS (reflect('a', 'b')))", "column constraint"),
+    ("CREATE TABLE sales.t (id BIGINT GENERATED ALWAYS AS IDENTITY) USING iceberg", "column constraint"),
+    # function calls outside partition transforms, or transforms over something other than a column
+    ("CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))", "partition field"),
+    ("CREATE TABLE sales.t (id INT) PARTITIONED BY (bucket(4, reflect('a', 'b', id)))", "partition field"),
+    ("CREATE TABLE sales.t (id INT) PARTITIONED BY (days('2024-01-01'))", "partition field"),
+    ("CREATE TABLE sales.t (id INT) PARTITIONED BY (id INT)", "partition field"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = reflect('a', 'b'))", "clause"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = -1)", "clause"),  # Spark has no signed values
+    ("CREATE TABLE sales.t (id INT) COMMENT concat('a', reflect('b', 'c'))", "clause"),
+    ("CREATE DATABASE sales LOCATION concat('s3://', reflect('b', 'c'))", "clause"),
+    ("CREATE DATABASE sales WITH DBPROPERTIES ('k' = reflect('a', 'b'))", "Invalid WITH DBPROPERTIES"),
+    # more than one statement, or something sqlglot can only read as an opaque command
+    ("CREATE TABLE sales.t (id INT); DROP TABLE sales.other", "exactly one statement"),
+    ("CREATE TABLE sales.t (ts TIMESTAMP) USING iceberg WRITE ORDERED BY (ts)", "Unsupported CREATE syntax"),
+    # other object types
+    ("CREATE FUNCTION f AS 'com.example.Udf'", "Unsupported object type"),
+    ("CREATE VIEW sales.v AS SELECT 1", "Unsupported object type"),
+    ("CREATE TEMPORARY VIEW v AS SELECT 1", "Unsupported object type"),
+    # Spark continues a `--` comment past a trailing backslash; sqlglot does not, so the two would read different
+    # statements: here sqlglot sees a COMMENT literal where Spark sees a query, or a second statement.
+    ("CREATE TABLE sales.t (id INT) USING iceberg -- note \\\nCOMMENT '\nAS SELECT 1 AS id --'", "continues"),
+    ("CREATE TABLE sales.t (id INT) -- note \\\r\nCOMMENT '\nAS SELECT 1 AS id --'", "continues"),
+    ("CREATE DATABASE sales -- note \\\nCOMMENT '\n; CREATE TABLE sales.t AS SELECT 1 AS id --'", "continues"),
+    # variable references, which Spark expands before parsing when substitution is on
+    ("CREATE TABLE sales.t (id INT) COMMENT '${env:HOME}'", "variable reference"),
+    ("CREATE TABLE sales.t (id INT COMMENT '${system:user.home}')", "variable reference"),
+    ("CREATE TABLE sales.t (id INT) TBLPROPERTIES ('k' = '${env:HOME}')", "variable reference"),
+    ("CREATE DATABASE sales WITH DBPROPERTIES ('k' = '${env:HOME}')", "variable reference"),
+]
+
+# Rejected by sqlglot because they are not plain Iceberg declarations, while Spark parses them into a CreateTable or
+# CreateNamespace that runs nothing: a bucketing clause, Hive-style partition columns, a transform Spark fails to
+# convert when the table is created, a comment Spark does not continue, and variable references (the local session
+# turns substitution off, see test_local_catalog).
+SQLGLOT_ONLY_REJECTIONS = {
+    "CREATE TABLE sales.t (id INT) USING iceberg CLUSTERED BY (id) INTO 4 BUCKETS",
+    "CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))",
+    "CREATE TABLE sales.t (id INT) PARTITIONED BY (id INT)",
+    # Spark ends a comment at \r, so a backslash before CRLF does not continue it; rejected anyway, to be safe
+    "CREATE TABLE sales.t (id INT) -- note \\\r\nCOMMENT '\nAS SELECT 1 AS id --'",
+    "CREATE TABLE sales.t (id INT) COMMENT '${env:HOME}'",
+    "CREATE TABLE sales.t (id INT COMMENT '${system:user.home}')",
+    "CREATE TABLE sales.t (id INT) TBLPROPERTIES ('k' = '${env:HOME}')",
+    "CREATE DATABASE sales WITH DBPROPERTIES ('k' = '${env:HOME}')",
+}
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        # every column shape: nested types, NOT NULL, comments with escaped quotes, quoted identifiers
-        """CREATE TABLE IF NOT EXISTS cat.`sales`.`orders` (
-               id BIGINT NOT NULL COMMENT 'it\\'s the key',
-               amount DECIMAL(10, 2),
-               device STRUCT<os: STRING NOT NULL COMMENT 'name', version: STRING>,
-               tags ARRAY<STRING>,
-               counts MAP<STRING, ARRAY<BIGINT>>,
-               `order date` DATE,
-               ts TIMESTAMP
-           ) USING iceberg
-           PARTITIONED BY (days(ts), bucket(16, id), truncate(4, tags), `order date`)
-           COMMENT 'All orders'
-           TBLPROPERTIES ('format-version' = '2', write.format.default = 'parquet', a = true, b = -1, c = 1.5);""",
-        # every partition transform Spark accepts
-        """CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) PARTITIONED BY
-           (years(ts), months(ts), days(ts), hours(ts), date_hour(ts), year(ts), month(ts), day(ts), hour(ts),
-            identity(id), bucket(4, id), truncate(2, s), id)""",
-        "CREATE TABLE sales.orders (id INT)",
-        "-- a leading comment\nCREATE TABLE sales.orders (id INT) /* a trailing one */;",
-    ],
-)
+@pytest.mark.parametrize("sql", ACCEPTED_TABLE_DDL)
 def test_allow_list_accepts_declarative_table_ddl(sql):
     assert extract_iceberg_object_identifier(sql).table in {"orders", "events"}
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "CREATE DATABASE IF NOT EXISTS cat.sales COMMENT 'c' LOCATION 's3://b/sales.db' WITH DBPROPERTIES ('k'='v')",
-        "CREATE SCHEMA sales",
-    ],
-)
+@pytest.mark.parametrize("sql", ACCEPTED_NAMESPACE_DDL)
 def test_allow_list_accepts_declarative_namespace_ddl(sql):
     assert extract_iceberg_object_identifier(sql).db == "sales"
 
 
-@pytest.mark.parametrize(
-    ("sql", "match"),
-    [
-        # a query, which Spark would run while creating the table
-        ("CREATE TABLE sales.t AS SELECT reflect('java.lang.System', 'getenv', 'X') AS x", "a query"),
-        ("CREATE TABLE sales.t USING iceberg AS SELECT 1 AS x", "a query"),
-        ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = 'v') AS SELECT 1", "a query"),
-        # other providers, and their options
-        # (older sqlglot versions cannot parse this OPTIONS syntax at all, which is rejected too)
-        ("CREATE TABLE sales.t USING jdbc OPTIONS (url 'jdbc:postgresql://h/db', dbtable 't')", "provider|parse"),
-        ("CREATE TABLE sales.t (id INT) USING parquet", "provider"),
-        ("CREATE TABLE sales.t (id INT) STORED AS PARQUET", "provider"),
-        ("CREATE TABLE sales.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS"),
-        # shapes that read other objects or are not a persistent Iceberg table
-        ("CREATE TABLE sales.t LIKE sales.other", "LIKE"),
-        ("CREATE TEMPORARY TABLE sales.t (id INT)", "TEMPORARY"),
-        ("CREATE OR REPLACE TABLE sales.t (id INT) USING iceberg", "CREATE OR REPLACE"),
-        ("CREATE TABLE sales.t (id INT) USING iceberg CLUSTERED BY (id) INTO 4 BUCKETS", "CLUSTERED BY"),
-        ("CREATE TABLE sales.t (id INT) ROW FORMAT DELIMITED", "ROW FORMAT"),
-        # expressions in column definitions
-        ("CREATE TABLE sales.t (id INT DEFAULT 1)", "column constraint"),
-        ("CREATE TABLE sales.t (id INT GENERATED ALWAYS AS (reflect('a', 'b')))", "column constraint"),
-        # function calls outside partition transforms, or transforms over something other than a column
-        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (java_method('a', 'b'))", "partition field"),
-        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (bucket(4, reflect('a', 'b', id)))", "partition field"),
-        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (days('2024-01-01'))", "partition field"),
-        ("CREATE TABLE sales.t (id INT) PARTITIONED BY (id INT)", "partition field"),
-        ("CREATE TABLE sales.t (id INT) USING iceberg TBLPROPERTIES ('k' = reflect('a', 'b'))", "clause"),
-        ("CREATE TABLE sales.t (id INT) COMMENT concat('a', reflect('b', 'c'))", "clause"),
-        ("CREATE DATABASE sales LOCATION concat('s3://', reflect('b', 'c'))", "clause"),
-        ("CREATE DATABASE sales WITH DBPROPERTIES ('k' = reflect('a', 'b'))", "Invalid WITH DBPROPERTIES"),
-        # more than one statement, or something sqlglot can only read as an opaque command
-        ("CREATE TABLE sales.t (id INT); DROP TABLE sales.other", "exactly one statement"),
-        ("CREATE TABLE sales.t (ts TIMESTAMP) USING iceberg WRITE ORDERED BY (ts)", "Unsupported CREATE syntax"),
-        # other object types
-        ("CREATE FUNCTION f AS 'com.example.Udf'", "Unsupported object type"),
-        ("CREATE VIEW sales.v AS SELECT 1", "Unsupported object type"),
-        ("CREATE TEMPORARY VIEW v AS SELECT 1", "Unsupported object type"),
-    ],
-)
+@pytest.mark.parametrize(("sql", "match"), REJECTED_DDL)
 def test_allow_list_rejects_non_declarative_ddl(sql, match):
     with pytest.raises(DisallowedDDLError, match=match):
         extract_iceberg_object_identifier(sql)
+
+
+# --- Differential: what sqlglot accepts, Spark must read as a declaration ---------------------------------------------
+
+
+@pytest.mark.parametrize("sql", ACCEPTED_TABLE_DDL + ACCEPTED_NAMESPACE_DDL)
+def test_spark_reads_accepted_ddl_as_a_declaration(spark_session, sql):
+    # parsePlan only parses: nothing is created. Raises unless Spark sees a CreateTable/CreateNamespace with no query,
+    # no options, no other provider and no column defaults or generated columns.
+    check_declared_ddl_with_spark(spark_session, sql)
+
+
+@pytest.mark.parametrize(("sql", "match"), [case for case in REJECTED_DDL if case[0] not in SQLGLOT_ONLY_REJECTIONS])
+def test_spark_check_rejects_non_declarative_ddl_on_its_own(spark_session, sql, match):
+    with pytest.raises(DisallowedDDLError):
+        check_declared_ddl_with_spark(spark_session, sql)
+
+
+@pytest.mark.parametrize("sql", sorted(SQLGLOT_ONLY_REJECTIONS))
+def test_spark_reads_sqlglot_only_rejections_as_inert_declarations(spark_session, sql):
+    # Keeps SQLGLOT_ONLY_REJECTIONS honest: if Spark ever reads one of these differently, move it out of the set.
+    check_declared_ddl_with_spark(spark_session, sql)
 
 
 @pytest.mark.parametrize(
@@ -426,6 +480,12 @@ def test_check_column_type_accepts_a_single_type(type_sql):
         "int) USING iceberg OPTIONS ('k' = 'v') --",
         "int DEFAULT 1",
         "",
+        # comments and line breaks can change how the rest of the rendered statement is read
+        "int -- note \\",
+        "int /* note */",
+        "int\n",
+        "struct<a: int>\r",
+        "string COMMENT '${env:HOME}'",
     ],
 )
 def test_check_column_type_rejects_anything_but_a_single_type(type_sql):
@@ -446,6 +506,9 @@ def test_check_partition_field_accepts_a_column_or_transform(field_sql):
         "id) AS SELECT 1 --",
         "reflect('java.lang.System', 'getenv', 'X')",
         "",
+        "days(ts) -- note \\",
+        "days(ts) /* note */",
+        "days(ts)\n",
     ],
 )
 def test_check_partition_field_rejects_anything_else(field_sql):
