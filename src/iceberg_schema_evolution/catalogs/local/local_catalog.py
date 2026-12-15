@@ -330,7 +330,7 @@ def _partitioning_problems(partitioning) -> list[str]:
         name = transform.name()
         arguments = [a.getClass().getSimpleName() for a in transform.arguments()]
         if (
-            name not in ICEBERG_PARTITION_TRANSFORMS
+            name.lower() not in ICEBERG_PARTITION_TRANSFORMS  # Spark keeps the name as written: BUCKET, Days, ...
             or not set(arguments) <= _TRANSFORM_ARGUMENTS
             or "FieldReference" not in arguments
         ):

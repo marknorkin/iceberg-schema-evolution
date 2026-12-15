@@ -348,6 +348,9 @@ ACCEPTED_TABLE_DDL = [
     """CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) PARTITIONED BY
        (years(ts), months(ts), days(ts), hours(ts), date_hour(ts), year(ts), month(ts), day(ts), hour(ts),
         identity(id), bucket(4, id), truncate(2, s), id)""",
+    # transform names in any case: Spark keeps them as written, and Iceberg reads them case-insensitively
+    "CREATE TABLE sales.events (ts TIMESTAMP, id INT, s STRING) "
+    "PARTITIONED BY (BUCKET(16, id), Days(ts), Truncate(4, s), HOURS(ts))",
     "CREATE TABLE sales.orders (id INT)",
     "-- a leading comment\nCREATE TABLE sales.orders (id INT) /* a trailing one */;",
     # a backslash in a comment that is not at the end of the line, and one inside a string literal
