@@ -246,7 +246,10 @@ jobs:
         run: uv run --no-sync task e2e
 
   docker:
-    # Builds each Spark line's image from source (the fallback path for dist and jars) to catch Dockerfile breakage.
+    # Builds each Spark line's image from source (the fallback path for dist) to catch Dockerfile breakage. The jars
+    # come in through the `jars` build context, as in release.yaml: restored from the Actions cache shared with the
+    # tests and e2e jobs, so CI does not depend on Maven Central answering. The Dockerfile's own jar fetch (its
+    # fallback for a plain `docker build .`) runs the same sha256-verified `jars fetch` these jobs run.
     name: docker (Spark ${{ matrix.spark }})
     needs: matrix
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
@@ -257,6 +260,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      # Same key and path as the tests and e2e jobs, so all of them share one cache entry per Spark line.
+      - name: Spark jars cache key
+        id: jars-key
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+          PYTHONPATH: src
+        run: |
+          pins=$(python -m iceberg_schema_evolution.jars list --spark-line "$SPARK_LINE" | sha256sum | cut -c1-16)
+          echo "key=spark-jars-${SPARK_LINE}-${pins}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Spark jars
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/spark-jars
+          key: ${{ steps.jars-key.outputs.key }}
+
+      # Verifies every restored jar against its pinned sha256 and downloads (with retries) only what is missing.
+      - name: Fetch Spark jars
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+          PYTHONPATH: src
+        run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
 
@@ -264,6 +296,8 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
+          build-contexts: |
+            jars=${{ runner.temp }}/spark-jars
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
             PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
