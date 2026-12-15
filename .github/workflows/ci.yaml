@@ -109,6 +109,24 @@ jobs:
           fi
           uv run --no-sync iceberg-schema-evolution --version
 
+      # The pinned jars rarely change, so runs restore them from the Actions cache instead of downloading them: a
+      # dozen parallel jobs downloading at once is what Maven Central rate-limits (HTTP 429). The key is the line's
+      # pinned sha256 list (`jars list`), and `jars fetch` below re-verifies every restored jar against it and
+      # downloads any that don't match, so a cache entry can save a download but never change what runs.
+      - name: Spark jars cache key
+        id: jars-key
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+        run: |
+          pins=$(uv run --no-sync python -m iceberg_schema_evolution.jars list --spark-line "$SPARK_LINE" | sha256sum | cut -c1-16)
+          echo "key=spark-jars-${SPARK_LINE}-${pins}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Spark jars
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/spark-jars
+          key: ${{ steps.jars-key.outputs.key }}
+
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
       # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
       # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
@@ -196,6 +214,24 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --all-groups --extra "${{ matrix.extra }}" --python "${{ matrix.python }}"
+
+      # The pinned jars rarely change, so runs restore them from the Actions cache instead of downloading them: a
+      # dozen parallel jobs downloading at once is what Maven Central rate-limits (HTTP 429). The key is the line's
+      # pinned sha256 list (`jars list`), and `jars fetch` below re-verifies every restored jar against it and
+      # downloads any that don't match, so a cache entry can save a download but never change what runs.
+      - name: Spark jars cache key
+        id: jars-key
+        env:
+          SPARK_LINE: ${{ matrix.spark }}
+        run: |
+          pins=$(uv run --no-sync python -m iceberg_schema_evolution.jars list --spark-line "$SPARK_LINE" | sha256sum | cut -c1-16)
+          echo "key=spark-jars-${SPARK_LINE}-${pins}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Spark jars
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/spark-jars
+          key: ${{ steps.jars-key.outputs.key }}
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
       # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
