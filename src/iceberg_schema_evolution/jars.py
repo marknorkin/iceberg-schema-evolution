@@ -52,8 +52,9 @@ _CHUNK = 1024 * 1024
 # once and it answers 429 for a while, so: up to 6 attempts, with exponential backoff and "equal" jitter between
 # them. Retry n waits a random time in [ceiling/2, ceiling], ceiling = 4s * 2^(n-1) capped at 60s (4, 8, 16, 32,
 # 60): 1 to 2 minutes of waiting in all, and the jitter keeps parallel jobs from retrying in lockstep. A 429 or 503
-# with a valid Retry-After header (seconds or HTTP-date) waits what the server asks instead, capped at 60s too,
-# so at most 5 minutes of waiting in all.
+# with a valid Retry-After header (seconds or HTTP-date) waits what the server asks when that is longer, capped at
+# 60s too, so at most 5 minutes of waiting in all. The backoff stays the floor: "Retry-After: 0" or a past date must
+# not turn the retries into a burst.
 _ATTEMPTS = 6
 _BACKOFF_BASE_SECONDS = 4.0
 _MAX_DELAY_SECONDS = 60.0
@@ -132,7 +133,7 @@ def _parse_retry_after(value: str | None) -> float | None:
         return float(value)
     try:
         when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except Exception:  # any unparsable date (e.g. OverflowError on a huge zone) means "no hint"
         return None
     if when.tzinfo is None:  # "-0000" zone: RFC 5322 says UTC
         when = when.replace(tzinfo=UTC)
@@ -140,13 +141,17 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 def _retry_delay(error: BaseException, attempt: int) -> tuple[float, str]:
-    """Seconds to wait after failed attempt number `attempt` (1-based), and where that number came from."""
+    """
+    Seconds to wait after failed attempt number `attempt` (1-based), and where that number came from: the jittered
+    backoff, or a server's Retry-After when it asks for longer.
+    """
+    ceiling = min(_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), _MAX_DELAY_SECONDS)
+    backoff = _uniform(ceiling / 2, ceiling)
     if isinstance(error, urllib.error.HTTPError) and error.code in _RETRY_AFTER_CODES and error.headers is not None:
         retry_after = _parse_retry_after(error.headers.get("Retry-After"))
-        if retry_after is not None:
+        if retry_after is not None and retry_after > backoff:
             return min(retry_after, _MAX_DELAY_SECONDS), "Retry-After"
-    ceiling = min(_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1), _MAX_DELAY_SECONDS)
-    return _uniform(ceiling / 2, ceiling), "backoff"
+    return backoff, "backoff"
 
 
 def _download(url: str, target: Path, label: str) -> None:

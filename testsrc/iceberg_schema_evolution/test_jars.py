@@ -216,16 +216,19 @@ def _in(seconds: float) -> str:
     [
         pytest.param("7", 7.0, id="seconds"),
         pytest.param(" 12 ", 12.0, id="seconds-with-spaces"),
-        pytest.param("0", 0.0, id="zero"),
+        pytest.param("0", 4.0, id="zero-keeps-the-backoff"),
         pytest.param("3600", 60.0, id="seconds-capped"),
         pytest.param(_in(25), 25.0, id="http-date"),
         pytest.param(_in(900), 60.0, id="http-date-capped"),
-        pytest.param(_in(-30), 0.0, id="http-date-in-the-past"),
+        pytest.param(_in(-30), 4.0, id="http-date-in-the-past-keeps-the-backoff"),
+        pytest.param("2", 4.0, id="shorter-than-the-backoff-keeps-the-backoff"),
         pytest.param("Fri, 02 Jan 2026 03:04:35 -0000", 30.0, id="http-date-no-zone"),
         pytest.param("soon", 4.0, id="garbage-falls-back-to-backoff"),
         pytest.param("-5", 4.0, id="negative-falls-back-to-backoff"),
         pytest.param("1.5", 4.0, id="fraction-falls-back-to-backoff"),
         pytest.param("", 4.0, id="empty-falls-back-to-backoff"),
+        # parsedate_to_datetime raises OverflowError for this zone on Python 3.11-3.13
+        pytest.param("Fri, 02 Jan 2026 03:04:35 +99999999999999999999", 4.0, id="overflowing-zone-falls-back"),
     ],
 )
 @pytest.mark.parametrize("code", [429, 503])
