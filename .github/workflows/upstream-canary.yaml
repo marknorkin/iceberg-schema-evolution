@@ -87,7 +87,10 @@ jobs:
         run: uv run --no-sync pytest -m "not e2e" --no-cov
 
   audit:
+    # Always audits; any advisory (runtime or dev/test) fails it and opens the issue.
     uses: ./.github/workflows/dependency-audit.yaml
+    with:
+      gate: all
 
   issue:
     needs: [report, newest-deps, audit]
