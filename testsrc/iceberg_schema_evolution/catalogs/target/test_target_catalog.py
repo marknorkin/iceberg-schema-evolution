@@ -1,10 +1,14 @@
 from argparse import Namespace
 
+import pytest
 from pyiceberg.catalog import Catalog
+from sqlalchemy.engine import make_url
 
 from iceberg_schema_evolution.catalogs.target.target_catalog import (
+    CatalogCredentialsError,
     build_catalog_props_from_jdbc_related_args,
     load_target_catalog,
+    merge_credentials_into_uri,
 )
 
 
@@ -15,7 +19,7 @@ def test_build_catalog_props_correctly_maps_args():
     """
     # given
     args = Namespace(
-        uri="jdbc:postgresql://localhost:5432/iceberg_catalog",
+        uri="postgresql+psycopg2://localhost:5432/iceberg_catalog",
         warehouse="s3://my-bucket/warehouse",
         db_user="admin",
         db_password="secret_password",
@@ -32,10 +36,8 @@ def test_build_catalog_props_correctly_maps_args():
     # then
     expected_props = {
         "type": "sql",
-        "uri": "jdbc:postgresql://localhost:5432/iceberg_catalog",
+        "uri": "postgresql+psycopg2://admin:secret_password@localhost:5432/iceberg_catalog",
         "warehouse": "s3://my-bucket/warehouse",
-        "jdbc.user": "admin",
-        "jdbc.password": "secret_password",
         "s3.endpoint": "http://minio:9000",
         "s3.access-key-id": "minio",
         "s3.secret-access-key": "minio123",
@@ -53,7 +55,7 @@ def test_build_catalog_props_handles_missing_optional_s3_args():
     """
     # given
     args = Namespace(
-        uri="jdbc:sqlite::memory:",
+        uri="sqlite:///:memory:",
         warehouse="/tmp/warehouse",
         db_user=None,
         db_password=None,
@@ -71,8 +73,57 @@ def test_build_catalog_props_handles_missing_optional_s3_args():
     assert props["type"] == "sql"
     assert props["io-impl"] == "org.apache.iceberg.aws.s3.S3FileIO"
 
-    # Verify None values are filtered out
-    assert "s3.endpoint" not in props or props["s3.endpoint"] is None
+    assert props["uri"] == "sqlite:///:memory:"
+    # No static keys: PyArrow uses the default AWS credential chain
+    assert "s3.access-key-id" not in props
+    assert "s3.secret-access-key" not in props
+
+
+@pytest.mark.parametrize(
+    "uri, user, password, expected",
+    [
+        ("postgresql://h:5432/db", "u", "p", "postgresql://u:p@h:5432/db"),
+        ("postgresql+psycopg2://h/db?sslmode=require", "u", "p", "postgresql+psycopg2://u:p@h/db?sslmode=require"),
+        ("postgresql://u@h/db", None, "p", "postgresql://u:p@h/db"),
+        ("postgresql://h/db", "u", None, "postgresql://u@h/db"),
+        # Matching credentials in the URI are accepted
+        ("postgresql://u:p@h/db", "u", "p", "postgresql://u:p@h/db"),
+        ("postgresql://h/db?password=p", "u", "p", "postgresql://u:p@h/db?password=p"),
+        # Nothing given: the URI is kept verbatim, whatever it holds
+        ("postgresql://u:p@h/db", None, None, "postgresql://u:p@h/db"),
+        ("sqlite:///:memory:", None, None, "sqlite:///:memory:"),
+    ],
+)
+def test_merge_credentials_into_uri(uri, user, password, expected):
+    assert merge_credentials_into_uri(uri, user, password) == expected
+
+
+def test_merge_credentials_escapes_special_characters():
+    password = "p@ss:w/rd%#? x"
+    merged = merge_credentials_into_uri("postgresql://h:5432/db", "us@r", password)
+    url = make_url(merged)
+    assert (url.username, url.password, url.host, url.port, url.database) == ("us@r", password, "h", 5432, "db")
+
+
+@pytest.mark.parametrize(
+    "uri, user, password, match",
+    [
+        ("postgresql://other:p@h/db", "u", "p", "already contains a user"),
+        ("postgresql://u:other@h/db", "u", "p", "already contains a password"),
+        ("postgresql://h/db?password=other", "u", "p", "already contains a password"),
+        ("postgresql://h/db?user=other", "u", "p", "already contains a user"),
+        ("postgresql://h/db?password=p&password=other", "u", "p", "already contains a password"),
+        ("jdbc:postgresql://h/db", "u", "p", "not a valid SQLAlchemy URL"),
+        ("postgresql://h:abc/db", "u", "p", "not a valid SQLAlchemy URL"),
+        ("sqlite:////tmp/catalog.db", "u", "p", "SQLite catalog takes no credentials"),
+    ],
+)
+def test_merge_credentials_rejects_conflicts_without_leaking(uri, user, password, match):
+    with pytest.raises(CatalogCredentialsError, match=match) as exc:
+        merge_credentials_into_uri(uri, user, password)
+    message = str(exc.value)
+    assert "other" not in message and ":p@" not in message
+    assert exc.value.__cause__ is None
 
 
 def test_load_target_catalog_integration(tmp_path):

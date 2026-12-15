@@ -10,6 +10,10 @@
 #                 visible to jobs that reference the environment, so both hold:
 #     variables: TARGET_CATALOG_NAME, JDBC_URI, WAREHOUSE, S3_ENDPOINT, S3_REGION (optional)
 #     secrets:   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
+#   JDBC_URI is a plain variable, so keep credentials out of it: the tool merges DB_USER/DB_PASSWORD
+#   into it. With OIDC (aws-actions/configure-aws-credentials), leave S3_ACCESS_KEY/S3_SECRET_KEY unset and add
+#   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION to both docker run steps:
+#   docker forwards only the variables named with -e.
 #   The runner must be able to reach your catalog DB and object store; that usually
 #   means a self-hosted runner inside your network.
 

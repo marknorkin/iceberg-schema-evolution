@@ -442,3 +442,46 @@ def test_spark_check_finds_a_collation_that_only_the_sql_form_shows():
     column.dataType.return_value.sql.return_value = "STRING COLLATE UTF8_LCASE"
     with pytest.raises(DisallowedDDLError, match="a collation on column id"):
         check_declared_ddl_with_spark(_spark_parsing_to(_fake_create_table([], column)), "CREATE TABLE t (id STRING)")
+
+
+_CREDENTIAL_ENV = {
+    "AWS_ACCESS_KEY_ID": "a",
+    "AWS_SECRET_ACCESS_KEY": "b",
+    "AWS_SESSION_TOKEN": "c",
+    "AWS_ROLE_ARN": "arn:aws:iam::1:role/r",
+    "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/token",
+    "PGPASSWORD": "pg",
+    "PGPASSFILE": "/home/u/.pgpass",
+}
+
+
+@pytest.mark.parametrize("launch_fails", [False, True], ids=["launched", "launch-failed"])
+def test_create_spark_session_starts_the_jvm_without_credential_env(launch_fails):
+    """PySpark copies os.environ when it starts the JVM: AWS_* and PG* must be absent then, and back afterwards."""
+    seen_at_launch = {}
+
+    def get_or_create():
+        seen_at_launch.update(os.environ)
+        if launch_fails:
+            raise RuntimeError("JVM failed to start")
+        return mock.sentinel.session
+
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    builder.getOrCreate.side_effect = get_or_create
+    env = {**_CREDENTIAL_ENV, "PATH": "/bin", "JAVA_HOME": "/opt/java"}
+    with (
+        mock.patch.dict(os.environ, env, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        if launch_fails:
+            with pytest.raises(RuntimeError):
+                create_spark_session("cat", "run")
+        else:
+            assert create_spark_session("cat", "run") is mock.sentinel.session
+        after = dict(os.environ)
+
+    assert seen_at_launch == {"PATH": "/bin", "JAVA_HOME": "/opt/java"}
+    assert after == env

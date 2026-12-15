@@ -14,7 +14,7 @@ from iceberg_schema_evolution.catalogs.target.target_catalog import (
     build_catalog_props_from_jdbc_related_args,
     load_target_catalog,
 )
-from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args
+from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args, scrub_secret_env
 from iceberg_schema_evolution.compat import installed_stack
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
@@ -38,6 +38,8 @@ def main(argv: list[str] = None):
     else:
         # 2. If args provided (Test usage), parse those
         args = parse_args(argv)
+    # The credentials are in args now; keep them out of the environment the local Spark JVM inherits.
+    scrub_secret_env()
 
     setup_logging(args.log_level)
     console = shared_console

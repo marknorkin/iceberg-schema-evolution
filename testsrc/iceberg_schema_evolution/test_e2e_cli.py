@@ -1,15 +1,19 @@
 import logging
 import os
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+from urllib.parse import quote
 
 import pytest
 import yaml
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+from sqlalchemy.engine import URL, make_url
 
 from iceberg_schema_evolution.main import main
 
@@ -20,6 +24,9 @@ S3_PORT = 9090
 # S3Mock does not validate credentials; any non-empty values work.
 S3_ACCESS_KEY = "test-access-key"
 S3_SECRET_KEY = "test-secret-key"
+# Special characters prove the password is escaped when it is merged into the catalog URI.
+PG_USER = "schema_admin"
+PG_PASSWORD = "p@ss:w/rd%#?"
 TARGET_CATALOG_NAME = "prod_catalog"
 
 logger = logging.getLogger(__name__)
@@ -84,7 +91,7 @@ def e2e_postgres(docker_setup):
     """
     from testcontainers.postgres import PostgresContainer
 
-    with PostgresContainer("postgres:15-alpine") as postgres:
+    with PostgresContainer("postgres:15-alpine", username=PG_USER, password=PG_PASSWORD) as postgres:
         yield postgres
 
 
@@ -123,8 +130,15 @@ def e2e_infrastructure(e2e_postgres, e2e_s3):
     """
     Combines connection details from both containers into a dictionary
     suitable for passing as environment variables to the CLI.
+
+    PG_URI holds no credentials: the CLI gets them from DB_USER / DB_PASSWORD_FILE and has to merge them in.
     """
-    pg_url = e2e_postgres.get_connection_url()
+    pg_url = URL.create(
+        "postgresql+psycopg2",
+        host=e2e_postgres.get_container_host_ip(),
+        port=int(e2e_postgres.get_exposed_port(5432)),
+        database=e2e_postgres.dbname,
+    ).render_as_string()
 
     return {
         "PG_URI": pg_url,
@@ -137,16 +151,51 @@ def e2e_infrastructure(e2e_postgres, e2e_s3):
     }
 
 
+# Set per test by cli_credentials_env; run_main_safe applies it to each run.
+CLI_CREDENTIALS_ENV: dict[str, str] = {}
+SECRET_ENV_NAMES = [
+    f"{base}{suffix}"
+    for base in ("DB_USER", "DB_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY")
+    for suffix in ("", "_FILE")
+]
+
+
+@pytest.fixture(autouse=True)
+def cli_credentials_env(e2e_infrastructure, monkeypatch, tmp_path):
+    """
+    Hands the secrets to the CLI the way the Docker image does: env vars and a secret file, never argv.
+    """
+    for name in SECRET_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    password_file = tmp_path / "db_password"
+    password_file.write_text(e2e_infrastructure["PG_PASSWORD"] + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "CLI_CREDENTIALS_ENV",
+        {
+            "DB_USER": e2e_infrastructure["PG_USER"],
+            "DB_PASSWORD_FILE": str(password_file),
+            "S3_ACCESS_KEY": e2e_infrastructure["S3_ACCESS_KEY"],
+            "S3_SECRET_KEY": e2e_infrastructure["S3_SECRET_KEY"],
+        },
+    )
+
+
 @pytest.fixture
 def catalog_client(e2e_infrastructure):
     """
     Returns a PyIceberg catalog client connected to the test infrastructure.
     """
+    uri_with_credentials = (
+        make_url(e2e_infrastructure["PG_URI"])
+        .set(username=e2e_infrastructure["PG_USER"], password=e2e_infrastructure["PG_PASSWORD"])
+        .render_as_string(hide_password=False)
+    )
     return load_catalog(
         TARGET_CATALOG_NAME,
         **{
             "type": "sql",
-            "uri": e2e_infrastructure["PG_URI"],
+            "uri": uri_with_credentials,
             "warehouse": e2e_infrastructure["WAREHOUSE_PATH"],
             "s3.endpoint": e2e_infrastructure["S3_ENDPOINT"],
             "s3.access-key-id": e2e_infrastructure["S3_ACCESS_KEY"],
@@ -174,19 +223,34 @@ def unique_db_name(unique_db_name, catalog_client):
 
 
 def run_main_safe(args):
-    """Wrapper to run main() in-process."""
-    try:
-        main(args)
-        return 0
-    except SystemExit as e:
-        return e.code
-    except Exception as e:
-        pytest.fail(f"Tool crashed with exception: {e}")
+    """
+    Wrapper to run main() in-process, with the credentials in the env (main removes them from it once read,
+    so each run gets them afresh).
+    """
+    with patch.dict(os.environ, CLI_CREDENTIALS_ENV):
+        try:
+            main(args)
+            code = 0
+        except SystemExit as e:
+            code = e.code
+        except Exception as e:
+            pytest.fail(f"Tool crashed with exception: {e}")
+        leftover = [name for name in SECRET_ENV_NAMES if name in os.environ]
+        assert not leftover, f"credential env vars left for child processes: {leftover}"
+    return code
 
 
-def build_cli_args(schemas_dir, infrastructure, mode="apply", allow_drops=False, ddl_format="yaml"):
+def assert_no_secrets(text: str) -> None:
+    """The DB password (plain or URL-encoded, as in a rendered URI) and the S3 secret never reach the output."""
+    for secret in (PG_PASSWORD, quote(PG_PASSWORD, safe=""), S3_SECRET_KEY):
+        assert secret not in text
+
+
+def build_cli_args(schemas_dir, infrastructure, mode="apply", allow_drops=False, ddl_format="yaml", log_level="INFO"):
     """Helper to construct the heavy argument list."""
     cmd = [
+        "--log-level",
+        log_level,
         "--schemas-dir",
         str(schemas_dir),
         "--target-catalog-name",
@@ -204,17 +268,10 @@ def build_cli_args(schemas_dir, infrastructure, mode="apply", allow_drops=False,
         infrastructure["S3_ENDPOINT"],
         "--s3-region",
         "us-east-1",
-        "--db-user",
-        infrastructure["PG_USER"],
-        "--db-password",
-        infrastructure["PG_PASSWORD"],
-        "--s3-access-key",
-        infrastructure["S3_ACCESS_KEY"],
-        "--s3-secret-key",
-        infrastructure["S3_SECRET_KEY"],
+        # Credentials come from the env (cli_credentials_env), not from argv.
     ]
     if allow_drops:
-        cmd.insert(4, "--allow-drops")
+        cmd.insert(0, "--allow-drops")
     return cmd
 
 
@@ -323,14 +380,17 @@ def test_idempotency_no_changes(e2e_infrastructure, tmp_path, unique_db_name, ca
     create_database_file(schemas_dir, unique_db_name)
     create_schema_file(schemas_dir / "items.yaml", unique_db_name, "items", [{"name": "id", "type": "int"}])
 
-    # Run 1
-    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
-    capsys.readouterr()
+    # Run 1 (at DEBUG, so the leak check below covers every log line)
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, log_level="DEBUG")) == 0
+    first = capsys.readouterr()
+    assert_no_secrets(first.out + first.err)
 
     # Run 2: a dry-run right after apply must report the target as in sync
-    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")) == 0
-    output = capsys.readouterr().out
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", log_level="DEBUG")) == 0
+    second = capsys.readouterr()
+    output = second.out
     assert "already in sync" in output, output
+    assert_no_secrets(second.out + second.err)
 
     # Verify integrity: the local staging location must not leak into the target as a table property
     table = catalog_client.load_table(f"{unique_db_name}.items")
@@ -353,7 +413,8 @@ def test_sql_database_with_dbproperties_apply_then_dry_run_in_sync(
 
     # Run 1: apply
     assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, ddl_format="sql")) == 0
-    capsys.readouterr()
+    first = capsys.readouterr()
+    assert_no_secrets(first.out + first.err)
 
     ns_props = catalog_client.load_namespace_properties(unique_db_name)
     assert ns_props["team"] == "data_eng"
@@ -363,8 +424,10 @@ def test_sql_database_with_dbproperties_apply_then_dry_run_in_sync(
 
     # Run 2: a dry-run right after apply must report the target as in sync
     assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", ddl_format="sql")) == 0
-    output = capsys.readouterr().out
+    second = capsys.readouterr()
+    output = second.out
     assert "already in sync" in output, output
+    assert_no_secrets(second.out + second.err)
 
 
 @pytest.mark.e2e

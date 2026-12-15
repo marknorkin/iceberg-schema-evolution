@@ -155,9 +155,15 @@ iceberg-schema-evolution \
 ### Examples
 
 #### 1. Dry Run (Preview Changes)
-Preview changes for a JDBC catalog backed by Postgres and MinIO:
+Preview changes for a JDBC catalog backed by Postgres and MinIO. Pass credentials through the environment, not as
+flags: command-line arguments are visible to every process on the host (`ps`) and end up in shell history.
 
 ```bash
+export DB_USER=admin
+export DB_PASSWORD_FILE=/run/secrets/db_password       # or DB_PASSWORD=...
+export S3_ACCESS_KEY_FILE=/run/secrets/s3_access_key   # or S3_ACCESS_KEY=...
+export S3_SECRET_KEY_FILE=/run/secrets/s3_secret_key   # or S3_SECRET_KEY=...
+
 iceberg-schema-evolution \
   --schemas-dir ./my_schemas \
   --target-catalog-name prod_catalog \
@@ -165,12 +171,20 @@ iceberg-schema-evolution \
   jdbc \
   --uri postgresql+psycopg2://localhost:5432/iceberg_db \
   --warehouse s3://my-datalake/warehouse \
-  --db-user admin \
-  --db-password secret \
-  --s3-endpoint http://minio:9000 \
-  --s3-access-key minio \
-  --s3-secret-key minio123
+  --s3-endpoint http://minio:9000
 ```
+
+Credentials:
+
+| Setting | Environment variable | Notes |
+|---|---|---|
+| Catalog DB user / password | `DB_USER`, `DB_PASSWORD` | Merged into `--uri`, which should hold no credentials itself (a URI with different ones is rejected). Unset: the URI is used as is, so `PGPASSWORD` and `~/.pgpass` also work. |
+| S3 keys | `S3_ACCESS_KEY`, `S3_SECRET_KEY` (`MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` still work) | Leave both unset to use the default AWS credential chain (env, shared config, instance profile, IRSA / web identity). |
+
+Every variable also has a `*_FILE` variant holding the path of a file with the value (Docker / Kubernetes secret
+files; one trailing newline is stripped). Setting both `NAME` and `NAME_FILE` is an error. The `--db-user`,
+`--db-password`, `--s3-access-key` and `--s3-secret-key` flags still exist and take precedence, but avoid them for
+secrets.
 
 #### 2. Apply Changes
 Execute the changes against the target.
@@ -220,11 +234,19 @@ docker run --rm -t \
   -e JDBC_URI=postgresql+psycopg2://db.example.com:5432/iceberg_db \
   -e WAREHOUSE=s3://my-datalake/warehouse \
   -e S3_ENDPOINT=https://s3.example.com \
-  -e DB_USER=... -e DB_PASSWORD=... -e S3_ACCESS_KEY=... -e S3_SECRET_KEY=... \
+  -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \
   ghcr.io/OWNER/REPO:X.Y.Z
 ```
 
-Arguments that start with `-` go straight to the CLI (`docker run <image> --help`).
+`-e NAME` without a value copies the variable from your shell, so the secret stays off the `docker run` command line.
+The entrypoint passes secrets to the CLI through the environment only. With Docker or Kubernetes secrets, mount them
+as files and set `DB_PASSWORD_FILE=/run/secrets/...` (and so on) instead. To use the default AWS credential chain
+instead of static S3 keys, forward it into the container: e.g. `-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY
+-e AWS_SESSION_TOKEN -e AWS_REGION` after `aws-actions/configure-aws-credentials`, or mount a web-identity token
+and forward `-e AWS_ROLE_ARN -e AWS_WEB_IDENTITY_TOKEN_FILE` (set to the token's path inside the container).
+
+Arguments that start with `-` go straight to the CLI (`docker run <image> --help`). `EXTRA_ARGS` is split on
+whitespace (no quoting, no globbing); don't put secrets in it.
 
 ## 📦 CI/CD Integration
 

@@ -1,7 +1,18 @@
 import argparse
 import os
+from pathlib import Path
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
+from iceberg_schema_evolution.catalogs.target.target_catalog import CatalogCredentialsError, merge_credentials_into_uri
+
+# Secret args and the env vars they fall back to, in order. Each name also has a NAME_FILE variant
+# (the Docker / Kubernetes secret-file convention) that holds the path of a file with the value.
+SECRET_ENV_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "db_user": ("DB_USER",),
+    "db_password": ("DB_PASSWORD",),
+    "s3_access_key": ("S3_ACCESS_KEY", "MINIO_ACCESS_KEY"),
+    "s3_secret_key": ("S3_SECRET_KEY", "MINIO_SECRET_KEY"),
+}
 
 
 def parse_args(argv: list[str] = None) -> argparse.Namespace:
@@ -104,10 +115,16 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     s3_group = s3_parser.add_argument_group("S3 / MinIO Storage Options")
     s3_group.add_argument("--s3-endpoint", required=True, help="S3 or MinIO Endpoint URL")
     s3_group.add_argument(
-        "--s3-access-key", default=os.environ.get("MINIO_ACCESS_KEY"), help="Defaults to MINIO_ACCESS_KEY env var"
+        "--s3-access-key",
+        default=None,
+        help="Prefer the S3_ACCESS_KEY or S3_ACCESS_KEY_FILE env var (MINIO_ACCESS_KEY also works): "
+        "command-line values are visible to other processes. Leave both S3 keys unset to use the default "
+        "AWS credential chain (env, shared config, instance profile, IRSA).",
     )
     s3_group.add_argument(
-        "--s3-secret-key", default=os.environ.get("MINIO_SECRET_KEY"), help="Defaults to MINIO_SECRET_KEY env var"
+        "--s3-secret-key",
+        default=None,
+        help="Prefer the S3_SECRET_KEY or S3_SECRET_KEY_FILE env var (MINIO_SECRET_KEY also works).",
     )
     s3_group.add_argument("--s3-region", default="us-east-1", help="S3 Region")
 
@@ -117,9 +134,16 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     )
     jdbc_parser.add_argument("--uri", required=True, help="JDBC Connection URI (e.g. postgresql://host:5432/db)")
     jdbc_parser.add_argument("--warehouse", required=True, help="Warehouse Root Path (e.g. s3a://warehouse/)")
-    jdbc_parser.add_argument("--db-user", default=os.environ.get("DB_USER"), help="Defaults to DB_USER env var")
     jdbc_parser.add_argument(
-        "--db-password", default=os.environ.get("DB_PASSWORD"), help="Defaults to DB_PASSWORD env var"
+        "--db-user",
+        default=None,
+        help="Prefer the DB_USER or DB_USER_FILE env var. Merged into --uri; leave unset to use the URI as is.",
+    )
+    jdbc_parser.add_argument(
+        "--db-password",
+        default=None,
+        help="Prefer the DB_PASSWORD or DB_PASSWORD_FILE env var: command-line values are visible to other "
+        "processes. Merged into --uri; leave unset to use the URI as is (or PGPASSWORD / ~/.pgpass).",
     )
 
     if argv is None:
@@ -156,13 +180,59 @@ def _parse_spark_conf(value: str) -> tuple[str, str]:
 
 
 def _validate_jdbc_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    """Validates that all required credentials are present."""
-    if not args.db_user:
-        parser.error("Database user is required. Set --db-user or DB_USER env var.")
-    if not args.db_password:
-        parser.error("Database password is required. Set --db-password or DB_PASSWORD env var.")
+    """Fills the credentials from the env and checks they can be used. Messages never include secret values."""
+    for dest, env_names in SECRET_ENV_FALLBACKS.items():
+        if not getattr(args, dest, None):
+            try:
+                setattr(args, dest, _secret_from_env(env_names))
+            except ValueError as e:
+                parser.error(str(e))
 
-    if not args.s3_access_key:
-        parser.error("S3 Access Key is required. Set --s3-access-key or MINIO_ACCESS_KEY env var.")
-    if not args.s3_secret_key:
-        parser.error("S3 Secret Key is required. Set --s3-secret-key or MINIO_SECRET_KEY env var.")
+    if bool(args.s3_access_key) != bool(args.s3_secret_key):
+        parser.error(
+            "Set both S3 keys (S3_ACCESS_KEY and S3_SECRET_KEY, or --s3-access-key and --s3-secret-key), "
+            "or neither to use the default AWS credential chain."
+        )
+
+    try:
+        merge_credentials_into_uri(args.uri, args.db_user, args.db_password)
+    except CatalogCredentialsError as e:
+        parser.error(str(e))
+
+
+def _secret_from_env(env_names: tuple[str, ...]) -> str | None:
+    """
+    The value of the first of env_names that is set, read either from NAME or from the file NAME_FILE points to
+    (one trailing newline stripped). Setting both NAME and NAME_FILE is an error.
+    """
+    for name in env_names:
+        value = os.environ.get(name)
+        file_name = os.environ.get(f"{name}_FILE")
+        if value and file_name:
+            raise ValueError(f"Both {name} and {name}_FILE are set; set only one.")
+        if value:
+            return value
+        if file_name:
+            try:
+                content = Path(file_name).read_text(encoding="utf-8")
+            except OSError as e:
+                raise ValueError(f"Cannot read {name}_FILE ({file_name}): {e.strerror or e}") from None
+            except UnicodeDecodeError:  # its message would quote a byte of the secret
+                raise ValueError(f"{name}_FILE ({file_name}) is not valid UTF-8.") from None
+            content = content.removesuffix("\n").removesuffix("\r")
+            if not content:
+                raise ValueError(f"{name}_FILE ({file_name}) is empty.")
+            return content
+    return None
+
+
+def scrub_secret_env() -> None:
+    """
+    Removes the credential env vars (and their *_FILE variants) once parse_args has read them, so that child
+    processes such as the local Spark JVM don't inherit them. AWS_* stay: PyArrow's default credential chain
+    reads them.
+    """
+    for env_names in SECRET_ENV_FALLBACKS.values():
+        for name in env_names:
+            os.environ.pop(name, None)
+            os.environ.pop(f"{name}_FILE", None)

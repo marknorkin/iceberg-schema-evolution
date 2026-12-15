@@ -1,9 +1,10 @@
+import os
 import sys
 from unittest.mock import patch
 
 import pytest
 
-from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args
+from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args, scrub_secret_env
 
 
 @pytest.fixture
@@ -17,12 +18,31 @@ def jdbc_args():
     """Arguments that must appear AFTER the 'jdbc' subcommand."""
     return [
         "--uri",
-        "jdbc:postgresql://localhost:5432/iceberg",
+        "postgresql://localhost:5432/iceberg",
         "--warehouse",
         "s3://warehouse",
         "--s3-endpoint",
         "http://minio:9000",
     ]
+
+
+class _ParserError(Exception):
+    pass
+
+
+def _raise_parser_error(message: str):
+    raise _ParserError(message)
+
+
+def _parse_error(argv: list[str], env: dict[str, str]) -> str:
+    """The message parse_args fails with, read from parser.error itself (not from the captured stderr)."""
+    with (
+        patch.dict("os.environ", env, clear=True),
+        patch("argparse.ArgumentParser.error", side_effect=_raise_parser_error),
+        pytest.raises(_ParserError) as exc,
+    ):
+        parse_args(argv)
+    return str(exc.value)
 
 
 def test_parse_args_success_with_cli_credentials(global_args, jdbc_args):
@@ -79,34 +99,152 @@ def test_parse_args_success_with_env_credentials(global_args, jdbc_args):
     assert args.s3_secret_key == "env_secret"
 
 
-def test_parse_args_fails_missing_db_credentials(global_args, jdbc_args):
+def test_parse_args_db_credentials_are_optional(global_args, jdbc_args):
     """
-    Scenario: DB User/Pass missing from both CLI and Env Vars.
+    Scenario: no DB credentials anywhere: the URI is used as is (credentials in it, PGPASSWORD, ~/.pgpass).
     """
-    # Provide S3 keys but omit DB creds
     cli_input = global_args + ["jdbc"] + jdbc_args + ["--s3-access-key", "key", "--s3-secret-key", "secret"]
 
-    with (
-        patch.object(sys, "argv", ["prog"] + cli_input),
-        patch.dict("os.environ", {}, clear=True),
-        pytest.raises(SystemExit),
-    ):
-        parse_args()
+    with patch.dict("os.environ", {}, clear=True):
+        args = parse_args(cli_input)
+
+    assert args.db_user is None
+    assert args.db_password is None
 
 
-def test_parse_args_fails_missing_s3_credentials(global_args, jdbc_args):
+def test_parse_args_s3_keys_are_optional(global_args, jdbc_args):
     """
-    Scenario: S3 Keys missing from both CLI and Env Vars.
+    Scenario: no S3 keys anywhere: PyArrow falls back to the default AWS credential chain.
     """
-    # Provide DB creds but omit S3 keys
     cli_input = global_args + ["jdbc"] + jdbc_args + ["--db-user", "user", "--db-password", "pass"]
 
-    with (
-        patch.object(sys, "argv", ["prog"] + cli_input),
-        patch.dict("os.environ", {}, clear=True),
-        pytest.raises(SystemExit),
-    ):
-        parse_args()
+    with patch.dict("os.environ", {}, clear=True):
+        args = parse_args(cli_input)
+
+    assert args.s3_access_key is None
+    assert args.s3_secret_key is None
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{"S3_ACCESS_KEY": "only-access"}, {"S3_SECRET_KEY": "only-secret"}, {"MINIO_ACCESS_KEY": "only-access"}],
+)
+def test_parse_args_fails_with_only_one_s3_key(global_args, jdbc_args, env):
+    assert "Set both S3 keys" in _parse_error(global_args + ["jdbc"] + jdbc_args, env)
+
+
+def test_parse_args_reads_s3_env_vars(global_args, jdbc_args):
+    env = {"S3_ACCESS_KEY": "s3-access", "S3_SECRET_KEY": "s3-secret"}
+    with patch.dict("os.environ", env, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+    assert (args.s3_access_key, args.s3_secret_key) == ("s3-access", "s3-secret")
+
+
+def test_parse_args_s3_env_vars_take_precedence_over_minio_aliases(global_args, jdbc_args):
+    env = {
+        "S3_ACCESS_KEY": "s3-access",
+        "S3_SECRET_KEY": "s3-secret",
+        "MINIO_ACCESS_KEY": "minio-access",
+        "MINIO_SECRET_KEY": "minio-secret",
+    }
+    with patch.dict("os.environ", env, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+    assert (args.s3_access_key, args.s3_secret_key) == ("s3-access", "s3-secret")
+
+
+def test_parse_args_cli_flags_take_precedence_over_env(global_args, jdbc_args):
+    env = {"DB_PASSWORD": "env-password", "S3_ACCESS_KEY": "env-access", "S3_SECRET_KEY": "env-secret"}
+    cli = ["--db-password", "cli-password", "--s3-access-key", "cli-access", "--s3-secret-key", "cli-secret"]
+    with patch.dict("os.environ", env, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args + cli)
+    assert (args.db_password, args.s3_access_key, args.s3_secret_key) == ("cli-password", "cli-access", "cli-secret")
+
+
+def test_parse_args_reads_secret_files(global_args, jdbc_args, tmp_path):
+    files = {
+        "DB_USER": "file-user\n",
+        "DB_PASSWORD": "p@ss word:/%\r\n",
+        "S3_ACCESS_KEY": "file-access",
+        "S3_SECRET_KEY": "file-secret\n",
+    }
+    env = {}
+    for name, content in files.items():
+        path = tmp_path / name.lower()
+        path.write_text(content, encoding="utf-8", newline="")
+        env[f"{name}_FILE"] = str(path)
+
+    with patch.dict("os.environ", env, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+
+    assert args.db_user == "file-user"
+    assert args.db_password == "p@ss word:/%"
+    assert args.s3_access_key == "file-access"
+    assert args.s3_secret_key == "file-secret"
+
+
+def test_parse_args_secret_file_keeps_inner_whitespace(global_args, jdbc_args, tmp_path):
+    path = tmp_path / "pw"
+    path.write_text(" two\nlines \n\n", encoding="utf-8")
+    with patch.dict("os.environ", {"DB_PASSWORD_FILE": str(path)}, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+    assert args.db_password == " two\nlines \n"
+
+
+def test_parse_args_fails_when_env_and_file_are_both_set(global_args, jdbc_args, tmp_path):
+    path = tmp_path / "pw"
+    path.write_text("from-file", encoding="utf-8")
+    env = {"DB_PASSWORD": "from-env", "DB_PASSWORD_FILE": str(path)}
+    err = _parse_error(global_args + ["jdbc"] + jdbc_args, env)
+    assert "Both DB_PASSWORD and DB_PASSWORD_FILE are set" in err
+    assert "from-env" not in err and "from-file" not in err
+
+
+@pytest.mark.parametrize(
+    "content", [None, b"", b"\n", b"ab\xffSECRET\n"], ids=["missing", "empty", "newline-only", "not-utf8"]
+)
+def test_parse_args_fails_on_unusable_secret_file(global_args, jdbc_args, tmp_path, content):
+    path = tmp_path / "secret"
+    if content is not None:
+        path.write_bytes(content)
+    err = _parse_error(global_args + ["jdbc"] + jdbc_args, {"S3_SECRET_KEY_FILE": str(path)})
+    assert "S3_SECRET_KEY_FILE" in err
+    assert "0x" not in err and "SECRET\n" not in err
+
+
+def test_parse_args_reads_file_when_the_plain_var_is_empty(global_args, jdbc_args, tmp_path):
+    """CI systems expand an unset secret to "": that must not count as setting both NAME and NAME_FILE."""
+    path = tmp_path / "pw"
+    path.write_text("from-file", encoding="utf-8")
+    with patch.dict("os.environ", {"DB_PASSWORD": "", "DB_PASSWORD_FILE": str(path)}, clear=True):
+        args = parse_args(global_args + ["jdbc"] + jdbc_args)
+    assert args.db_password == "from-file"
+
+
+def test_scrub_secret_env_removes_only_the_credential_vars():
+    secret_vars = {
+        name: "x"
+        for base in ("DB_USER", "DB_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY")
+        for name in (base, f"{base}_FILE")
+    }
+    kept_vars = {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b", "AWS_SESSION_TOKEN": "c", "PATH": "/bin"}
+    with patch.dict("os.environ", {**secret_vars, **kept_vars}, clear=True):
+        scrub_secret_env()
+        assert dict(os.environ) == kept_vars
+
+
+def test_parse_args_fails_when_uri_has_other_credentials(global_args):
+    argv = global_args + [
+        "jdbc",
+        "--uri",
+        "postgresql://uri-user:uri-password@localhost:5432/iceberg",
+        "--warehouse",
+        "s3://warehouse",
+        "--s3-endpoint",
+        "http://minio:9000",
+    ]
+    err = _parse_error(argv, {"DB_PASSWORD": "env-password"})
+    assert "already contains a password" in err
+    assert "uri-password" not in err and "env-password" not in err
 
 
 def test_parse_args_optional_flags(global_args, jdbc_args):
