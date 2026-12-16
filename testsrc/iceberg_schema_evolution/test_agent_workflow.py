@@ -1029,7 +1029,10 @@ def test_pre_push_fails_closed(wf, run, capsys):
     run.state_path.write_text("{", encoding="utf-8")
     assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/{BRANCH} {'1' * 40} refs/heads/{BRANCH} {ZERO}\n") == 1
     assert "has no valid record" in capsys.readouterr().err
-    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {'1' * 40} refs/heads/x {ZERO}\n") == 0, "other branches"
+    base = wf.git(run.main, "rev-parse", "HEAD")
+    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {base} refs/heads/x {ZERO}\n") == 0, "other branches"
+    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {'1' * 40} refs/heads/x {ZERO}\n") == 1, "unknown commit"
+    assert "bad object" in capsys.readouterr().err
 
 
 def test_wf_push_publishes_only_the_approved_commit(wf, plain_main, checks, monkeypatch, capsys):
@@ -1124,15 +1127,26 @@ def _shared_hooks(wf, main, tmp_path, rest):
     return hook
 
 
-def test_a_shared_hooks_folder_is_left_unchanged_and_the_suggested_block_works(wf, plain_main, tmp_path):
+def test_a_shared_hooks_folder_is_left_unchanged_and_the_suggested_block_works(
+    wf, plain_main, tmp_path, monkeypatch, capsys
+):
     hook = _shared_hooks(wf, plain_main, tmp_path, "cat > /dev/null\nexit 0\n")
+    hook.write_text("#!/bin/sh\ncat > /dev/null\nexit 0\n", encoding="utf-8")
+    monkeypatch.chdir(plain_main)
     before = (hook.read_bytes(), hook.stat().st_mode)
-    with pytest.raises(wf.WorkflowError, match="left unchanged") as refused:
-        wf.install_hooks(plain_main)
-    assert wf.SHARED_HOOK_SNIPPET in str(refused.value)
+    assert wf.main(["install-hooks"]) == 1, "without the block"
+    error = capsys.readouterr().err
+    assert "left unchanged" in error and wf.SHARED_HOOK_SNIPPET.splitlines()[1] in error
     assert (hook.read_bytes(), hook.stat().st_mode) == before and [p.name for p in hook.parent.iterdir()] == [
         "pre-push"
     ]
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + "cat > /dev/null\nexit 0\n", encoding="utf-8")
+    before = (hook.read_bytes(), hook.stat().st_mode)
+    for _ in range(2):  # a second run verifies again
+        assert wf.main(["install-hooks"]) == 0, "with the block"
+        assert f"verified {hook} (left unchanged)" in capsys.readouterr().out
+    assert (hook.read_bytes(), hook.stat().st_mode) == before
+    assert wf.install_hooks(plain_main) == (hook, False)
     assert wf.hook_installed(plain_main), "the probe passes through the suggested block"
     run = _make_run(wf, plain_main)
     _git(plain_main, "branch", "unrelated", "main")
@@ -1160,9 +1174,116 @@ def test_a_hook_that_ignores_a_refusal_is_not_installed(wf, plain_main, tmp_path
     _shared_hooks(wf, plain_main, tmp_path, "")
     (tmp_path / "shared-hooks" / "pre-push").write_text("#!/bin/sh\n" + line, encoding="utf-8")
     assert not wf.hook_installed(plain_main), "a text match alone is not enough"
+    with pytest.raises(wf.WorkflowError, match="does not refuse a push"):
+        wf.install_hooks(plain_main)
     run = _make_run(wf, plain_main)
     with pytest.raises(wf.WorkflowError, match="not installed|push is blocked"):
         wf.cmd_push(run)
+
+
+def test_a_relative_hooks_path_is_probed_in_the_run_worktree(wf, plain_main, checks, monkeypatch, capsys):
+    _git(plain_main, "config", "core.hooksPath", ".githooks")
+    with (plain_main / ".git" / "info" / "exclude").open("a", encoding="utf-8") as exclude:
+        exclude.write(".githooks/\n")  # a tracked folder in real use; untracked here so the tree stays clean
+    hooks = plain_main / ".githooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + "exit 0\n", encoding="utf-8")
+    hook.chmod(0o750)
+    wf.cmd_start(plain_main, "gh-1-summary", "https://github.com/owner/repo/issues/1", "2026-12-01T10:00:00Z")
+    run = wf.Run(plain_main, "gh-1-summary")
+    _set_requirements(run)
+    wf.cmd_confirm_requirements(run, "Mark: yes, go (2026-12-16 10:00)")
+    monkeypatch.chdir(plain_main)
+    assert wf.main(["worktree", "--work-name", run.work_name, "--type", "feat"]) == 0
+    out = capsys.readouterr().out
+    tree = _tree(run)
+    assert f"WARNING: a push from {tree} is not guarded" in out, out
+    assert wf.hook_installed(plain_main) and not wf.hook_installed(tree)
+    _commit(tree, "gh-1-summary.py")
+    assert _push(plain_main, BRANCH).returncode != 0, "main runs its own hook"
+    monkeypatch.chdir(tree)
+    assert wf.main(["install-hooks"]) == 1 and "left unchanged" in capsys.readouterr().err
+    _approve(wf, run, checks)
+    with pytest.raises(wf.WorkflowError, match=f"a push from {tree} runs is not installed"):
+        wf.cmd_push(run)
+    assert not _remote_has(plain_main, BRANCH)
+
+    (tree / ".githooks").mkdir()
+    shutil.copy(hook, tree / ".githooks" / "pre-push")
+    assert wf.hook_installed(tree)
+    assert wf.main(["install-hooks"]) == 0 and "verified" in capsys.readouterr().out
+    assert _push(tree, f"HEAD~1:refs/heads/{BRANCH}").returncode != 0, "the worktree's hook refuses too"
+    assert not _remote_has(plain_main, BRANCH)
+    sha = wf.cmd_push(run)
+    assert sha in _git(plain_main, "ls-remote", "origin", BRANCH).stdout
+
+
+def test_an_existing_branch_is_never_claimed_by_a_run(wf, plain_main, checks):
+    _git(plain_main, "branch", "feat/gh-1-summary", "main")
+    other = _scratch(plain_main, plain_main.parent, "feat/gh-1-summary-tmp", "main")
+    _git(other, "checkout", "-q", "feat/gh-1-summary")
+    _commit(other, "theirs.py")
+    wf.cmd_start(plain_main, "gh-1-summary", "https://github.com/owner/repo/issues/1", "2026-12-01T10:00:00Z")
+    run = wf.Run(plain_main, "gh-1-summary")
+    _set_requirements(run)
+    wf.cmd_confirm_requirements(run, "Mark: yes, go (2026-12-16 10:00)")
+    with pytest.raises(wf.WorkflowError, match="exists already"):
+        wf.cmd_worktree(run, "feat")
+    assert "feat/gh-1-summary" not in wf.managed_branches(plain_main)
+    assert run.load()["branch"] is None and run.load()["phase"] == "requirements-agreed"
+    assert _push(other, "feat/gh-1-summary").returncode == 0, "the existing branch stays independent"
+    wf.cmd_worktree(run, "fix")
+    assert set(wf.managed_branches(plain_main)) == {"fix/gh-1-summary"}
+    _commit(_tree(run), "gh-1-summary.py")
+    assert _push(plain_main, "fix/gh-1-summary").returncode != 0, "the new branch is protected"
+    _commit(other, "theirs-2.py")
+    assert _push(other, "feat/gh-1-summary").returncode == 0, "the old branch is still independent"
+
+
+def test_a_failed_worktree_creation_leaves_no_reservation(wf, plain_main, monkeypatch):
+    wf.cmd_start(plain_main, "gh-1-summary", "https://github.com/owner/repo/issues/1", "2026-12-01T10:00:00Z")
+    run = wf.Run(plain_main, "gh-1-summary")
+    _set_requirements(run)
+    wf.cmd_confirm_requirements(run, "Mark: yes, go (2026-12-16 10:00)")
+    real = wf.git
+
+    def failing(cwd, *args):
+        if args[:2] == ("worktree", "add"):
+            if failing.create:
+                real(cwd, "branch", args[3], "main")  # Git created the branch, then failed
+            raise wf.WorkflowError("worktree add failed")
+        return real(cwd, *args)
+
+    failing.create = False
+    monkeypatch.setattr(wf, "git", failing)
+    with pytest.raises(wf.WorkflowError, match="worktree add failed"):
+        wf.cmd_worktree(run, "feat")
+    assert wf.managed_branches(plain_main) == {}
+    failing.create = True
+    with pytest.raises(wf.WorkflowError, match="worktree add failed"):
+        wf.cmd_worktree(run, "feat")
+    assert wf.managed_branches(plain_main) == {"feat/gh-1-summary": {"gh-1-summary"}}, "a created branch stays guarded"
+
+
+def test_the_shared_block_leaves_no_temporary_file(wf, plain_main, tmp_path, monkeypatch):
+    temp = tmp_path / "tmpdir"
+    temp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp))
+    hook = _shared_hooks(wf, plain_main, tmp_path, 'cat > /dev/null\ntrap "echo rest-trap >&2" EXIT\nexit 0\n')
+    wf.install_hooks(plain_main)
+    assert list(temp.iterdir()) == [], "after a probe"
+    run = _make_run(wf, plain_main)
+    _git(plain_main, "branch", "unrelated", "main")
+    result = _push(plain_main, BRANCH)
+    assert result.returncode != 0 and list(temp.iterdir()) == [], "after a refused push"
+    result = _push(plain_main, "unrelated")
+    assert result.returncode == 0 and "rest-trap" in result.stderr, "the rest of the hook keeps its trap"
+    assert list(temp.iterdir()) == [], "after an accepted push"
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + "cat > /dev/null\nexit 4\n", encoding="utf-8")
+    _git(plain_main, "branch", "other", "main")
+    assert _push(plain_main, "other").returncode != 0 and list(temp.iterdir()) == []
+    assert run.load()["phase"] == "implementing"
 
 
 def test_head_or_a_literal_sha_cannot_publish_an_unreviewed_tip(wf, plain_main, checks):
@@ -1172,7 +1293,7 @@ def test_head_or_a_literal_sha_cannot_publish_an_unreviewed_tip(wf, plain_main, 
     result = _push(_tree(run), "HEAD:refs/heads/review-copy")
     assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
     result = _push(plain_main, f"{sha}:refs/heads/copy-2")
-    assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
+    assert result.returncode != 0 and "no final review approved, from run gh-1-summary" in result.stderr
     assert _push(plain_main, "unrelated", f"{sha}:refs/heads/copy-3").returncode != 0
     assert _push(_tree(run), f"HEAD:refs/heads/{BRANCH}").returncode != 0, "not approved yet"
     for ref in ("review-copy", "copy-2", "copy-3", "unrelated", BRANCH):
@@ -1181,6 +1302,68 @@ def test_head_or_a_literal_sha_cannot_publish_an_unreviewed_tip(wf, plain_main, 
     assert _push(_tree(run), "HEAD:refs/heads/review-copy").returncode != 0, "approval covers only its own branch"
     assert _push(plain_main, f"{approved}:refs/heads/{BRANCH}").returncode == 0
     assert _push(plain_main, "unrelated").returncode == 0
+
+
+def _scratch(main, tmp_path, branch, start):
+    """An ordinary worktree outside .worktrees/ on a new branch, as a person or another tool would make it."""
+    path = tmp_path / f"scratch-{branch.replace('/', '-')}"
+    _git(main, "worktree", "add", "-q", "-b", branch, str(path), start)
+    return path
+
+
+def _remote_refs(main):
+    return _git(main, "ls-remote", "origin").stdout
+
+
+def test_no_history_shape_carries_unreviewed_run_commits_out(wf, two_runs, tmp_path):
+    approved, unapproved = two_runs
+    main = approved.main
+    b = "fix/gh-2-other"
+    independent = _scratch(main, tmp_path, "independent", "main")
+    _commit(independent, "independent.py")
+    exact = _scratch(main, tmp_path, "exact", b)
+    child = _scratch(main, tmp_path, "child", b)
+    _commit(child, "child.py")
+    merged = _scratch(main, tmp_path, "merged", "main")
+    _commit(merged, "merged.py")
+    _git(merged, "merge", "-q", "--no-ff", "-m", "merge the run", b)
+    base_merge = _scratch(main, tmp_path, "on-approved", "feat/gh-1-summary")
+    _git(base_merge, "merge", "-q", "--no-ff", "-m", "merge the run", b)
+    unreviewed = _head(_tree(unapproved))
+    before = _remote_refs(main)
+    for name, path in (("exact", exact), ("child", child), ("merged", merged), ("on-approved", base_merge)):
+        assert _git(main, "merge-base", "--is-ancestor", unreviewed, name, check=False).returncode == 0
+        for refspecs in ((name,), (name, "independent"), ("independent", name), (f"HEAD:refs/heads/{name}",)):
+            result = _push(path, *refspecs)
+            assert result.returncode != 0, (name, refspecs)
+            assert "no final review approved, from run gh-2-other" in result.stderr, result.stderr
+        literal = _head(path)
+        assert _push(main, f"{literal}:refs/heads/elsewhere").returncode != 0, name
+    assert _remote_refs(main) == before, "a refused push changes no remote ref"
+    assert _push(independent, "independent").returncode == 0, "history without run commits passes"
+    assert _push(independent, "independent").returncode == 0, "an unchanged remote ref passes too"
+    assert _remote_has(main, "independent") and not _remote_has(main, "child")
+
+
+def test_an_approved_run_publishes_while_a_run_that_merged_it_is_unapproved(wf, two_runs, tmp_path):
+    approved, unapproved = two_runs
+    main = approved.main
+    a, b = "feat/gh-1-summary", "fix/gh-2-other"
+    _git(_tree(unapproved), "merge", "-q", "--no-ff", "-m", "use the summary", a)
+    sha = approved.load()["approval"]["sha"]
+    assert wf.can_publish(approved, approved.load(), sha) == []
+    assert (
+        wf.push_problems(main, str(main.parent / "origin.git"), [(f"refs/heads/{a}", sha, f"refs/heads/{a}", ZERO)])
+        == []
+    )
+    for refspecs in ((b,), (a, b), (b, a), (f"{sha}:refs/heads/elsewhere",)):
+        assert _push(main, *refspecs).returncode != 0, refspecs
+    assert wf.cmd_push(approved) == sha
+    assert sha in _git(main, "ls-remote", "origin", a).stdout and not _remote_has(main, b)
+    assert not _remote_has(main, "elsewhere")
+    followup = _scratch(main, tmp_path, "followup", b)
+    result = _push(followup, "followup")
+    assert result.returncode != 0 and "run gh-2-other" in result.stderr, "B's merge commit is still unreviewed"
 
 
 def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):

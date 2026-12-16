@@ -799,13 +799,20 @@ def cmd_worktree(run: Run, branch_type: str) -> dict:
         path = run.main / WORKTREE_DIR / run.work_name
         if path.exists():
             raise WorkflowError(f"{path} exists: remove it or choose another work name")
+        if git_or_none(run.main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}") is not None:
+            raise WorkflowError(f"branch {branch} exists already: it is not this run's; choose another type or name")
         with contextlib.suppress(WorkflowError):  # a shared hooks folder stays untouched; `push` refuses without it
             install_hooks(run.main)
-        index = _index_file(run.main, branch)
-        index.parent.mkdir(parents=True, exist_ok=True)
-        index.write_text(json.dumps({"branch": branch, "work_name": run.work_name}) + "\n", encoding="utf-8")
         git(run.main, "fetch", "origin", state["base_branch"])
-        git(run.main, "worktree", "add", "-b", branch, str(path), state["base_ref"])
+        try:
+            git(run.main, "worktree", "add", "-b", branch, str(path), state["base_ref"])
+        finally:
+            # The index entry is written only for a branch this command created (also when Git created the branch
+            # and then failed), so a refused or failed creation never claims a branch that belongs to someone else.
+            if git_or_none(run.main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}") is not None:
+                index = _index_file(run.main, branch)
+                index.parent.mkdir(parents=True, exist_ok=True)
+                index.write_text(json.dumps({"branch": branch, "work_name": run.work_name}) + "\n", encoding="utf-8")
         state.update(worktree=str(path.resolve()), branch=branch, base_sha=git(path, "rev-parse", "HEAD"))
         state["phase"] = "implementing"
         _event(state, "implementer", "worktree", branch=branch)
@@ -936,8 +943,10 @@ def cmd_push(run: Run) -> str:
     origin = github_repo(git(worktree, "remote", "get-url", "--push", "origin"))
     if origin != state["repo"]:
         raise WorkflowError(f"origin is {origin}, but the run belongs to {state['repo']}")
-    if not hook_installed(run.main):
-        raise WorkflowError("the pre-push hook is not installed: run `install-hooks` in the main checkout")
+    if not hook_installed(worktree):
+        raise WorkflowError(
+            f"the pre-push hook that a push from {worktree} runs is not installed: run `install-hooks` there"
+        )
     ref = f"refs/heads/{state['branch']}"
     git(worktree, "push", "origin", f"{sha}:{ref}")
     return sha
@@ -1586,18 +1595,22 @@ exit 0
 # the same ref lines on stdin.
 SHARED_HOOK_SNIPPET = f"""# agent-workflow: per-repository pre-push check (scripts/agent_workflow.py)
 agent_workflow_input=$(mktemp) || exit 1
-cat > "$agent_workflow_input" || exit 1
-agent_workflow_gitdir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
-if [ -x "$agent_workflow_gitdir/{WRAPPER_NAME}" ]; then
-    "$agent_workflow_gitdir/{WRAPPER_NAME}" "$1" "$2" < "$agent_workflow_input" || exit 1
+if ! cat > "$agent_workflow_input"; then rm -f "$agent_workflow_input"; exit 1; fi
+agent_workflow_gitdir=$(git rev-parse --path-format=absolute --git-common-dir) ||
+    {{ rm -f "$agent_workflow_input"; exit 1; }}
+if [ -x "$agent_workflow_gitdir/{WRAPPER_NAME}" ] &&
+    ! "$agent_workflow_gitdir/{WRAPPER_NAME}" "$1" "$2" < "$agent_workflow_input"; then
+    rm -f "$agent_workflow_input"
+    exit 1
 fi
 exec 0< "$agent_workflow_input"
 rm -f "$agent_workflow_input"
 """
 
 
-def _hooks_dir(main: Path) -> Path:
-    return Path(git(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks")).resolve()
+def _hooks_dir(checkout: Path) -> Path:
+    """The hooks folder Git uses for a push from `checkout`. A relative core.hooksPath is relative to that worktree."""
+    return Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks")).resolve()
 
 
 def _common_dir(main: Path) -> Path:
@@ -1612,48 +1625,53 @@ def _write_executable(path: Path, content: str) -> None:
     os.replace(temp, path)
 
 
-def install_hooks(main: Path) -> Path:
-    """Install the pre-push check for this repository.
+def install_hooks(checkout: Path) -> tuple[Path, bool]:
+    """Install the pre-push check for this repository and verify it from `checkout`; returns (hook, written).
 
     The wrapper always goes into the git common dir (private to this repository). The hook goes into the hooks
     folder only if that folder is private too; a hook that was there before moves to pre-push.local and still
-    runs. A shared folder (core.hooksPath outside the repository) is never changed: the error prints the block to
-    add to it. Files are written to a temporary name and moved into place under a lock.
+    runs. A folder outside the git dir (core.hooksPath, shared or tracked) is never changed: if its pre-push hook
+    already passes the probe, that is a success (written is False); otherwise the error prints the block to add.
+    Files are written to a temporary name and moved into place under a lock.
     """
     import fcntl
 
-    common = _common_dir(main)
-    script = main / "scripts" / "agent_workflow.py"
+    common = _common_dir(checkout)
+    script = common.parent / "scripts" / "agent_workflow.py"
     with open(common / ".agent-workflow.lock", "a+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write_executable(common / WRAPPER_NAME, _wrapper_script(script if script.exists() else Path(__file__)))
-        hooks = _hooks_dir(main)
+        hooks = _hooks_dir(checkout)
+        hook = hooks / "pre-push"
         if not hooks.is_relative_to(common):
+            if hook_installed(checkout):
+                return hook, False
             raise WorkflowError(
-                f"core.hooksPath points to {hooks}, which other repositories can share, so it is left unchanged. "
-                "Put this block at the top of its pre-push hook (it does nothing in repositories without the "
-                f"check), then run install-hooks again to verify it:\n{SHARED_HOOK_SNIPPET}"
+                f"core.hooksPath points to {hooks}, outside the git dir (other repositories or checkouts can use "
+                "it), so it is left unchanged, and its pre-push hook does not refuse a push that the check "
+                "refuses. Put this block at the top of that hook (it does nothing in repositories without the "
+                f"check), then run install-hooks again in {checkout} to verify it:\n{SHARED_HOOK_SNIPPET}"
             )
         hooks.mkdir(parents=True, exist_ok=True)
-        hook = hooks / "pre-push"
         if hook.exists() and HOOK_SIGNATURE not in hook.read_text(encoding="utf-8", errors="replace"):
             previous = hooks / "pre-push.local"
             if previous.exists():
                 raise WorkflowError(f"{hook} and {previous} both exist: merge them by hand, then run install-hooks")
             os.replace(hook, previous)
         _write_executable(hook, _hook_script())
-    if not hook_installed(main):
+    if not hook_installed(checkout):
         raise WorkflowError(f"{hook} was written, but a test push through it was not refused")
-    return hook
+    return hook, True
 
 
-def hook_installed(main: Path) -> bool:
-    """True only if the configured pre-push hook really refuses a push that the check refuses.
+def hook_installed(checkout: Path) -> bool:
+    """True only if the pre-push hook that a push from `checkout` runs really refuses what the check refuses.
 
+    The hook is looked up and run as Git does for that worktree (a relative core.hooksPath differs per worktree).
     The hook text is not trusted: the hook runs with a probe ref line that the check always refuses (a deletion,
     so other tools in the hook ignore it), and it must exit non-zero with the probe's token.
     """
-    hook = _hooks_dir(main) / "pre-push"
+    hook = _hooks_dir(checkout) / "pre-push"
     if not os.access(hook, os.X_OK):
         return False
     token = uuid.uuid4().hex
@@ -1663,7 +1681,7 @@ def hook_installed(main: Path) -> bool:
             input=f"{PROBE_REF} {'0' * 40} {PROBE_REF} {'0' * 40}\n",
             capture_output=True,
             text=True,
-            cwd=main,
+            cwd=toplevel(checkout) or checkout,
             env=dict(os.environ, **{PROBE_ENV: token}),
             timeout=60,
             check=False,
@@ -1732,43 +1750,109 @@ def managed_branches(main: Path) -> dict[str, set[str]]:
     return found
 
 
-def _runs_containing(main: Path, sha: str, index: dict[str, set[str]]) -> set[str]:
-    """Runs whose branch contains `sha`, unless `sha` is already on the base branch (then it is reviewed history)."""
-    if not re.fullmatch(r"[0-9a-f]{40,64}", sha) or set(sha) == {"0"}:
+_SHA = re.compile(r"[0-9a-f]{40,64}")
+
+
+def _is_commit_sha(value: str) -> bool:
+    """A full object name that is not the all-zero name Git uses for a missing ref."""
+    return bool(_SHA.fullmatch(value)) and set(value) != {"0"}
+
+
+def _local_commit(main: Path, sha: str) -> bool:
+    return _is_commit_sha(sha) and git_or_none(main, "cat-file", "-e", f"{sha}^{{commit}}") is not None
+
+
+def _run_tips(main: Path, index: dict[str, set[str]]) -> dict[str, set[str]]:
+    """The commits each run has locally: its branch tips and the HEAD of its worktree (detached or not)."""
+    tips: dict[str, set[str]] = {}
+    for branch, names in index.items():
+        sha = git_or_none(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+        for name in names if sha else ():
+            tips.setdefault(name, set()).add(sha)
+    worktrees = (main / WORKTREE_DIR).resolve()
+    path = None
+    for line in git(main, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.removeprefix("worktree ")).resolve()
+        elif line.startswith("HEAD ") and path is not None and path.parent == worktrees and WORK_NAME.match(path.name):
+            tips.setdefault(path.name, set()).add(line.removeprefix("HEAD "))
+    return tips
+
+
+def _approved_commits(main: Path, names: set[str]) -> dict[str, set[str]]:
+    """For each run with a valid record, every commit that one of its final reviews approved."""
+    approved: dict[str, set[str]] = {}
+    for name in sorted(names):
+        if not WORK_NAME.match(name):
+            continue
+        try:
+            state = Run(main, name).load()
+        except WorkflowError:
+            continue
+        approved[name] = {a["sha"] for a in state["attempts"] if a["round"] == "final" and a["verdict"] == "approved"}
+    return approved
+
+
+def _new_commits(main: Path, tips: set[str], excludes: list[str]) -> set[str]:
+    if not tips:
         return set()
-    base = f"refs/remotes/origin/{BASE_BRANCH}"
-    if git_or_none(main, "rev-parse", "--verify", "--quiet", base) and (
-        subprocess.run(["git", "-C", str(main), "merge-base", "--is-ancestor", sha, base], check=False).returncode == 0
-    ):
-        return set()
-    containing = git_or_none(main, "for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/") or ""
-    names: set[str] = set()
-    for ref in containing.splitlines():
-        names |= index.get(_branch_name(ref), set())
-    return names
+    return set(git(main, "rev-list", *sorted(tips), "--not", *excludes, "--").split())
 
 
 def push_problems(
-    main: Path, remote_url: str, updates: list[tuple[str, str, str]], cwd: Path | None = None
+    main: Path, remote_url: str, updates: list[tuple[str, str, str, str]], cwd: Path | None = None
 ) -> list[str]:
-    """Why a push of (local ref, local sha, remote ref) updates is refused. Every update is checked.
+    """Why a push of (local ref, local sha, remote ref, remote sha) updates is refused. Every update is checked.
 
-    An update belongs to a run if its local or remote branch is the run's, if its source is `HEAD` of a run
-    worktree, or if its commit is on a run branch and not yet on the base branch (a literal SHA or another branch
-    name). Only the records of those runs are loaded, so an old record of another branch does not block the push.
+    1. Unreviewed work. A run's unreviewed commits are those on its branches or worktree HEAD that are not on the
+       base branch and that no final review of any run approved (an approved commit covers its ancestors). An
+       update is refused if it would publish one of them: Git walks the history of the pushed commit, minus the
+       base branch and minus what the remote ref already has. So an exact tip, a child commit, a merge or another
+       branch name cannot carry unreviewed work out. The destination run's own commits are left to step 2.
+    2. Destination. An update belongs to a run if its local branch (`HEAD` is resolved in the pushing worktree)
+       or its remote branch is the run's; otherwise if its commit is exactly a commit that the run's final
+       review approved (an approved commit goes only to its own branch). That run must be the only one, the
+       remote must be its own branch in its own repository, and `can_publish` must pass for the commit. A run
+       that only contains an approved commit of another run (it merged it) does not own that commit.
     """
-    problems = []
     index = managed_branches(main)
-    for local_ref, sha, remote_ref in updates:
-        if set(sha) == {"0"}:
+    tips = _run_tips(main, index)
+    if not index and not tips:
+        return []
+    approved = _approved_commits(main, set(tips) | {name for names in index.values() for name in names})
+    base_ref = f"refs/remotes/origin/{BASE_BRANCH}"
+    base = [base_ref] if git_or_none(main, "rev-parse", "--verify", "--quiet", base_ref) else []
+    reviewed = sorted({sha for shas in approved.values() for sha in shas if _local_commit(main, sha)})
+    unreviewed = {name: _new_commits(main, shas, base + reviewed) for name, shas in tips.items()}
+    unreviewed = {name: commits for name, commits in unreviewed.items() if commits}
+    problems = []
+    for local_ref, sha, remote_ref, remote_sha in updates:
+        if not _is_commit_sha(sha):
             continue  # a deletion publishes no commit
         local, remote = _branch_name(local_ref), _branch_name(remote_ref)
         if local == "HEAD" and cwd is not None:
             local = _branch_name(git_or_none(cwd, "symbolic-ref", "--quiet", "HEAD") or "HEAD")
-        names = index.get(local, set()) | index.get(remote, set()) | _runs_containing(main, sha, index)
+        label = f"{local_ref} -> {remote_ref}"
+        names = index.get(local, set()) | index.get(remote, set())
+        if not names:
+            names = {name for name, shas in approved.items() if sha in shas}
+
+        others = {name: commits for name, commits in unreviewed.items() if name not in names}
+        if others:
+            already = base + ([remote_sha] if _local_commit(main, remote_sha) else [])
+            published = _new_commits(main, {sha}, already)
+            carried = sorted(name for name, commits in others.items() if commits & published)
+            if carried:
+                described = [
+                    f"broken branch index entry {name[1:]}" if name.startswith("!") else f"run {name}"
+                    for name in carried
+                ]
+                problems.append(
+                    f"{label}: would publish commits that no final review approved, from {', '.join(described)}"
+                )
+                continue
         if not names:
             continue
-        label = f"{local_ref} -> {remote_ref}"
         broken = sorted(name for name in names if name.startswith("!"))
         if broken:
             problems.append(f"{label}: broken branch index entry {broken[0][1:]}: delete it, then run `worktree` again")
@@ -1788,7 +1872,7 @@ def push_problems(
         if remote != state["branch"]:
             problems.append(f"{label}: run {run.work_name} publishes only to its own branch {state['branch']}")
             continue
-        if local != state["branch"] and not re.fullmatch(r"[0-9a-f]{40,64}", local_ref):
+        if local != state["branch"] and not _SHA.fullmatch(local_ref):
             problems.append(f"{label}: push {state['branch']} (or its approved commit) to {state['branch']}")
             continue
         try:
@@ -1818,7 +1902,7 @@ def cmd_pre_push(cwd: Path, remote_url: str, stdin: str) -> int:
             parts = line.split()
             if len(parts) != 4:
                 raise WorkflowError(f"unexpected pre-push input line: {line!r}")
-            updates.append((parts[0], parts[1], parts[2]))
+            updates.append((parts[0], parts[1], parts[2], parts[3]))
         problems = push_problems(main_checkout(cwd), remote_url, updates, cwd)
     except Exception as error:  # noqa: BLE001 - fail closed
         problems = [f"agent workflow policy failed ({type(error).__name__}: {error})"]
@@ -2320,7 +2404,8 @@ def _dispatch(args: argparse.Namespace, gh: Callable[..., Any]) -> str | None:
         state = cmd_start(Path.cwd(), args.work_name, args.requirements, args.ticket_version, args.import_record)
         return f"run {state['run_id']} reserved: {RECORD_DIR}/{args.work_name}.md"
     if args.command == "install-hooks":
-        return f"installed {install_hooks(main_checkout(Path.cwd()))}"
+        hook, written = install_hooks(toplevel(Path.cwd()) or Path.cwd())
+        return f"installed and verified {hook}" if written else f"verified {hook} (left unchanged)"
     raw = args.command == "status" and args.json
     run = _run_from(args, validate=not raw)
     if raw:
@@ -2333,8 +2418,11 @@ def _dispatch(args: argparse.Namespace, gh: Callable[..., Any]) -> str | None:
     if args.command == "worktree":
         state = cmd_worktree(run, args.type)
         message = f"worktree {state['worktree']} on {state['branch']}. Next: cd there and run uv sync --all-groups"
-        if not hook_installed(run.main):
-            message += ". The pre-push hook is not installed: run `install-hooks` for the steps"
+        if not hook_installed(Path(state["worktree"])):
+            message += (
+                f". WARNING: a push from {state['worktree']} is not guarded by the pre-push hook. Fix it before "
+                f"you implement: cd {state['worktree']} and run `install-hooks` for the steps"
+            )
         return message
     if args.command == "exempt-check":
         cmd_exempt_check(run, args.name, args.reason, args.user_approval)

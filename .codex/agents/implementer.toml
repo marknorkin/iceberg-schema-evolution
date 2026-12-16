@@ -75,9 +75,11 @@ from `origin/main` and installs the git pre-push hook (`wf install-hooks`). Then
 `uv sync --all-groups` and `uv run pre-commit install`. All later commands run in the worktree; `wf` finds the run
 from there.
 
-If `wf worktree` reports that the pre-push hook is not installed (a shared `core.hooksPath`), or `pre-commit install`
-refuses for the same reason, do not change any git setting. Show the user the block that `wf install-hooks` prints:
-the user adds it to the shared hook, and `wf install-hooks` then verifies it. Until then, `wf push` refuses. Run the
+`wf worktree` refuses a branch that exists already: choose another type or name. If it warns that a push from the
+worktree is not guarded (`core.hooksPath` outside the git dir, shared or relative such as `.githooks`), or
+`pre-commit install` refuses for the same reason, stop and do not change any git setting. In the worktree, run
+`wf install-hooks` and show the user the block it prints: the user adds it to that hook, and `wf install-hooks` in
+the worktree then exits 0 ("verified"). Until then, `wf push` refuses. Run the
 format and lint checks yourself before each commit (`uv run ruff check --fix .`, `uv run ruff format .`).
 
 ## Step 3: Implement
