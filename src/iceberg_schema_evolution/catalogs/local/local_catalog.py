@@ -1,11 +1,14 @@
 import json
 import logging
 import os
+import signal
+import subprocess
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+import pyspark.java_gateway
 from py4j.protocol import Py4JError
 from pyiceberg.catalog import Catalog, load_catalog
 from pyspark import SparkContext
@@ -155,14 +158,110 @@ def create_spark_session(
     session = None
     try:
         # A termination signal during the launch is acted on once it is done (see termination.deferred): cut short,
-        # PySpark's launch would leave a half-started JVM running after the CLI has exited.
-        with _env_hidden_from_jvm(), termination.deferred():
+        # PySpark's launch would leave a half-started JVM running after the CLI has exited. Ctrl-C is not deferred (it
+        # would wait out a cold Ivy download): if it cuts the launch short, the half-started JVM is stopped.
+        with _env_hidden_from_jvm(), termination.deferred(), _gateway_stopped_if_launch_interrupted():
             session = builder.getOrCreate()
     except BaseException:
         if session is not None:  # the launch finished, then the deferred signal arrived: stop what was started
             session.stop()
         raise
     return session
+
+
+# How long a gateway process that never finished starting gets to exit on SIGTERM before it is killed. Short, so that
+# a stop still fits in the grace period of whoever is stopping the CLI (docker stop: 10 s).
+_GATEWAY_STOP_TIMEOUT_SECONDS = 3
+
+
+@contextmanager
+def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
+    """
+    Stops the gateway JVM if starting the session fails or is interrupted (Ctrl-C) before PySpark took ownership of
+    it. PySpark's launch_gateway removes the dir the JVM writes its connection info to in a finally block. A JVM that
+    is still starting then fails to write it, after it has started py4j's (non-daemon) server thread and before it
+    watches its stdin for the parent's exit, so it would outlive the CLI for good (reparented to PID 1). PySpark keeps
+    the Popen object only once the launch has succeeded, so the processes it starts are recorded here (launch_gateway
+    calls Popen through its module global). Popen returns only once the child has exec'd: SIGINT is blocked until the
+    process is recorded, so a Ctrl-C in that window is raised just after, never between the spawn and the record.
+    """
+    launched: list[subprocess.Popen] = []
+    # The module's own global (imported from subprocess), not part of its API: hence getattr/setattr.
+    popen: type[subprocess.Popen] = getattr(pyspark.java_gateway, "Popen")
+
+    class _RecordedPopen(popen):
+        def __init__(self, *args, **kwargs):
+            with _sigint_blocked() as unblock:
+                if unblock is not None:  # the child gets this process's mask, from before the block
+                    kwargs["preexec_fn"] = _then(unblock, kwargs.get("preexec_fn"))
+                super().__init__(*args, **kwargs)
+                launched.append(self)
+
+    setattr(pyspark.java_gateway, "Popen", _RecordedPopen)
+    try:
+        yield
+    except BaseException:
+        gateway = SparkContext._gateway
+        # A gateway object reads unknown attributes from the JVM: look in its own __dict__ only.
+        owned = gateway.__dict__.get("proc") if gateway is not None else None
+        interrupted: BaseException | None = None
+        for proc in launched:
+            if proc is not owned:
+                try:
+                    _stop_gateway_process(proc)
+                except BaseException as e:  # another Ctrl-C: still stop the rest, then let it through
+                    interrupted = interrupted or e
+        if interrupted is not None:
+            raise interrupted
+        raise
+    finally:
+        setattr(pyspark.java_gateway, "Popen", popen)
+
+
+@contextmanager
+def _sigint_blocked() -> Generator[Callable[[], object] | None, None, None]:
+    """
+    Blocks SIGINT for the block; one that arrives meanwhile is delivered (KeyboardInterrupt) when it ends. Yields what
+    restores the previous mask (for a child process to call), or None where signal masks don't exist (Windows).
+    """
+    if not hasattr(signal, "pthread_sigmask"):
+        yield None
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def _then(first: Callable[[], object], second: Callable[[], object] | None) -> Callable[[], None]:
+    def both() -> None:
+        first()
+        if second is not None:
+            second()
+
+    return both
+
+
+def _stop_gateway_process(proc: subprocess.Popen) -> None:
+    """
+    SIGTERM first, so the JVM runs its shutdown hooks; SIGKILL if it hasn't exited by the timeout, or if the wait is
+    interrupted (a second Ctrl-C): the process is never left running.
+    """
+    try:
+        if proc.poll() is None:
+            logger.debug(f"Stopping the Spark gateway process {proc.pid}, which did not finish starting")
+            proc.terminate()
+            try:
+                proc.wait(timeout=_GATEWAY_STOP_TIMEOUT_SECONDS)
+            except BaseException as e:
+                proc.kill()
+                proc.wait()  # after SIGKILL: at once
+                if not isinstance(e, subprocess.TimeoutExpired):
+                    raise
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
 
 
 def _forget_previous_local_dirs() -> None:
@@ -187,7 +286,7 @@ _ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG")
 
 
 @contextmanager
-def _env_hidden_from_jvm() -> Iterator[None]:
+def _env_hidden_from_jvm() -> Generator[None, None, None]:
     """
     Removes the credential env vars while the Spark JVM is launched, then restores them. PySpark copies os.environ
     once, when it starts the gateway, so the JVM never sees them.
