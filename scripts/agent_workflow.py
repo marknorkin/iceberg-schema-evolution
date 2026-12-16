@@ -25,7 +25,6 @@ import json
 import os
 import re
 import shlex
-import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +36,7 @@ from typing import Any
 SCHEMA = 2
 RECORD_DIR = "code-review"
 SESSIONS_DIR = ".sessions"
+BRANCHES_DIR = ".branches"
 WORKTREE_DIR = ".worktrees"
 BASE_BRANCH = "main"
 TEMPLATE = Path("docs/agents/review-template.md")
@@ -60,6 +60,7 @@ ROUND_VERDICTS = {
     "final": frozenset({"approved", "rejected"}),
 }
 UNCOMPLETED = frozenset({"blocked", "abandoned"})
+NOT_FINISHED = -1  # exit code of a check that started and has not finished (or was interrupted)
 
 # The checks that must pass on the exact commit, for each role. Change them only with the user's agreement:
 # `exempt-check` records a per-run exemption with the user's words. A record with another manifest is refused.
@@ -286,6 +287,7 @@ CHECK_KEYS = {
     "at": str,
 }
 EXEMPTION_KEYS = {"reason": str, "user_approval": str, "at": str}
+CONFIRMATION_KEYS = {"at": str, "evidence": str}
 APPROVAL_KEYS = {
     "attempt": str,
     "sha": str,
@@ -351,8 +353,13 @@ def validate_state(state: Any) -> None:
             "the requirements are not confirmed",
         )
         _ensure(requirements["version"] >= 1, "requirements.version must be at least 1 after confirmation")
+    if requirements["confirmation"] is not None:
+        _shape(requirements["confirmation"], CONFIRMATION_KEYS, "requirements.confirmation")
+        _ensure(bool(requirements["confirmation"]["evidence"].strip()), "the confirmation has no evidence")
+        _ensure(isinstance(requirements["digest"], str) and len(requirements["digest"]) == 64, "bad digest")
 
     attempt_ids: set[str] = set()
+    completed_ids: set[str] = set()
     completed: dict[int, list[str]] = {}
     for index, attempt in enumerate(state["attempts"]):
         where = f"attempts[{index}]"
@@ -374,6 +381,7 @@ def validate_state(state: Any) -> None:
                 required = {"1": [], "2": ["1"], "final": ["1", "2"]}[attempt["round"]]
                 _ensure(all(r in done for r in required), f"{where}: round {attempt['round']} completed out of order")
                 done.append(attempt["round"])
+                completed_ids.add(attempt["id"])
         for number, item in enumerate(attempt["staged_verifications"]):
             _shape(item, VERIFICATION_KEYS, f"{where}.staged_verifications[{number}]")
             _ensure(item["result"] in VERIFY_RESULTS, f"{where}: unknown verification result {item['result']!r}")
@@ -385,16 +393,28 @@ def validate_state(state: Any) -> None:
         _validate_finding(finding, f"findings[{index}]", attempt_ids)
         _ensure(finding["id"] not in finding_ids, f"duplicate finding id {finding['id']}")
         finding_ids.add(finding["id"])
-        if finding["severity"] in BLOCKING and finding["status"] in CLOSED:
+        if finding["status"] in CLOSED:
+            last = [h for h in finding["history"] if h["role"] == "reviewer"]
+            _ensure(
+                bool(last) and last[-1]["action"] == finding["status"] and last[-1].get("attempt") in completed_ids,
+                f"{finding['id']} is {finding['status']} without a reviewer decision of a completed attempt",
+            )
+        if finding["severity"] in BLOCKING:
             _ensure(finding["status"] != "wont-fix", f"{finding['id']}: a blocking finding cannot be wont-fix")
-            closed_by = [h for h in finding["history"] if h["role"] == "reviewer" and h["action"] == finding["status"]]
-            _ensure(bool(closed_by), f"{finding['id']} is {finding['status']} without a reviewer decision")
+            if state["phase"] in ("approved", "published", "done"):
+                _ensure(
+                    finding["status"] in ("verified", "accepted"),
+                    f"{finding['id']} is {finding['status']}, but phase {state['phase']} needs every blocker closed",
+                )
 
     for index, result in enumerate(state["checks"]):
         where = f"checks[{index}]"
         _shape(result, CHECK_KEYS, where)
         _ensure(result["role"] in ROLES, f"{where}.role {result['role']!r} is unknown")
         _ensure(result["name"] in names, f"{where}.name {result['name']!r} is not a required check")
+        _ensure(
+            result["command"] == dict(REQUIRED_CHECKS)[result["name"]], f"{where}.command differs from the manifest"
+        )
         if result["role"] == "reviewer":
             _ensure(result["attempt"] in attempt_ids, f"{where} names no known attempt")
         else:
@@ -411,9 +431,17 @@ def validate_state(state: Any) -> None:
             "approval names no approved final attempt",
         )
         _ensure(source[0]["sha"] == approval["sha"], "approval.sha differs from its attempt")
+        _ensure(state["phase"] in ("approved", "published", "done"), f"phase {state['phase']} cannot hold an approval")
+        _ensure(
+            approval["requirements_version"] == requirements["version"]
+            and approval["requirements_digest"] == requirements["digest"],
+            "the approval is for other requirements than the confirmed ones",
+        )
         for number, item in enumerate(approval["outstanding"]):
             _shape(item, OUTSTANDING_KEYS, f"approval.outstanding[{number}]")
             _ensure(item["severity"] in SEVERITIES and item["severity"] not in BLOCKING, "approval has a blocker")
+        still_open = [{key: f[key] for key in OUTSTANDING_KEYS} for f in state["findings"] if f["status"] in OPEN]
+        _ensure(approval["outstanding"] == still_open, "the frozen findings differ from the findings left open")
 
     publication = state["publication"]
     _shape(publication, PUBLICATION_KEYS, "publication", optional=True)
@@ -588,6 +616,8 @@ def failing_checks(state: dict, role: str, sha: str, attempt_id: str | None = No
         label = f"{role} check {check['name']}" + (f" of attempt {attempt_id[:8]}" if attempt_id else "")
         if not results:
             problems.append(f"{label} has no result for {sha[:12]}")
+        elif results[-1]["exit_code"] == NOT_FINISHED:
+            problems.append(f"{label} did not finish on {sha[:12]}")
         elif results[-1]["exit_code"] != 0 or not results[-1]["clean_after"]:
             problems.append(f"{label} failed on {sha[:12]}")
     return problems
@@ -595,6 +625,10 @@ def failing_checks(state: dict, role: str, sha: str, attempt_id: str | None = No
 
 def can_publish(run: Run, state: dict, sha: str) -> list[str]:
     """Every reason that publishing `sha` is refused; empty when it is allowed. A done run publishes nothing more."""
+    try:
+        validate_state(state)
+    except WorkflowError as error:
+        return [f"the record is inconsistent: {error}"]
     reasons = []
     if state["phase"] not in ("approved", "published"):
         reasons.append(f"phase is {state['phase']}, not approved")
@@ -616,9 +650,11 @@ def can_publish(run: Run, state: dict, sha: str) -> list[str]:
     if attempt:
         reasons.append(f"review round {attempt['round']} is still pending")
     reasons.extend(failing_checks(state, "implementer", sha))
-    blocking = [f["id"] for f in state["findings"] if f["status"] in OPEN and f["severity"] in BLOCKING]
+    blocking = [
+        f["id"] for f in state["findings"] if f["severity"] in BLOCKING and f["status"] not in ("verified", "accepted")
+    ]
     if blocking:
-        reasons.append(f"open critical or major findings: {', '.join(blocking)}")
+        reasons.append(f"critical or major findings without a verified or accepted decision: {', '.join(blocking)}")
     return reasons
 
 
@@ -749,13 +785,20 @@ def cmd_confirm_requirements(run: Run, evidence: str, ticket_version: str | None
 def cmd_worktree(run: Run, branch_type: str) -> dict:
     with run.update() as state:
         _require_phase(state, "requirements-agreed")
+        drift = requirements_drift(run, state)
+        if drift:
+            raise WorkflowError("; ".join(drift))
         if branch_type not in BRANCH_TYPES:
             raise WorkflowError(f"branch type must be one of {', '.join(BRANCH_TYPES)}")
         branch = f"{branch_type}/{run.work_name}"
         path = run.main / WORKTREE_DIR / run.work_name
         if path.exists():
             raise WorkflowError(f"{path} exists: remove it or choose another work name")
-        install_hooks(run.main)
+        with contextlib.suppress(WorkflowError):  # a shared hooks folder stays untouched; `push` refuses without it
+            install_hooks(run.main)
+        index = _index_file(run.main, branch)
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(json.dumps({"branch": branch, "work_name": run.work_name}) + "\n", encoding="utf-8")
         git(run.main, "fetch", "origin", state["base_branch"])
         git(run.main, "worktree", "add", "-b", branch, str(path), state["base_ref"])
         state.update(worktree=str(path.resolve()), branch=branch, base_sha=git(path, "rev-parse", "HEAD"))
@@ -1162,6 +1205,14 @@ def cmd_verdict(run: Run, attempt_id: str, result: str, summary: str) -> dict:
         open_findings = [f for f in state["findings"] if f["status"] in OPEN]
         has_blocking = any(f["severity"] in BLOCKING for f in open_findings)
         problems = failing_checks(state, "reviewer", attempt["sha"], attempt_id)
+        missing = [
+            p for p in problems if p.endswith(f"has no result for {attempt['sha'][:12]}") or "did not finish" in p
+        ]
+        if missing:
+            raise WorkflowError(
+                f"every required check needs a finished result of this attempt: run `checks --role reviewer --attempt "
+                f"{attempt_id}`, or report blocked: " + "; ".join(missing)
+            )
         if problems and not has_blocking:
             raise WorkflowError(
                 "this attempt's reviewer checks are missing or failing; run `checks --role reviewer --attempt "
@@ -1222,7 +1273,7 @@ def cmd_checks(
         raise WorkflowError("implementer checks belong to no review attempt")
     worktree = _worktree(state)
     key = _cache_key(worktree)
-    results = []
+    planned = []
     for check in active_checks(state):
         cached = [
             r
@@ -1237,13 +1288,9 @@ def cmd_checks(
             and cached[-1]["clean_after"]
         ):
             continue
-        run.log_dir.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
         owner = attempt_id[:8] if attempt_id else "impl"
-        log = run.log_dir / f"{sha[:12]}-{role}-{owner}-{check['name']}-{stamp}.log"
-        exit_code = runner(check["command"], worktree, log)
-        clean_after = is_clean(worktree) and git(worktree, "rev-parse", "HEAD") == sha
-        results.append(
+        planned.append(
             {
                 "role": role,
                 "name": check["name"],
@@ -1251,20 +1298,41 @@ def cmd_checks(
                 "sha": sha,
                 "cache_key": key,
                 "attempt": attempt_id,
-                "exit_code": exit_code,
-                "clean_after": clean_after,
-                "log": str(log),
+                "exit_code": NOT_FINISHED,
+                "clean_after": False,
+                "log": str(run.log_dir / f"{sha[:12]}-{role}-{owner}-{check['name']}-{stamp}.log"),
                 "at": _now(),
             }
         )
+    if not planned:
+        return state, not failing_checks(state, role, sha, attempt_id)
+    run.log_dir.mkdir(parents=True, exist_ok=True)
+    # Record the start first: until a check finishes, its latest result is "not finished", which fails every gate.
+    # So an interrupted run or a crash can never leave an earlier pass in force.
     with run.update() as state:
-        if _clean_head(state) != sha:
-            raise WorkflowError("HEAD changed while the checks ran: run them again")
         if role == "reviewer":
-            _claimed_attempt(state, attempt_id or "")  # the attempt may have been abandoned while the checks ran
-        state["checks"].extend(results)
-        failed = [r["name"] for r in results if r["exit_code"] != 0]
+            _claimed_attempt(state, attempt_id or "")
+        state["checks"].extend(json.loads(json.dumps(planned)))
+        _event(state, role, "checks-started", sha=sha, attempt=attempt_id, checks=[r["name"] for r in planned])
+    for entry in planned:
+        entry["exit_code"] = runner(entry["command"], worktree, Path(entry["log"]))
+        entry["clean_after"] = is_clean(worktree) and git(worktree, "rev-parse", "HEAD") == sha
+        entry["at"] = _now()
+        with run.update() as state:
+            if role == "reviewer":
+                _claimed_attempt(state, attempt_id or "")  # the attempt may have ended while the check ran
+            for index, result in enumerate(state["checks"]):
+                if result["log"] == entry["log"]:
+                    state["checks"][index] = dict(entry)
+    with run.update() as state:
+        failed = [r["name"] for r in planned if r["exit_code"] != 0 or not r["clean_after"]]
         _event(state, role, "checks", sha=sha, attempt=attempt_id, failed=failed)
+    dirty = [r["name"] for r in planned if not r["clean_after"]]
+    if dirty:
+        raise WorkflowError(
+            f"{', '.join(dirty)} changed the worktree or HEAD; the result is recorded as failed. Clean up, then run "
+            "the checks again"
+        )
     return state, not failing_checks(state, role, sha, attempt_id)
 
 
@@ -1295,7 +1363,18 @@ def next_action(run: Run, state: dict) -> str:
         return f"start a reviewer subagent with the handoff of attempt {attempt['id']}"
     if attempt:
         return f"wait for the verdict of attempt {attempt['id']}, or run `abandon-round` if the reviewer ended"
+    last = state["attempts"][-1] if state["attempts"] else None
     unanswered = [f["id"] for f in state["findings"] if f["status"] in OPEN and not _carried_over(f)]
+    if last and last["verdict"] == "blocked":
+        return (
+            f"stop: the reviewer reported round {last['round']} blocked ({last['reason']}). Solve that with the user "
+            f"first, then request round {last['round']} again"
+        )
+    if last and last["verdict"] == "rejected" and unanswered:
+        return (
+            f"stop: the final review rejected {last['sha'][:12]} (open: {', '.join(unanswered)}). Ask the user what "
+            "to do before you change anything"
+        )
     if unanswered:
         return f"fix or answer {', '.join(unanswered)} with `respond`"
     return f"commit, run `checks --role implementer`, then `request-review --round {next_round(state)}`"
@@ -1311,6 +1390,7 @@ def status_summary(run: Run, state: dict) -> str:
         + (
             f"{attempt['id']} round {attempt['round']} at {attempt['sha'][:12]}, "
             + (attempt["verdict"] or ("claimed" if attempt["started_at"] else "not claimed"))
+            + (f" ({attempt['reason']})" if attempt["verdict"] in UNCOMPLETED | {"rejected"} else "")
             if attempt
             else "none"
         ),
@@ -1465,68 +1545,144 @@ exit 0
 
 
 def _hooks_dir(main: Path) -> Path:
-    return Path(git(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+    return Path(git(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks")).resolve()
+
+
+def _private_hooks_dir(main: Path) -> Path:
+    """The hooks folder, if it belongs to this repository only (inside its git dir). A shared folder is refused."""
+    hooks = _hooks_dir(main)
+    common = Path(git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    if not hooks.is_relative_to(common):
+        raise WorkflowError(
+            f"core.hooksPath points to {hooks}, which other repositories can share, so it is left unchanged. Add "
+            f"this line to its pre-push hook, before any other command: python3 {Path(__file__).resolve()} "
+            'pre-push "$1" "$2" (it reads the ref lines on stdin, so keep a copy for later commands)'
+        )
+    return hooks
 
 
 def install_hooks(main: Path) -> Path:
-    """Install the git-level pre-push hook. A hook that was there before moves to pre-push.local and still runs."""
-    hooks = _hooks_dir(main)
+    """Install the git-level pre-push hook into this repository's own hooks folder.
+
+    A hook that was there before moves to pre-push.local and still runs. The new hook is written to a temporary
+    file and moved into place under a lock, so a concurrent install or push never sees a half-written hook.
+    """
+    import fcntl
+
+    hooks = _private_hooks_dir(main)
     hooks.mkdir(parents=True, exist_ok=True)
-    hook = hooks / "pre-push"
-    if hook.exists() and HOOK_SIGNATURE not in hook.read_text(encoding="utf-8", errors="replace"):
-        previous = hooks / "pre-push.local"
-        if previous.exists():
-            raise WorkflowError(f"{hook} and {previous} both exist: merge them by hand, then run install-hooks")
-        os.replace(hook, previous)
     script = main / "scripts" / "agent_workflow.py"
-    hook.write_text(_hook_script(script if script.exists() else Path(__file__).resolve()), encoding="utf-8")
-    hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    content = _hook_script(script if script.exists() else Path(__file__).resolve())
+    with open(hooks / ".agent-workflow.lock", "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        hook = hooks / "pre-push"
+        if hook.exists() and HOOK_SIGNATURE not in hook.read_text(encoding="utf-8", errors="replace"):
+            previous = hooks / "pre-push.local"
+            if previous.exists():
+                raise WorkflowError(f"{hook} and {previous} both exist: merge them by hand, then run install-hooks")
+            os.replace(hook, previous)
+        fd, temp = tempfile.mkstemp(dir=hooks, prefix=".pre-push.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(temp, 0o755)
+        os.replace(temp, hook)
     return hook
 
 
 def hook_installed(main: Path) -> bool:
     hook = _hooks_dir(main) / "pre-push"
     try:
-        return HOOK_SIGNATURE in hook.read_text(encoding="utf-8") and os.access(hook, os.X_OK)
+        text = hook.read_text(encoding="utf-8")
     except OSError:
         return False
+    return (HOOK_SIGNATURE in text or "agent_workflow.py pre-push" in text) and os.access(hook, os.X_OK)
 
 
-def _runs(main: Path) -> list[tuple[Run, dict]]:
-    found = []
-    for record in sorted((main / RECORD_DIR).glob("*.state.json")):
-        run = Run(main, record.name.removesuffix(".state.json"))
-        found.append((run, run.load()))
+def _index_file(main: Path, branch: str) -> Path:
+    return main / RECORD_DIR / BRANCHES_DIR / branch.replace("/", "--")
+
+
+def managed_branches(main: Path) -> dict[str, set[str]]:
+    """Every branch that belongs (or may belong) to a run, and the run names, found without trusting one source.
+
+    Sources: the branch index written by `worktree`, the git worktrees under .worktrees/, the names of the run
+    records (state or Markdown; every branch type), and the branch named in a readable state file. So a missing,
+    renamed or old record cannot turn a run's branch into an ordinary branch.
+    """
+    found: dict[str, set[str]] = {}
+
+    def add(branch: str, name: str) -> None:
+        if branch and WORK_NAME.match(name):
+            found.setdefault(branch, set()).add(name)
+
+    records = main / RECORD_DIR
+    for entry in sorted((records / BRANCHES_DIR).glob("*")) if (records / BRANCHES_DIR).is_dir() else []:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            data = json.loads(entry.read_text(encoding="utf-8"))
+            add(data["branch"], data["work_name"])
+    worktrees = (main / WORKTREE_DIR).resolve()
+    path = None
+    for line in git(main, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.removeprefix("worktree ")).resolve()
+        elif line.startswith("branch ") and path is not None and path.parent == worktrees:
+            add(_branch_name(line.removeprefix("branch ")), path.name)
+    names = {p.name.removesuffix(".state.json") for p in records.glob("*.state.json")}
+    names |= {p.stem for p in records.glob("*.md")}
+    for name in names:
+        for branch_type in BRANCH_TYPES:
+            add(f"{branch_type}/{name}", name)
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            branch = json.loads((records / f"{name}.state.json").read_text(encoding="utf-8")).get("branch")
+            if isinstance(branch, str):
+                add(branch, name)
     return found
 
 
 def push_problems(main: Path, remote_url: str, updates: list[tuple[str, str, str]]) -> list[str]:
-    """Why a push of (local ref, local sha, remote ref) updates is refused. Every update is checked."""
+    """Why a push of (local ref, local sha, remote ref) updates is refused. Every update is checked.
+
+    Only the records of the branches in this push are loaded, so an old record of another branch does not block it.
+    """
     problems = []
-    runs = _runs(main)
+    index = managed_branches(main)
     for local_ref, sha, remote_ref in updates:
         if set(sha) == {"0"}:
             continue  # a deletion publishes no commit
         local, remote = _branch_name(local_ref), _branch_name(remote_ref)
-        for run, state in runs:
-            if not state["branch"] or state["branch"] not in (local, remote):
-                continue
-            label = f"{local_ref} -> {remote_ref}"
-            if not (local == remote == state["branch"]) and not (
-                re.fullmatch(r"[0-9a-f]{40,64}|HEAD", local_ref) and remote == state["branch"]
-            ):
-                problems.append(f"{label}: run {run.work_name} publishes only to its own branch {state['branch']}")
-                continue
-            try:
-                destination = github_repo(remote_url) if remote_url else ""
-            except WorkflowError:
-                destination = remote_url
-            if destination != state["repo"]:
-                problems.append(f"{label}: run {run.work_name} belongs to {state['repo']}, not {remote_url or '?'}")
-                continue
-            reasons = can_publish(run, state, sha)
-            if reasons:
-                problems.append(f"{label}: " + "; ".join(reasons))
+        names = index.get(local, set()) | index.get(remote, set())
+        if not names:
+            continue
+        label = f"{local_ref} -> {remote_ref}"
+        if len(names) > 1:
+            problems.append(f"{label}: the branch belongs to more than one run ({', '.join(sorted(names))})")
+            continue
+        run = Run(main, names.pop())
+        try:
+            state = run.load()
+        except WorkflowError as error:
+            problems.append(f"{label}: run {run.work_name} has no valid record ({error})")
+            continue
+        if not state["branch"] or state["branch"] not in (local, remote):
+            problems.append(
+                f"{label}: the branch name belongs to run {run.work_name}, whose branch is {state['branch']}"
+            )
+            continue
+        if not (local == remote == state["branch"]) and not (
+            re.fullmatch(r"[0-9a-f]{40,64}|HEAD", local_ref) and remote == state["branch"]
+        ):
+            problems.append(f"{label}: run {run.work_name} publishes only to its own branch {state['branch']}")
+            continue
+        try:
+            destination = github_repo(remote_url) if remote_url else ""
+        except WorkflowError:
+            destination = remote_url
+        if destination != state["repo"]:
+            problems.append(f"{label}: run {run.work_name} belongs to {state['repo']}, not {remote_url or '?'}")
+            continue
+        reasons = can_publish(run, state, sha)
+        if reasons:
+            problems.append(f"{label}: " + "; ".join(reasons))
     return problems
 
 
@@ -1553,6 +1709,11 @@ def cmd_pre_push(cwd: Path, remote_url: str, stdin: str) -> int:
 
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"})
 REVIEWER_COMMANDS = frozenset({"begin-review", "add-finding", "verify-finding", "verdict"})
+# Implementer commands that change one run. The session may run them only for the run it is bound to.
+RUN_MUTATIONS = frozenset(
+    {"confirm-requirements", "worktree", "exempt-check", "checks", "request-review", "abandon-round", "respond"}
+    | {"push", "open-pr", "record-pr", "publish"}
+)
 IMPLEMENTER_COMMANDS = frozenset(
     {"start", "resume", "confirm-requirements", "worktree", "exempt-check", "request-review", "abandon-round"}
     | {"respond", "push", "open-pr", "record-pr", "publish", "install-hooks"}
@@ -1584,7 +1745,9 @@ _INPLACE = re.compile(r"\b(sed|perl|ruby)\b[^;&|]*\s-[a-zA-Z]*i")
 MCP_PUBLISH = re.compile(
     r"(create|update|merge)_pull_request|push_files|create_or_update_file|create_branch|delete_file"
 )
-MCP_WRITE = re.compile(r"(create|update|delete|merge|push|add|remove|comment|write|edit|close|assign|transition|post)")
+# The reviewer may call only connector operations whose name starts with a read verb (get_issue, getJiraIssue,
+# list_issue_comments, searchJiraIssuesUsingJql). Every other operation is refused for it, known or not.
+MCP_READ = re.compile(r"^(get|list|search|read|fetch|view|query|lookup|describe|show|find|download)(_|[A-Z]|$)")
 
 
 def _tokens(segment: str) -> list[str]:
@@ -1734,7 +1897,7 @@ def _main_or_none(directory: Path) -> Path | None:
 def _names_managed_branch(main: Path | None, text: str) -> bool:
     if main is None:
         return False
-    branches = {state["branch"] for _, state in _runs(main) if state["branch"]}
+    branches = set(managed_branches(main))
     words = set()
     for token in re.split(r"[\s\"',=]+", text):
         for part in token.split(":"):
@@ -1767,6 +1930,25 @@ def _session_policy(payload: dict, invocations: list[list[str]], cwd: Path) -> s
             return "the hook input has no session id, so the session cannot be bound to a run"
         if args[0] == "resume" or not exists:
             bind_session(main, session, name)
+    for args in invocations:
+        if not args or args[0] not in RUN_MUTATIONS:
+            continue
+        main = _main_or_none(cwd)
+        if main is None:
+            continue
+        target = _option(args, "--work-name")
+        if target is None:
+            top = toplevel(cwd)
+            target = top.name if top is not None and top.parent == (main / WORKTREE_DIR).resolve() else None
+        if target is None:
+            continue  # the tool itself refuses a run-specific command without a run
+        bound = bound_run(main, session) if session else None
+        if bound != target:
+            return (
+                f"this session works on run {bound}, not {target}: run `resume --work-name {target}` to switch"
+                if bound
+                else "this session works on no run: run `start` or `resume --work-name <name>` first"
+            )
     return None
 
 
@@ -1819,7 +2001,7 @@ def decide(payload: Any) -> str | None:
         if role == "implementer":
             if any(sub in REVIEWER_COMMANDS for sub in subcommands):
                 return "the implementer cannot record review results"
-            reason = _session_policy(payload, invocations, cwd)
+            reason = _session_policy(payload, invocations, directory)
             if reason:
                 return reason
         if is_push_command(command):
@@ -1837,8 +2019,8 @@ def decide(payload: Any) -> str | None:
         for path in paths:
             if path.parent.name == RECORD_DIR and (path.name.endswith(".state.json") or path.name.startswith(".")):
                 return "run records change only through scripts/agent_workflow.py"
-            if path.parent.name == SESSIONS_DIR:
-                return "session bindings change only through scripts/agent_workflow.py"
+            if path.parent.name in (SESSIONS_DIR, BRANCHES_DIR) and path.parent.parent.name == RECORD_DIR:
+                return "session bindings and the branch index change only through scripts/agent_workflow.py"
         if role == "implementer":
             return _implementer_edit(payload, paths, cwd)
         return None
@@ -1847,8 +2029,9 @@ def decide(payload: Any) -> str | None:
         name = tool.lower().split("__", 2)[-1]
         if MCP_PUBLISH.search(name):
             return _raw_publish(cwd, role, json.dumps(tool_input), "push` or `open-pr")
-        if role == "reviewer" and MCP_WRITE.search(name):
-            return "the reviewer uses connectors only to read"
+        operation = tool.split("__", 2)[-1]
+        if role == "reviewer" and not MCP_READ.match(operation):
+            return f"the reviewer uses connectors only to read; {operation} is not a read operation"
     return None
 
 
@@ -2008,7 +2191,10 @@ def _dispatch(args: argparse.Namespace, gh: Callable[..., Any]) -> str | None:
         return f"requirements version {state['requirements']['version']} confirmed"
     if args.command == "worktree":
         state = cmd_worktree(run, args.type)
-        return f"worktree {state['worktree']} on {state['branch']}. Next: cd there and run uv sync --all-groups"
+        message = f"worktree {state['worktree']} on {state['branch']}. Next: cd there and run uv sync --all-groups"
+        if not hook_installed(run.main):
+            message += ". The pre-push hook is not installed: run `install-hooks` for the steps"
+        return message
     if args.command == "exempt-check":
         cmd_exempt_check(run, args.name, args.reason, args.user_approval)
     elif args.command == "checks":

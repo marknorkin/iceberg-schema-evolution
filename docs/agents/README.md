@@ -46,7 +46,10 @@ Phase rules (each is enforced by `wf`, not only by the prompts):
 
 `uv run ruff check .`, `uv run ruff format --check .`, `uv run task test` and `uv run task e2e`. Each result is
 recorded with the commit, the exit code and its own log file (`code-review/logs/<work name>/`, one file per run).
-A failure or a missing result blocks the handoff and the approval. The implementer reuses a pass only for the same
+A failure or a missing result blocks the handoff and the approval. `wf` records the start of each check before it
+runs, so an interrupted run leaves "not finished", and a check that dirties the tree is recorded as failed: an
+earlier pass never stays in force. A review round completes only with a finished result of every check of that
+attempt; a real failure must be recorded as a major finding. The implementer reuses a pass only for the same
 commit, lockfile, `pyproject.toml` and Python; reviewer results belong to one attempt and never count for another.
 The check list is fixed in the record: a record with another list is refused. Only you can exempt a check for one run
 (`wf exempt-check` records your words), for example e2e for a docs-only change.
@@ -92,18 +95,21 @@ Severities: **critical** and **major** block the push. **minor** needs a fix or 
 |---|---|---|
 | Claude Code hook | `.claude/settings.json` (`PreToolUse`, `onFailure: block`) | Bash, edits and connector calls. Uses `agent_type` to apply the role rules below. |
 | Codex hook | `.codex/hooks.json` (`PreToolUse`) | The same function. Codex gives no agent role, so only the publish gate and the record protection apply. |
-| git pre-push | `.git/hooks/pre-push`, installed by `wf install-hooks` (and by `wf worktree`) | Every ref update of the push. For a run's branch: the local and remote branch are the run's branch, the remote is the run's repository, and the commit is the approved one. One refused ref stops the whole push. Branches of no run and deletions pass. A hook that was there before is kept as `pre-push.local` and runs after the check with the same input. |
+| git pre-push | `.git/hooks/pre-push`, installed by `wf install-hooks` (and by `wf worktree`) | Every ref update of the push. A branch is a run's branch if the branch index (`code-review/.branches/`), a git worktree under `.worktrees/`, or a record name (`<type>/<work name>`) says so, so a missing or old record cannot unmanage it; such a branch needs exactly one valid record. Then the local and remote branch must be the run's branch, the remote the run's repository, and the commit the approved one. One refused ref stops the whole push. Other branches and deletions pass, and only the records of the pushed branches are read. A hook that was there before is kept as `pre-push.local` and runs after the check with the same input. `wf` installs only into the repository's own hooks folder: if `core.hooksPath` points elsewhere (a shared folder), it changes nothing and prints the line to add to that hook. |
 
 - **Publish gate** (all clients): raw `git push`, `gh pr create` and `gh api` POST to `/pulls`, and connector calls
   that push or create a PR, are refused for an agent role, inside a run's worktree, and anywhere when they name a
   run's branch. Use `wf push` and `wf open-pr`. A normal session can still push other branches.
 - **Implementer:** `wf start` or `wf resume` binds the session (by its session id) to one run. The session then
   changes files only in that run's worktree and in that run's `code-review/<work name>.md`; a path that resolves
-  elsewhere (also through a symlink) is refused. It cannot run the reviewer's `wf` commands or `checks --role
+  elsewhere (also through a symlink) is refused. Every `wf` command that changes a run (`--work-name`, or the
+  worktree it runs in) must name the bound run. It cannot run the reviewer's `wf` commands or `checks --role
   reviewer`.
 - **Reviewer:** edits no files; no git or `gh` writes (reads such as `gh api -X GET` and `gh issue view` pass);
-  no shell writes (redirects to `/tmp` pass); connectors only to read; cannot run the implementer's `wf` commands or
-  `checks --role implementer`.
+  no shell writes (redirects to `/tmp` pass); connector operations only if their name starts with a read verb
+  (`get`, `list`, `search`, `read`, `fetch`, `view`, `query`, ...), all others are refused; cannot run the
+  implementer's `wf` commands or `checks --role implementer`. Give the reviewer read-only tracker credentials where
+  you can: the name rule is a second line of defense.
 - **Records:** `*.state.json` changes only through `wf`. A worktree under `.worktrees/` without a record, a corrupt
   record, unreadable hook input or a crash of the hook blocks the call (fail closed).
 

@@ -51,6 +51,15 @@ Ticket version when read: 2026-12-01T10:00:00Z
 """
 
 
+@pytest.fixture(autouse=True)
+def isolated_git(tmp_path_factory, monkeypatch):
+    """No test reads or changes the developer's git configuration or shared hooks (also in subprocesses)."""
+    config = tmp_path_factory.mktemp("gitconfig") / "config"
+    config.write_text("[init]\n\tdefaultBranch = main\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 @pytest.fixture(scope="module")
 def wf():
     spec = importlib.util.spec_from_file_location("agent_workflow", SCRIPT)
@@ -524,7 +533,8 @@ def test_a_result_is_not_saved_if_the_attempt_ended_while_the_checks_ran(wf, run
     checks.during = lambda: wf.cmd_abandon_round(run, "replaced") if pending(wf, run) else None
     with pytest.raises(wf.WorkflowError, match="no longer valid"):
         wf.cmd_checks(run, "reviewer", attempt["id"], runner=checks)
-    assert not [r for r in run.load()["checks"] if r["role"] == "reviewer"]
+    results = [r for r in run.load()["checks"] if r["role"] == "reviewer"]
+    assert results and all(r["exit_code"] == wf.NOT_FINISHED for r in results), "only the start was recorded"
 
 
 def pending(wf, run):
@@ -608,6 +618,15 @@ def _attempt_of(state, round_name):
         (lambda s: s.update(revision=True), "wrong type"),
         (lambda s: s.update(phase="x"), "phase 'x' is unknown"),
         (lambda s: s.update(phase="done"), "needs a recorded pull request"),
+        (lambda s: s["findings"][0].update(status="responded"), "needs every blocker closed"),
+        (lambda s: s["findings"][0]["history"].pop(), "without a reviewer decision"),
+        (lambda s: s["approval"].update(outstanding=[]), "frozen findings differ"),
+        (lambda s: s["approval"]["outstanding"][0].update(title="softer"), "frozen findings differ"),
+        (lambda s: s["approval"].update(requirements_digest="f" * 64), "other requirements"),
+        (lambda s: s["requirements"].update(confirmation={}), "missing keys"),
+        (lambda s: s["requirements"]["confirmation"].update(evidence=" "), "no evidence"),
+        (lambda s: s["checks"][0].update(command="true"), "differs from the manifest"),
+        (lambda s: s.update(phase="in-review"), "cannot hold an approval"),
     ],
 )
 def test_nested_corruption_is_refused(wf, run, checks, corrupt, message):
@@ -789,9 +808,18 @@ def test_unreadable_hook_input_blocks(wf, monkeypatch, capsys, stdin):
         ("mcp__github__create_pull_request", "", 0),
         ("mcp__atlassian__getJiraIssue", "reviewer", 0),
         ("mcp__atlassian__get_issue", "reviewer", 0),
+        ("mcp__atlassian__searchJiraIssuesUsingJql", "reviewer", 0),
         ("mcp__atlassian__add_comment", "reviewer", 2),
+        ("mcp__atlassian__addCommentToJiraIssue", "reviewer", 2),
         ("mcp__atlassian__transitionJiraIssue", "reviewer", 2),
         ("mcp__github__get_pull_request", "reviewer", 0),
+        ("mcp__github__list_issue_comments", "reviewer", 0),
+        ("mcp__github__get_pull_request_comments", "reviewer", 0),
+        ("mcp__github__resolve_review_thread", "reviewer", 2),
+        ("mcp__github__dismiss_pull_request_review", "reviewer", 2),
+        ("mcp__github__mark_pull_request_ready_for_review", "reviewer", 2),
+        ("mcp__github__getter_that_writes", "reviewer", 2),
+        ("mcp__github__resolve_review_thread", "implementer", 0),
     ],
 )
 def test_connector_policy(wf, main, monkeypatch, capsys, tool, agent, expected):
@@ -997,9 +1025,11 @@ def test_install_hooks_keeps_and_chains_an_existing_hook(wf, plain_main):
 
 def test_pre_push_fails_closed(wf, run, capsys):
     assert wf.cmd_pre_push(run.main, "/x", "only three fields\n") == 1
-    run.state_path.write_text("{", encoding="utf-8")
-    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {'1' * 40} refs/heads/x {ZERO}\n") == 1
     assert "policy failed" in capsys.readouterr().err
+    run.state_path.write_text("{", encoding="utf-8")
+    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/{BRANCH} {'1' * 40} refs/heads/{BRANCH} {ZERO}\n") == 1
+    assert "has no valid record" in capsys.readouterr().err
+    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {'1' * 40} refs/heads/x {ZERO}\n") == 0, "other branches"
 
 
 def test_wf_push_publishes_only_the_approved_commit(wf, plain_main, checks, monkeypatch, capsys):
@@ -1059,3 +1089,155 @@ def test_cli_reports_refusals(wf, run, monkeypatch, capsys):
     assert "no result" in capsys.readouterr().err
     assert wf.main(["checks", "--role", "reviewer"]) == 1
     assert "need --attempt" in capsys.readouterr().err
+
+
+# --- round 3 regressions -------------------------------------------------------------------------------------------
+
+
+def _remote_has(main, branch):
+    return bool(_git(main, "ls-remote", "origin", f"refs/heads/{branch}").stdout.strip())
+
+
+def test_a_missing_record_does_not_unmanage_a_run_branch(wf, plain_main):
+    run = _make_run(wf, plain_main)
+    _git(plain_main, "branch", "unrelated", "main")
+    hidden = run.state_path.with_name("hidden.json")
+    run.state_path.rename(hidden)
+    for cwd in (plain_main, _tree(run)):
+        result = _push(cwd, BRANCH)
+        assert result.returncode != 0 and "has no valid record" in result.stderr, result.stderr
+        assert _push(cwd, "unrelated", BRANCH).returncode != 0, "a mixed push is refused too"
+    (plain_main / "code-review" / ".branches").rename(plain_main / "code-review" / "moved")
+    run.md_path.rename(run.md_path.with_name("moved.md"))
+    result = _push(plain_main, BRANCH)
+    assert result.returncode != 0, "the registered worktree still marks the branch"
+    assert not _remote_has(plain_main, BRANCH)
+
+
+def test_a_shared_hooks_folder_is_left_unchanged(wf, plain_main, tmp_path):
+    shared = tmp_path / "shared-hooks"
+    shared.mkdir()
+    hook = shared / "pre-push"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.chmod(0o750)
+    before = (hook.read_bytes(), hook.stat().st_mode)
+    _git(plain_main, "config", "core.hooksPath", str(shared))
+    with pytest.raises(wf.WorkflowError, match="left unchanged.*agent_workflow.py pre-push"):
+        wf.install_hooks(plain_main)
+    run = _make_run(wf, plain_main)
+    assert (hook.read_bytes(), hook.stat().st_mode) == before and sorted(p.name for p in shared.iterdir()) == [
+        "pre-push"
+    ]
+    assert not wf.hook_installed(plain_main)
+    with pytest.raises(wf.WorkflowError):
+        wf.cmd_push(run)
+
+
+def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):
+    approved, _ = two_runs
+    main = approved.main
+    old = main / "code-review" / "old-task.state.json"
+    old.write_text(json.dumps({"schema": 1, "branch": "feat/old-task"}), encoding="utf-8")
+    _git(main, "branch", "unrelated", "main")
+    _git(main, "branch", "feat/old-task", "main")
+    assert _push(main, "unrelated").returncode == 0
+    assert _push(main, BRANCH).returncode == 0
+    result = _push(main, "feat/old-task")
+    assert result.returncode != 0 and "authorizes nothing" in result.stderr
+
+
+def test_a_round_never_completes_without_check_results(wf, run, checks):
+    wf.cmd_checks(run, "implementer", runner=checks)
+    for round_name in ("1",):
+        attempt = _start_attempt(wf, run, round_name)
+        wf.cmd_add_finding(run, attempt["id"], "major", "design", "a.py:1", "unrelated major", "d")
+        with pytest.raises(wf.WorkflowError, match="needs a finished result of this attempt"):
+            wf.cmd_verdict(run, attempt["id"], "complete", "no checks run")
+        checks.failing = {"test"}
+        wf.cmd_checks(run, "reviewer", attempt["id"], runner=checks)
+        wf.cmd_add_finding(run, attempt["id"], "major", "checks", "test.log", "test fails", "see log")
+        assert wf.cmd_verdict(run, attempt["id"], "complete", "s")["attempts"][-1]["verdict"] == "changes-requested"
+
+
+def test_a_failed_or_interrupted_rerun_cannot_keep_an_earlier_pass(wf, run, checks):
+    sha = _approve(wf, run, checks)
+    tree = _tree(run)
+
+    def dirty_failure(command, cwd, log):
+        log.write_text("fail\n", encoding="utf-8")
+        (cwd / "output.tmp").write_text("x", encoding="utf-8")
+        return 1
+
+    with pytest.raises(wf.WorkflowError, match="recorded as failed"):
+        wf.cmd_checks(run, "implementer", force=True, runner=dirty_failure)
+    (tree / "output.tmp").unlink()
+    assert any("failed" in r for r in wf.can_publish(run, run.load(), sha))
+    with pytest.raises(wf.WorkflowError, match="push is blocked"):
+        wf.cmd_push(run)
+
+    def interrupted(command, cwd, log):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        wf.cmd_checks(run, "implementer", force=True, runner=interrupted)
+    assert any("did not finish" in r for r in wf.can_publish(run, run.load(), sha))
+    wf.cmd_checks(run, "implementer", force=True, runner=checks)
+    assert wf.can_publish(run, run.load(), sha) == []
+
+
+def test_changed_requirements_stop_the_worktree(wf, main):
+    wf.cmd_start(main, "gh-3-drift", "user request", None)
+    run = wf.Run(main, "gh-3-drift")
+    _set_requirements(run)
+    wf.cmd_confirm_requirements(run, "Mark: ok")
+    _set_requirements(run, REQUIREMENTS.replace("print a summary of the plan", "print a table"))
+    with pytest.raises(wf.WorkflowError, match="section 1 changed"):
+        wf.cmd_worktree(run, "feat")
+    assert not (main / ".worktrees" / "gh-3-drift").exists()
+    assert _git(main, "branch", "--list", "feat/gh-3-drift").stdout == ""
+    assert not (main / ".git" / "hooks" / "pre-push").exists() and run.load()["phase"] == "requirements-agreed"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "abandon-round --reason x --work-name gh-2-other",
+        "exempt-check --name e2e --reason r --user-approval u --work-name gh-2-other",
+        "respond --id R1-01 --action fixed --note n --work-name gh-2-other",
+        "publish --work-name gh-2-other",
+        "checks --role implementer --work-name gh-2-other",
+    ],
+)
+def test_a_session_cannot_change_a_sibling_run_through_wf(wf, run, main, monkeypatch, capsys, arguments):
+    other = _make_run(wf, main, "gh-2-other")
+    resume = "python3 scripts/agent_workflow.py resume --work-name gh-1-summary"
+    assert _hook(wf, _bash(resume, main, "implementer", "session-a"), monkeypatch, capsys)[0] == 0
+    before = other.load()["revision"]
+    command = f"python3 scripts/agent_workflow.py {arguments}"
+    code, err = _hook(wf, _bash(command, _tree(run), "implementer", "session-a"), monkeypatch, capsys)
+    assert code == 2 and "works on run gh-1-summary, not gh-2-other" in err
+    bare = command.replace(" --work-name gh-2-other", "")
+    assert (
+        _hook(wf, _bash(f"cd {_tree(other)} && {bare}", main, "implementer", "session-a"), monkeypatch, capsys)[0] == 2
+    )
+    assert _hook(wf, _bash(bare, _tree(run), "implementer", "session-a"), monkeypatch, capsys)[0] == 0
+    assert other.load()["revision"] == before
+    assert _hook(wf, _bash(bare, _tree(run), "implementer", "session-z"), monkeypatch, capsys)[0] == 2
+
+
+def test_status_tells_the_implementer_to_stop_after_blocked_or_rejected(wf, run, checks, monkeypatch, capsys):
+    wf.cmd_checks(run, "implementer", runner=checks)
+    attempt = _start_attempt(wf, run)
+    wf.cmd_verdict(run, attempt["id"], "blocked", "no access to requirements: GH-1")
+    summary = wf.status_summary(run, run.load())
+    assert "blocked (no access to requirements: GH-1)" in summary
+    assert "Next: stop: the reviewer reported round 1 blocked (no access to requirements: GH-1)" in summary
+    _approved_run_from_round_one(wf, run, checks)
+    summary = wf.status_summary(run, run.load())
+    assert "Next: stop: the final review rejected" in summary and "RF-01" in summary
+
+
+def _approved_run_from_round_one(wf, run, checks):
+    _review(wf, run, checks, "1")
+    _review(wf, run, checks, "2")
+    return _review(wf, run, checks, "final", findings=["critical"])

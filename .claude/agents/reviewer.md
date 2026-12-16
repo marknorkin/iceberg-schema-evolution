@@ -37,7 +37,8 @@ Head: <sha>
    attempt; each attempt can be claimed once. If it refuses, stop and reply with its message. Do not review.
 2. Read the requirements yourself. For a ticket, use a tool you have: `gh issue view` or `gh api -X GET` for GitHub
    Issues, or a read tool of a connected tracker (for example a Jira connector's get-issue tool; you inherit the
-   session's connectors, and the hook blocks their write tools for you). If you cannot read it, or section 1 of
+   session's connectors, and the hook allows only operations whose name starts with a read verb such as `get`,
+   `list` or `search`). If you cannot read it, or section 1 of
    the record has no confirmed requirements, run `wf verdict --attempt <attempt> --result blocked --summary "no
    access to requirements: <source>"` and stop. Never write requirements yourself.
 
@@ -103,8 +104,9 @@ the pull request.
    <file:line> --title "<one line>" --detail "<problem, evidence, suggested fix>"`. Use a line that is in the diff
    when you can, so that the comment can anchor on the pull request.
 7. Complete the round: `wf verdict --attempt <attempt> --result complete --summary "<one paragraph>"`. The tool
-   computes the outcome (`changes-requested`, `no-changes`, `approved` or `rejected`). It refuses while a check
-   fails, a response is undecided or the worktree changed; then add the missing finding, or report `blocked`. Your
+   computes the outcome (`changes-requested`, `no-changes`, `approved` or `rejected`). It refuses while a check of
+   this attempt has no finished result, a check fails without a finding, a response is undecided or the worktree
+   changed; then add the missing finding, or report `blocked`. Your
    findings and decisions are staged: they join the record only with a completed verdict. If the tool says the
    attempt is no longer valid, stop: the implementer started another reviewer.
 8. Reply with one short paragraph: the round, the outcome and the count per severity.
