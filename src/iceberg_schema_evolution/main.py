@@ -1,9 +1,11 @@
 import logging
+import signal
 import sys
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from rich.console import Console
-from rich.markup import escape
 
 from iceberg_schema_evolution.catalogs.local.config import local_run_dir
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
@@ -17,6 +19,7 @@ from iceberg_schema_evolution.catalogs.target.target_catalog import (
 )
 from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args, scrub_secret_env
 from iceberg_schema_evolution.compat import installed_stack
+from iceberg_schema_evolution.display import as_markup_text, visible
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
 from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
@@ -61,17 +64,42 @@ def main(argv: list[str] = None):
         console.print(f"[yellow]⚠️  {warning}[/yellow]")
 
     try:
-        run_schema_evolution_pipeline(args, console, args.allow_drops)
+        with _sigterm_unwinds():
+            run_schema_evolution_pipeline(args, console, args.allow_drops)
         console.print("\n[bold green]✅ Schema Evolution Completed Successfully![/bold green]")
         sys.exit(0)
 
     except Exception as e:
         console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
-        # Exception text carries data (names, values, paths) from the schema files and the target: never markup.
-        console.print(f"Error: {escape(str(e))}")
+        # Exception text carries data (names, values, paths) from the schema files and the target: never markup or
+        # control sequences.
+        console.print(f"Error: {as_markup_text(e, multiline=True)}")
         if args.mode == "apply":
-            traceback.print_exc()
+            sys.stderr.write(visible(traceback.format_exc(), multiline=True))
         sys.exit(1)
+
+
+@contextmanager
+def _sigterm_unwinds() -> Iterator[None]:
+    """
+    Turns SIGTERM (docker stop, Kubernetes, timeout, CI cancellation) into SystemExit(143), so the run unwinds like it
+    does on an error or Ctrl-C: the Spark session stops and the private run dir is removed. Python's default SIGTERM
+    action ends the process without running any finally block. The previous handler comes back afterwards (main() is
+    also called in-process, by the tests). Only the main thread can set a handler; elsewhere this does nothing.
+    """
+    try:
+        previous = signal.signal(signal.SIGTERM, _exit_on_signal)
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
@@ -128,7 +156,7 @@ def _report_changes(console: Console, plans: list[EvolutionPlan]):
             continue
         changes_found = True
         if plan.action == PlanAction.DROP:
-            console.print(f"[bold red]DROP DETECTED[/bold red]: {escape(plan.identifier.fully_qualified_name)}")
+            console.print(f"[bold red]DROP DETECTED[/bold red]: {as_markup_text(plan.identifier.fully_qualified_name)}")
         else:
             print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
 
@@ -157,7 +185,7 @@ def _execute_plans(
         return
 
     for plan in pending_plans:
-        ident_str = escape(plan.identifier.fully_qualified_name)
+        ident_str = as_markup_text(plan.identifier.fully_qualified_name)
         action_str = f"{plan.action.value}"
         console.print(f"Applying [bold]{action_str}[/bold] on [cyan]{ident_str}[/cyan]...", end=" ")
 
@@ -217,7 +245,7 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
         try:
             tables = catalog.list_tables(plan.identifier.db)
             if tables:
-                db_name = escape(str(plan.identifier.db))
+                db_name = as_markup_text(plan.identifier.db)
                 console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
                 for tbl in tables:
                     catalog.drop_table(tbl)

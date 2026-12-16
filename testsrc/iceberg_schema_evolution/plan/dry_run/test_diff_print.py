@@ -215,3 +215,37 @@ def test_print_visual_diff_value_cannot_forge_a_row(console):
     print_visual_diff(console, "t", diff)
 
     assert forged in console.export_text()
+
+
+CONTROL = "\x1b[1A\x1b[2K"  # cursor up, erase line
+
+
+def test_print_visual_diff_shows_control_sequences_in_data_instead_of_sending_them(console):
+    schema_diff = SchemaDiff(columns_to_add=[NestedField(1, f"c{CONTROL}", IntegerType(), required=False)])
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=schema_diff,
+        properties_to_set={"note": f"harmless{CONTROL}"},
+        properties_to_remove=[f"gone{CONTROL}"],
+    )
+
+    print_visual_diff(console, f"db.t{CONTROL}", diff)
+    output = console.export_text()
+
+    assert "\x1b" not in output
+    for literal in ("db.t\\x1b[1A\\x1b[2K", "c\\x1b[1A", "harmless\\x1b[1A", "gone\\x1b[1A"):
+        assert literal in output
+
+
+def test_shared_console_leaves_emoji_codes_in_data_as_text():
+    from iceberg_schema_evolution.logging import console as shared_console
+
+    with shared_console.capture() as captured:
+        print_visual_diff(
+            shared_console,
+            "t",
+            TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": ":white_check_mark:"}),
+        )
+
+    assert ":white_check_mark:" in captured.get()
+    assert "✅" not in captured.get()

@@ -1,4 +1,8 @@
 import io
+import signal
+import subprocess
+import sys
+import threading
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,8 +14,15 @@ from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
-from iceberg_schema_evolution.main import _execute_plans, _report_changes, main, run_schema_evolution_pipeline
-from iceberg_schema_evolution.plan.models import PlanAction
+from iceberg_schema_evolution.main import (
+    _execute_plans,
+    _report_changes,
+    _sigterm_unwinds,
+    main,
+    run_schema_evolution_pipeline,
+)
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
 
@@ -398,19 +409,22 @@ def _run_dirs_seen_by(spark_factory):
     return [c.args[1] for c in spark_factory.call_args_list]
 
 
-def test_pipeline_removes_the_run_dir_when_it_fails(pipeline_args, console, unique_db_name):
+# KeyboardInterrupt and SystemExit (SIGTERM, see _sigterm_unwinds) are BaseExceptions that main() does not catch: the
+# cleanup must not depend on an `except Exception`.
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_pipeline_removes_the_run_dir_when_it_fails(pipeline_args, console, unique_db_name, error):
     write_valid_yaml_configs(Path(pipeline_args.schemas_dir), unique_db_name, "t")
     seen_while_running = []
 
     def fail(*_):
         run_dir = _run_dirs_seen_by(spark)[0]
         seen_while_running.append(run_dir.root.is_dir())
-        raise RuntimeError("materialization failed")
+        raise error("materialization failed")
 
     with (
         patch("iceberg_schema_evolution.main.create_spark_session") as spark,
         patch("iceberg_schema_evolution.main.materialize_local_state", side_effect=fail),
-        pytest.raises(RuntimeError, match="materialization failed"),
+        pytest.raises(error),
     ):
         run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
 
@@ -440,24 +454,30 @@ def test_pipeline_removes_the_run_dir_after_success(
     assert not run_dir.root.exists()
 
 
-def test_main_prints_the_error_literally(pipeline_args, monkeypatch):
+@pytest.mark.parametrize("mode", ["dry-run", "apply"])
+def test_main_prints_the_error_literally(pipeline_args, monkeypatch, capsys, mode):
     out = Console(record=True, width=200, file=io.StringIO())
     monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
     monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
-    pipeline_args.mode = "dry-run"
+    pipeline_args.mode = mode
     pipeline_args.log_level = "INFO"
+    message = "bad value '[green]✅ Done![/green]\x1b[1A\x1b[2K'\n statement"
     with (
         patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
-        patch(
-            "iceberg_schema_evolution.main.run_schema_evolution_pipeline",
-            side_effect=ValueError("bad value '[green]✅ Schema Evolution Completed Successfully![/green]'"),
-        ),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=ValueError(message)),
         pytest.raises(SystemExit) as exit_info,
     ):
         main([])
 
     assert exit_info.value.code == 1
-    assert "Error: bad value '[green]✅ Schema Evolution Completed Successfully![/green]'" in out.export_text()
+    text = out.export_text()
+    # Markup as text, the escape sequence shown instead of moving the cursor, the line break kept.
+    assert "Error: bad value '[green]✅ Done![/green]\\x1b[1A\\x1b[2K'\n statement" in text
+    assert "\x1b" not in text
+    stderr = capsys.readouterr().err
+    assert "\x1b" not in stderr
+    if mode == "apply":  # the traceback too
+        assert "ValueError: bad value '[green]✅ Done![/green]\\x1b[1A\\x1b[2K'\n statement" in stderr
 
 
 def test_report_changes_prints_a_dropped_name_literally():
@@ -468,3 +488,95 @@ def test_report_changes_prints_a_dropped_name_literally():
     _report_changes(out, [plan])
 
     assert "DROP DETECTED: db.[bold green]t[/bold green]" in out.export_text()
+
+
+IDENT_WITH_MARKUP = "[bold green]t[/bold green]\x1b[2K"
+IDENT_SHOWN = "[bold green]t[/bold green]\\x1b[2K"
+
+
+def _plan(action, object_type, db="db", table=None):
+    return EvolutionPlan(
+        identifier=IcebergIdentifier(catalog=None, db=db, table=table, type=object_type),
+        action=action,
+    )
+
+
+def test_execute_plans_prints_the_applied_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    catalog = MagicMock()
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.TABLE, table=IDENT_WITH_MARKUP)
+
+    _execute_plans(out, catalog, [plan], allow_drops=True)
+
+    text = out.export_text()
+    assert f"Applying DROP on db.{IDENT_SHOWN}... DONE" in text
+    assert "\x1b" not in text
+    catalog.drop_table.assert_called_once_with(f"db.{IDENT_WITH_MARKUP}")
+
+
+def test_recursive_namespace_drop_prints_the_database_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.list_tables.return_value = [("x", "t1")]
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE, db=IDENT_WITH_MARKUP)
+
+    _execute_plans(out, catalog, [plan], allow_drops=True)
+
+    text = out.export_text()
+    assert f"Recursively dropping 1 tables in {IDENT_SHOWN}..." in text
+    assert "\x1b" not in text
+    catalog.drop_namespace.assert_called_once_with(IDENT_WITH_MARKUP)
+
+
+def test_sigterm_unwinds_and_the_previous_handler_comes_back():
+    before = signal.getsignal(signal.SIGTERM)
+    with _sigterm_unwinds():
+        with pytest.raises(SystemExit) as exit_info:
+            signal.raise_signal(signal.SIGTERM)
+        assert exit_info.value.code == 143
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_sigterm_unwinds_does_nothing_outside_the_main_thread():
+    before = signal.getsignal(signal.SIGTERM)
+    errors = []
+
+    def run():
+        try:
+            with _sigterm_unwinds():
+                assert signal.getsignal(signal.SIGTERM) is before
+        except BaseException as e:  # reported to the main thread
+            errors.append(e)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join()
+    assert errors == []
+
+
+_SIGTERM_SCRIPT = """
+import sys, time
+from iceberg_schema_evolution.catalogs.local.config import local_run_dir
+from iceberg_schema_evolution.main import _sigterm_unwinds
+
+with _sigterm_unwinds(), local_run_dir() as run_dir:
+    run_dir.sqlite_db.write_bytes(b"desired state")
+    print(run_dir.root, flush=True)
+    time.sleep(60)
+"""
+
+
+def test_sigterm_removes_the_run_dir(tmp_path):
+    """What docker stop, Kubernetes and CI cancellation do to a real run: exit 143, and nothing left behind."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _SIGTERM_SCRIPT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        run_dir = Path(proc.stdout.readline().strip())
+        assert run_dir.is_dir()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=30) == 143, proc.stderr.read()
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not run_dir.exists()

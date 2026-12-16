@@ -1,8 +1,8 @@
 from rich.console import Console
-from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
+from iceberg_schema_evolution.display import as_markup_text
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 
@@ -11,8 +11,9 @@ def print_visual_diff(console: Console, resource_name: str, diff):
     """
     Dispatcher: Routes the visualizer to the correct logic based on diff type.
 
-    Every name and value shown comes from the schema files or the target catalog, so each one goes through _data (Rich
-    markup escaped): reviewers approve this output, and a value such as "[green]..." must not restyle or forge it.
+    Every name and value shown comes from the schema files or the target catalog, so each one goes through _data
+    (control characters made visible, Rich markup escaped): reviewers approve this output, and a value such as
+    "[green]..." or an ANSI escape sequence must not restyle or forge it.
     """
     if isinstance(diff, TableDiff):
         _print_table_diff(console, resource_name, diff)
@@ -124,5 +125,5 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
 
 
 def _data(value) -> str:
-    """A data value as literal text inside Rich markup."""
-    return escape(str(value))
+    """A data value as literal, single-line text inside Rich markup."""
+    return as_markup_text(value)

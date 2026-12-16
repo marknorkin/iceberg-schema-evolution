@@ -87,3 +87,42 @@ def test_log_messages_are_not_rich_markup():
         logger.removeHandler(handler)
 
     assert "Loaded [bold red]FAKE[/bold red] from '[link=x]y[/link]'" in out.export_text()
+
+
+def _emit_through_tool_handler(emit) -> str:
+    from rich.console import Console
+
+    from iceberg_schema_evolution import logging as tool_logging
+
+    out = Console(record=True, width=200, file=io.StringIO())
+    with patch.object(tool_logging, "console", out), patch("logging.basicConfig") as basic_config:
+        setup_logging()
+    (handler,) = basic_config.call_args.kwargs["handlers"]
+    logger = logging.getLogger("iceberg_schema_evolution.test.control_check")
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        emit(logger)
+    finally:
+        logger.removeHandler(handler)
+    return out.export_text()
+
+
+def test_log_messages_show_control_characters():
+    text = _emit_through_tool_handler(lambda log: log.warning("Loaded %s", "x\x1b[2K:white_check_mark:"))
+
+    assert "Loaded x\\x1b[2K:white_check_mark:" in text
+    assert "\x1b" not in text
+
+
+def test_log_messages_with_a_traceback_show_control_characters():
+    def emit(log):
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            log.exception("Failed on %s", "t\x1b[2K")
+
+    text = _emit_through_tool_handler(emit)
+
+    assert "Failed on t\\x1b[2K" in text
+    assert "\x1b" not in text
