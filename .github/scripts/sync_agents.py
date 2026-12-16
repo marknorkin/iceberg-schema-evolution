@@ -42,7 +42,7 @@ def render_codex(markdown: str, source: str) -> str:
     if "'''" in body:
         raise ValueError("the prompt body cannot contain ''' (it is a TOML multi-line literal string)")
     lines = [
-        f"# Generated from {source} by .github/scripts/sync_agents.py. Do not edit: change the .md file and re-run.",
+        f"{GENERATED_MARKER}{source} by .github/scripts/sync_agents.py. Do not edit: change the .md file and re-run.",
         f"name = {json.dumps(meta['name'])}",
         f"description = {json.dumps(' '.join(str(meta['description']).split()), ensure_ascii=False)}",
     ]
@@ -60,12 +60,27 @@ def expected_files() -> dict[Path, str]:
     return files
 
 
+GENERATED_MARKER = "# Generated from "
+
+
+def orphaned_files(expected: dict[Path, str]) -> list[Path]:
+    """Generated .toml files whose source .md is gone (renamed or deleted). Hand-written .toml files are kept."""
+    if not CODEX_AGENTS.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(CODEX_AGENTS.glob("*.toml"))
+        if path not in expected and path.read_text(encoding="utf-8").startswith(GENERATED_MARKER)
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="fail if a generated file is missing or out of date")
     args = parser.parse_args(argv)
+    expected = expected_files()
     stale = []
-    for target, content in expected_files().items():
+    for target, content in expected.items():
         current = target.read_text(encoding="utf-8") if target.exists() else None
         if current == content:
             continue
@@ -73,11 +88,20 @@ def main(argv: list[str] | None = None) -> int:
         if not args.check:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-    if args.check and stale:
-        print(f"Out of date: {', '.join(stale)}. Run: uv run python .github/scripts/sync_agents.py", file=sys.stderr)
+    orphans = orphaned_files(expected)
+    if args.check and (stale or orphans):
+        if stale:
+            print(f"Out of date: {', '.join(stale)}.", file=sys.stderr)
+        if orphans:
+            names = ", ".join(path.relative_to(REPO_ROOT).as_posix() for path in orphans)
+            print(f"Generated without a source: {names}.", file=sys.stderr)
+        print("Run: uv run python .github/scripts/sync_agents.py", file=sys.stderr)
         return 1
     for path in stale:
         print(f"Wrote {path}")
+    for path in orphans:
+        path.unlink()
+        print(f"Removed {path.relative_to(REPO_ROOT).as_posix()}")
     return 0
 
 
