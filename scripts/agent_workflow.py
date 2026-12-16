@@ -1838,24 +1838,54 @@ def _is_ancestor(main: Path, sha: str, ref: str) -> bool:
     )
 
 
-def _carried_message(records: dict[str, tuple[dict | None, set[str]]], carried: list[str], base: list[str]) -> str:
-    """Why an update that carries other runs' work is refused, with a recovery step for a finished run."""
+def _carried_message(
+    main: Path,
+    records: dict[str, tuple[dict | None, set[str]]],
+    carried: list[str],
+    base: list[str],
+    sha: str,
+    run_work: dict[str, set[str]],
+) -> str:
+    """Why an update that carries other runs' work is refused, with a recovery step for a finished run.
+
+    An exact `git rebase --onto` command is given only when it is known to replay just the dependent work: one
+    carried run, its approved commit is an ancestor of the pushed commit, and no commit after the approved one is
+    work of that run. Otherwise (a rewritten parent, mixed history, several runs) the developer finds the fork
+    point and checks the diff first, because a wrong upstream replays run commits that review removed.
+    """
     described = []
     hints = []
+    onto = base[0].removeprefix("refs/remotes/") if base else f"origin/{BASE_BRANCH}"
     for name in carried:
         if name.startswith("!"):
             described.append(f"broken branch index entry {name[1:]}")
             continue
         described.append(f"run {name}")
         state = records.get(name, (None, set()))[0]
-        if state and state["phase"] in ("published", "done") and state["approval"]:
-            onto = base[0].removeprefix("refs/remotes/") if base else f"origin/{BASE_BRANCH}"
-            hints.append(
-                f"run {name} is {state['phase']}: if its branch was squash-merged or rebased into {onto} and then "
-                f"deleted, its commits are no longer in trusted history. Replay only your own commits onto the "
-                f"updated base: `git fetch origin && git rebase --onto {onto} {state['approval']['sha'][:12]} "
+        if not (state and state["phase"] in ("published", "done") and state["approval"]):
+            continue
+        hint = (
+            f"run {name} is {state['phase']}: if its branch was squash-merged or rebased into {onto} and then "
+            "deleted, its commits are no longer in trusted history, and only your own commits should be replayed "
+            f"onto {onto}"
+        )
+        approved = state["approval"]["sha"]
+        exact = (
+            len(carried) == 1
+            and _is_ancestor(main, approved, sha)
+            and not (_new_commits(main, {sha}, [approved]) & run_work.get(name, set()))
+        )
+        if exact:
+            hint += f": `git fetch origin && git rebase --onto {onto} {approved[:12]} <your branch>`"
+        else:
+            hint += (
+                f". Your branch does not start at the run's approved commit {approved[:12]} (the run was rewritten, "
+                "or the history is mixed), so no command is suggested: find the commit where your own work starts "
+                f"(`git log --oneline {onto}..<your branch>`), check that `git diff <that commit's parent> "
+                f"<your branch>` shows only your change, then run `git rebase --onto {onto} <that commit's parent> "
                 "<your branch>`"
             )
+        hints.append(hint)
     message = (
         f"would publish commits from {', '.join(described)} that are outside trusted history (origin/"
         f"{BASE_BRANCH} and the published run branches) and not covered by a run's current approval"
@@ -1941,7 +1971,7 @@ def push_problems(
                     if run_work[name] & hit:
                         carried.append(name)
             if carried:
-                problems.append(f"{label}: {_carried_message(records, carried, base)}")
+                problems.append(f"{label}: {_carried_message(main, records, carried, base, sha, run_work)}")
                 continue
         if not names:
             continue

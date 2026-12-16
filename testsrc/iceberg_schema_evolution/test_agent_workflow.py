@@ -1469,33 +1469,38 @@ def _count_subprocesses(wf, monkeypatch):
 
 def test_the_pre_push_check_does_not_grow_with_absent_entries_or_records(wf, plain_main, checks, monkeypatch):
     main = plain_main
+    isolation = (os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"])
     names = [f"gh-{number}-run" for number in range(1, 4)]
     _approve(wf, _make_run(wf, main, names[0]), checks)
     update = [("refs/heads/x", _head(main), "refs/heads/x", ZERO)]
-    calls = _count_subprocesses(wf, monkeypatch)
 
-    def count():
+    def count(calls, updates=update):
         calls.clear()
-        assert wf.push_problems(main, "", update) == []
+        assert wf.push_problems(main, "", updates) == []
         return len(calls)
 
-    one = count()
-    assert wf.push_problems(main, "", [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == []
+    with monkeypatch.context() as probe:  # counts only here; the fixture's git isolation stays in force
+        one = count(_count_subprocesses(wf, probe))
     for name in names[1:]:
-        monkeypatch.undo()
         _approve(wf, _make_run(wf, main, name), checks)
-    calls = _count_subprocesses(wf, monkeypatch)
-    assert count() == one, "completed records with distinct approved commits add no git processes"
+    assert (os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"]) == isolation
     branches = main / "code-review" / ".branches"
-    for number in range(50):
-        branch = f"feat/gone-{number}"
-        (branches / branch.replace("/", "--")).write_text(
-            json.dumps({"branch": branch, "work_name": f"gone-{number}"}) + "\n", encoding="utf-8"
-        )
-    assert count() == one, "absent branches add no git processes"
-    calls.clear()
-    assert wf.push_problems(main, "", [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == []
-    assert calls == [], "a deletion-only push reads nothing"
+    with monkeypatch.context() as probe:
+        calls = _count_subprocesses(wf, probe)
+        assert count(calls) == one, "completed records with distinct approved commits add no git processes"
+        for number in range(50):
+            branch = f"feat/gone-{number}"
+            (branches / branch.replace("/", "--")).write_text(
+                json.dumps({"branch": branch, "work_name": f"gone-{number}"}) + "\n", encoding="utf-8"
+            )
+        assert count(calls) == one, "absent branches add no git processes"
+        assert count(calls, [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == 0, "a deletion-only push reads nothing"
+    assert wf.subprocess.run is subprocess.run and os.environ["GIT_CONFIG_GLOBAL"] == isolation[0]
+
+
+def test_no_test_undoes_the_fixture_git_isolation():
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert "monkeypatch." + "undo()" not in source, "use `with monkeypatch.context()`: undo also drops isolated_git"
 
 
 def test_a_squash_merged_run_gives_a_recovery_step_to_a_dependent_branch(wf, main, checks, tmp_path):
@@ -1528,7 +1533,58 @@ def test_a_squash_merged_run_gives_a_recovery_step_to_a_dependent_branch(wf, mai
     assert step in result.stderr, result.stderr
     _git(dependent, "rebase", "-q", "--onto", "origin/main", sha[:12], "dependent")
     assert _push(dependent, "dependent").returncode == 0, "the replayed dependent change passes"
+    _git(main, "fetch", "-q", "origin")
+    assert _git(main, "diff", "--name-only", "origin/main", "origin/dependent").stdout.split() == ["dependent.py"]
     assert run.load()["approval"]["sha"] == sha, "the approval checks are unchanged"
+
+
+def _complete_and_squash(wf, run, sha, main, tmp_path):
+    """Push (as `wf push` does), record and publish the run, then squash-merge it, delete its branch and prune."""
+    _git(main, "push", "-q", "--no-verify", "origin", f"{sha}:refs/heads/{BRANCH}")
+    _git(main, "fetch", "-q", "origin")
+    github = FakeGitHub(sha)
+    wf.cmd_record_pr(run, "https://github.com/owner/repo/pull/7", github)
+    wf.cmd_publish(run, github)
+    assert wf.cmd_publish(run, github)["phase"] == "done"
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(tmp_path / "origin.git"), str(other))
+    _git(other, "merge", "-q", "--squash", f"origin/{BRANCH}")
+    _git(other, "commit", "-q", "-m", "feat: summary (#7)")
+    _git(other, "push", "-q", "origin", "main", f":refs/heads/{BRANCH}")
+    _git(main, "fetch", "-q", "--prune", "origin")
+
+
+def _remote_files(main, branch):
+    return sorted(_git(main, "ls-tree", "-r", "--name-only", f"origin/{branch}").stdout.split())
+
+
+def test_no_rebase_command_is_offered_when_the_parent_was_rewritten(wf, main, checks, tmp_path):
+    run = _make_run(wf, main)
+    wf.cmd_checks(run, "implementer", runner=checks)
+    _review(wf, run, checks, "1", findings=["major"])  # review asks to remove gh-1-summary.py
+    rejected = _head(_tree(run))
+    dependent = _scratch(main, tmp_path, "dependent", rejected)
+    _commit(dependent, "another.txt")
+    tree = _tree(run)
+    _git(tree, "rm", "-q", "gh-1-summary.py")
+    (tree / "replaced.py").write_text("y\n", encoding="utf-8")
+    _git(tree, "add", "replaced.py")
+    _git(tree, "commit", "-q", "--amend", "-m", "replace the rejected file")
+    _fix(wf, run, checks, "R1-01", commit=False)
+    _review(wf, run, checks, "2", verify=[("R1-01", "verified")])
+    sha = _review(wf, run, checks, "final")["approval"]["sha"]
+    _complete_and_squash(wf, run, sha, main, tmp_path)
+    assert "gh-1-summary.py" not in _remote_files(main, "main")
+
+    result = _push(dependent, "dependent")
+    assert result.returncode != 0 and not _remote_has(main, "dependent")
+    assert "no command is suggested" in result.stderr and f"--onto origin/main {sha[:12]}" not in result.stderr
+    assert _git(main, "rev-list", "--count", f"{sha}..dependent").stdout.strip() == "2", "the approval boundary"
+    _git(dependent, "rebase", "-q", "--onto", "origin/main", rejected, "dependent")  # the real fork point
+    assert _push(dependent, "dependent").returncode == 0
+    _git(main, "fetch", "-q", "origin")
+    assert "gh-1-summary.py" not in _remote_files(main, "dependent"), "the removed file does not come back"
+    assert _git(main, "diff", "--name-only", "origin/main", "origin/dependent").stdout.split() == ["another.txt"]
 
 
 def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):
