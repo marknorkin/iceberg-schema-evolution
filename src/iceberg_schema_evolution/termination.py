@@ -9,7 +9,7 @@ the CLI. Such a step runs inside deferred(): the signal is recorded and acted on
 """
 
 import signal
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 _received: int | None = None  # the signal that asked this run to stop, once one has
@@ -28,7 +28,7 @@ def received() -> int | None:
 
 
 @contextmanager
-def sigterm_unwinds() -> Iterator[None]:
+def sigterm_unwinds() -> Generator[None, None, None]:
     """
     Turns SIGTERM into SystemExit(143) while the block runs, and puts the previous handler back afterwards (main() is
     also called in-process, by the tests). Only the main thread can set a handler; elsewhere this does nothing.
@@ -56,7 +56,7 @@ def _on_signal(signum, _frame):
 
 
 @contextmanager
-def deferred() -> Iterator[None]:
+def deferred() -> Generator[None, None, None]:
     """
     Holds back the SystemExit of a termination signal until the block has finished, then raises it. Only for steps
     that end on their own (such as a process launch): the run stops as soon as the block is done.
