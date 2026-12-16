@@ -1,8 +1,5 @@
 import io
 import signal
-import subprocess
-import sys
-import threading
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -17,7 +14,6 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import
 from iceberg_schema_evolution.main import (
     _execute_plans,
     _report_changes,
-    _sigterm_unwinds,
     main,
     run_schema_evolution_pipeline,
 )
@@ -528,55 +524,28 @@ def test_recursive_namespace_drop_prints_the_database_name_literally():
     catalog.drop_namespace.assert_called_once_with(IDENT_WITH_MARKUP)
 
 
-def test_sigterm_unwinds_and_the_previous_handler_comes_back():
-    before = signal.getsignal(signal.SIGTERM)
-    with _sigterm_unwinds():
-        with pytest.raises(SystemExit) as exit_info:
+def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monkeypatch):
+    """SIGTERM during a py4j call: SystemExit breaks the gateway connection, and stopping the session then raises a Py4J
+    error that replaces it. The run was terminated, not failed: exit 143, no misleading CRITICAL FAILURE."""
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.log_level = "INFO"
+
+    def terminated_mid_call(*_):
+        with pytest.raises(SystemExit):
             signal.raise_signal(signal.SIGTERM)
-        assert exit_info.value.code == 143
-    assert signal.getsignal(signal.SIGTERM) is before
+        raise RuntimeError("org.apache.spark.sql.classic.SparkSession does not exist in the JVM")
 
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=terminated_mid_call),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
 
-def test_sigterm_unwinds_does_nothing_outside_the_main_thread():
-    before = signal.getsignal(signal.SIGTERM)
-    errors = []
-
-    def run():
-        try:
-            with _sigterm_unwinds():
-                assert signal.getsignal(signal.SIGTERM) is before
-        except BaseException as e:  # reported to the main thread
-            errors.append(e)
-
-    worker = threading.Thread(target=run)
-    worker.start()
-    worker.join()
-    assert errors == []
-
-
-_SIGTERM_SCRIPT = """
-import sys, time
-from iceberg_schema_evolution.catalogs.local.config import local_run_dir
-from iceberg_schema_evolution.main import _sigterm_unwinds
-
-with _sigterm_unwinds(), local_run_dir() as run_dir:
-    run_dir.sqlite_db.write_bytes(b"desired state")
-    print(run_dir.root, flush=True)
-    time.sleep(60)
-"""
-
-
-def test_sigterm_removes_the_run_dir(tmp_path):
-    """What docker stop, Kubernetes and CI cancellation do to a real run: exit 143, and nothing left behind."""
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _SIGTERM_SCRIPT], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
-    try:
-        run_dir = Path(proc.stdout.readline().strip())
-        assert run_dir.is_dir()
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=30) == 143, proc.stderr.read()
-    finally:
-        proc.kill()
-        proc.wait()
-    assert not run_dir.exists()
+    assert exit_info.value.code == 143
+    text = out.export_text()
+    assert "Terminated by SIGTERM." in text
+    assert "CRITICAL FAILURE" not in text
+    assert "does not exist in the JVM" not in text

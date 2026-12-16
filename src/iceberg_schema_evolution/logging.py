@@ -33,7 +33,9 @@ def setup_logging(log_level: str = "INFO"):
 
     handler = RichHandler(
         console=console,  # pass the shared console here
-        rich_tracebacks=True,
+        # Plain tracebacks: they go through the formatter below, which makes control characters in an exception's
+        # text visible. Rich's own traceback rendering would print that text unfiltered.
+        rich_tracebacks=False,
         show_path=False,
         # No markup: log messages interpolate data (paths, names, exception text), which must print as is.
         markup=False,

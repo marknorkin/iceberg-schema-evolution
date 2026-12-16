@@ -126,3 +126,19 @@ def test_log_messages_with_a_traceback_show_control_characters():
 
     assert "Failed on t\\x1b[2K" in text
     assert "\x1b" not in text
+
+
+def test_exception_text_in_a_logged_traceback_shows_control_characters():
+    """The exception's own text, not only the message: ESC c (RIS) resets and clears the whole terminal."""
+
+    def emit(log):
+        try:
+            raise ValueError("x\x1bc and \x1b]0;title\x07")
+        except ValueError:
+            log.exception("Failed")
+
+    text = _emit_through_tool_handler(emit)
+
+    assert "ValueError: x\\x1bc and \\x1b]0;title\\x07" in text
+    assert "\x1b" not in text
+    assert "\x07" not in text

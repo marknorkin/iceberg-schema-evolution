@@ -12,6 +12,7 @@ from pyspark import SparkContext
 from pyspark.errors import ParseException
 from pyspark.sql import SparkSession
 
+from iceberg_schema_evolution import termination
 from iceberg_schema_evolution.catalogs.local.config import CONFIG, LocalRunDir, select_spark_line
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
     ICEBERG_PARTITION_TRANSFORMS,
@@ -151,8 +152,17 @@ def create_spark_session(
         builder = builder.config(key, value)
 
     _forget_previous_local_dirs()
-    with _env_hidden_from_jvm():
-        return builder.getOrCreate()
+    session = None
+    try:
+        # A termination signal during the launch is acted on once it is done (see termination.deferred): cut short,
+        # PySpark's launch would leave a half-started JVM running after the CLI has exited.
+        with _env_hidden_from_jvm(), termination.deferred():
+            session = builder.getOrCreate()
+    except BaseException:
+        if session is not None:  # the launch finished, then the deferred signal arrived: stop what was started
+            session.stop()
+        raise
+    return session
 
 
 def _forget_previous_local_dirs() -> None:

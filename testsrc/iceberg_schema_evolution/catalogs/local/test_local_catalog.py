@@ -1,15 +1,18 @@
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
 import pytest
 from py4j.protocol import Py4JError
 
+from iceberg_schema_evolution import termination
 from iceberg_schema_evolution.catalogs.local.config import (
     CONFIG,
     SPARK_LINES,
@@ -584,3 +587,89 @@ def test_forget_previous_local_dirs_only_without_an_active_context(monkeypatch):
     monkeypatch.setattr(f"{module}._active_spark_context", None)
     _forget_previous_local_dirs()
     clear.assert_called_once_with()
+
+
+def test_create_spark_session_finishes_the_launch_then_stops_on_sigterm():
+    """A SIGTERM during getOrCreate is acted on after it: the session that was started is stopped, then SystemExit."""
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    session = mock.MagicMock()
+
+    def launch():
+        signal.raise_signal(signal.SIGTERM)  # arrives mid-launch
+        return session  # the launch still completes
+
+    builder.getOrCreate.side_effect = launch
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+        termination.sigterm_unwinds(),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR)
+
+    assert exit_info.value.code == 143
+    session.stop.assert_called_once_with()
+
+
+_SIGTERM_DURING_LAUNCH_SCRIPT = """
+import os, signal, sys
+from pathlib import Path
+import pyspark.java_gateway
+from iceberg_schema_evolution import termination
+from iceberg_schema_evolution.catalogs.local.config import LocalRunDir
+from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
+
+popen = pyspark.java_gateway.Popen
+
+class SignalledRightAfterSpawn(popen):
+    # SIGTERM lands just as the gateway JVM has been spawned: the window in which an unwinding launch orphans it.
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        print(f"SPAWNED {self.pid}", flush=True)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+pyspark.java_gateway.Popen = SignalledRightAfterSpawn
+run_dir = LocalRunDir(Path(sys.argv[1]))
+with termination.sigterm_unwinds():
+    create_spark_session("cat", run_dir, {"spark.sql.catalog.cat.uri": f"jdbc:sqlite:{run_dir.root}/c.db"})
+print("NOT TERMINATED", flush=True)
+"""
+
+
+def _processes_mentioning(text: str) -> list[str]:
+    ps = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+    return [line for line in ps.stdout.splitlines() if text in line]
+
+
+def test_sigterm_during_the_gateway_launch_leaves_no_jvm_behind(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    # Files, not pipes: an orphaned JVM inherits them and would hold a pipe open, hanging the test instead of failing.
+    with (
+        open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock,
+        open(out, "w") as stdout,
+        open(err, "w") as stderr,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        returncode = subprocess.run(
+            [sys.executable, "-c", _SIGTERM_DURING_LAUNCH_SCRIPT, str(run_dir)],
+            stdout=stdout,
+            stderr=stderr,
+            timeout=300,
+        ).returncode
+    assert "SPAWNED" in out.read_text(), err.read_text()[-4000:]
+    assert "NOT TERMINATED" not in out.read_text()
+    assert returncode == 143, err.read_text()[-4000:]
+
+    # The JVM's command line carries the run dir (spark.local.dir): none may outlive the CLI. A JVM whose launch was
+    # finished exits within seconds of its parent; an orphaned one never does.
+    deadline = time.monotonic() + 30
+    while (left := _processes_mentioning(str(run_dir))) and time.monotonic() < deadline:
+        time.sleep(1)
+    for line in left:  # don't leak a JVM from a failed test
+        os.kill(int(line.split()[0]), signal.SIGKILL)
+    assert left == []

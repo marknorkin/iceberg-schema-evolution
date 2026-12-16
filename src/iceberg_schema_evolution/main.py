@@ -2,11 +2,10 @@ import logging
 import signal
 import sys
 import traceback
-from collections.abc import Iterator
-from contextlib import contextmanager
 
 from rich.console import Console
 
+from iceberg_schema_evolution import termination
 from iceberg_schema_evolution.catalogs.local.config import local_run_dir
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
@@ -64,12 +63,18 @@ def main(argv: list[str] = None):
         console.print(f"[yellow]⚠️  {warning}[/yellow]")
 
     try:
-        with _sigterm_unwinds():
+        with termination.sigterm_unwinds():
             run_schema_evolution_pipeline(args, console, args.allow_drops)
         console.print("\n[bold green]✅ Schema Evolution Completed Successfully![/bold green]")
         sys.exit(0)
 
     except Exception as e:
+        signum = termination.received()
+        if signum is not None:
+            # A signal interrupted a call into Spark (py4j): the error it left behind is a consequence, not the cause.
+            console.print(f"\n[bold yellow]Terminated by {signal.Signals(signum).name}.[/bold yellow]")
+            logger.debug(f"Error after the termination signal: {e}")
+            sys.exit(termination.exit_code(signum))
         console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
         # Exception text carries data (names, values, paths) from the schema files and the target: never markup or
         # control sequences.
@@ -77,29 +82,6 @@ def main(argv: list[str] = None):
         if args.mode == "apply":
             sys.stderr.write(visible(traceback.format_exc(), multiline=True))
         sys.exit(1)
-
-
-@contextmanager
-def _sigterm_unwinds() -> Iterator[None]:
-    """
-    Turns SIGTERM (docker stop, Kubernetes, timeout, CI cancellation) into SystemExit(143), so the run unwinds like it
-    does on an error or Ctrl-C: the Spark session stops and the private run dir is removed. Python's default SIGTERM
-    action ends the process without running any finally block. The previous handler comes back afterwards (main() is
-    also called in-process, by the tests). Only the main thread can set a handler; elsewhere this does nothing.
-    """
-    try:
-        previous = signal.signal(signal.SIGTERM, _exit_on_signal)
-    except ValueError:
-        yield
-        return
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
-def _exit_on_signal(signum, _frame):
-    raise SystemExit(128 + signum)
 
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
