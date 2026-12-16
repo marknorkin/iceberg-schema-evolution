@@ -776,18 +776,48 @@ def test_a_successful_launch_leaves_the_gateway_running(no_gateway):
         _reap(launched)
 
 
-@pytest.mark.skipif(not hasattr(signal, "pthread_sigmask"), reason="no signal masks")
-def test_the_gateway_process_does_not_inherit_the_blocked_sigint(no_gateway):
-    """SIGINT is blocked here while the process is spawned and recorded, not in the process itself."""
-    popen = getattr(pyspark.java_gateway, "Popen")
-    code = "import signal; print(sorted(signal.pthread_sigmask(signal.SIG_BLOCK, [])))"
-    with _gateway_stopped_if_launch_interrupted():
-        proc = getattr(pyspark.java_gateway, "Popen")([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-    child_mask, _ = proc.communicate(timeout=30)
+def test_a_second_interrupt_before_the_wait_still_kills_the_gateway_process(no_gateway):
+    """A second Ctrl-C can land before the wait too (here: in terminate): the process is killed, never left running."""
+    launched = []
 
-    assert child_mask.strip() == str(sorted(signal.pthread_sigmask(signal.SIG_BLOCK, [])))
-    assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, [])
-    assert getattr(pyspark.java_gateway, "Popen") is popen
+    with pytest.raises(KeyboardInterrupt, match="second"), _gateway_stopped_if_launch_interrupted():
+        proc = _sleeper("signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        proc.terminate = mock.Mock(side_effect=KeyboardInterrupt("second"))
+        launched.append(proc)
+        raise KeyboardInterrupt("first")
+
+    assert launched[0].returncode == -signal.SIGKILL
+
+
+def test_a_popen_interrupted_after_the_fork_is_still_stopped(no_gateway, monkeypatch):
+    """Popen.__init__ returns only once the child has exec'd: an interrupt inside it must not lose the child."""
+    started = []
+
+    class InterruptedAfterFork(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(pyspark.java_gateway, "Popen", InterruptedAfterFork)
+    with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+        getattr(pyspark.java_gateway, "Popen")(
+            [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE
+        )
+
+    (proc,) = started
+    assert proc.returncode == -signal.SIGTERM
+    assert getattr(pyspark.java_gateway, "Popen") is InterruptedAfterFork
+
+
+def test_a_popen_interrupted_before_the_fork_is_skipped(no_gateway, monkeypatch):
+    class InterruptedBeforeFork(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            raise KeyboardInterrupt  # no attribute set yet, not even pid
+
+    monkeypatch.setattr(pyspark.java_gateway, "Popen", InterruptedBeforeFork)
+    with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+        getattr(pyspark.java_gateway, "Popen")([sys.executable, "-c", "pass"])
 
 
 _CTRL_C_DURING_LAUNCH_SCRIPT = """

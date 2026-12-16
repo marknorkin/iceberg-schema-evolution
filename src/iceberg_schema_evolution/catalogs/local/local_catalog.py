@@ -1,10 +1,9 @@
 import json
 import logging
 import os
-import signal
 import subprocess
 import urllib.parse
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -182,8 +181,11 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
     is still starting then fails to write it, after it has started py4j's (non-daemon) server thread and before it
     watches its stdin for the parent's exit, so it would outlive the CLI for good (reparented to PID 1). PySpark keeps
     the Popen object only once the launch has succeeded, so the processes it starts are recorded here (launch_gateway
-    calls Popen through its module global). Popen returns only once the child has exec'd: SIGINT is blocked until the
-    process is recorded, so a Ctrl-C in that window is raised just after, never between the spawn and the record.
+    calls Popen through its module global).
+
+    Each Popen object is recorded before it is constructed: a Ctrl-C can land anywhere in Popen.__init__, which returns
+    only once the child has exec'd, and the object then still holds the child's pid (Popen sets the pid from the fork
+    call's return value). An object interrupted before the fork has no pid and is skipped.
     """
     launched: list[subprocess.Popen] = []
     # The module's own global (imported from subprocess), not part of its API: hence getattr/setattr.
@@ -191,11 +193,8 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
 
     class _RecordedPopen(popen):
         def __init__(self, *args, **kwargs):
-            with _sigint_blocked() as unblock:
-                if unblock is not None:  # the child gets this process's mask, from before the block
-                    kwargs["preexec_fn"] = _then(unblock, kwargs.get("preexec_fn"))
-                super().__init__(*args, **kwargs)
-                launched.append(self)
+            launched.append(self)
+            super().__init__(*args, **kwargs)
 
     setattr(pyspark.java_gateway, "Popen", _RecordedPopen)
     try:
@@ -218,50 +217,29 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
         setattr(pyspark.java_gateway, "Popen", popen)
 
 
-@contextmanager
-def _sigint_blocked() -> Generator[Callable[[], object] | None, None, None]:
-    """
-    Blocks SIGINT for the block; one that arrives meanwhile is delivered (KeyboardInterrupt) when it ends. Yields what
-    restores the previous mask (for a child process to call), or None where signal masks don't exist (Windows).
-    """
-    if not hasattr(signal, "pthread_sigmask"):
-        yield None
-        return
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-    try:
-        yield lambda: signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
-def _then(first: Callable[[], object], second: Callable[[], object] | None) -> Callable[[], None]:
-    def both() -> None:
-        first()
-        if second is not None:
-            second()
-
-    return both
-
-
 def _stop_gateway_process(proc: subprocess.Popen) -> None:
     """
-    SIGTERM first, so the JVM runs its shutdown hooks; SIGKILL if it hasn't exited by the timeout, or if the wait is
-    interrupted (a second Ctrl-C): the process is never left running.
+    SIGTERM first, so the JVM runs its shutdown hooks; SIGKILL if it hasn't exited by the timeout, or on any interrupt
+    (a second Ctrl-C) once it is known to be running: the process is never left running. The object may be one whose
+    construction was cut short: it has the attributes Popen sets before the fork, or none at all.
     """
     try:
-        if proc.poll() is None:
+        if getattr(proc, "pid", None) is None:  # never started
+            return
+        try:
+            if proc.poll() is not None:
+                return
             logger.debug(f"Stopping the Spark gateway process {proc.pid}, which did not finish starting")
             proc.terminate()
-            try:
-                proc.wait(timeout=_GATEWAY_STOP_TIMEOUT_SECONDS)
-            except BaseException as e:
-                proc.kill()
-                proc.wait()  # after SIGKILL: at once
-                if not isinstance(e, subprocess.TimeoutExpired):
-                    raise
+            proc.wait(timeout=_GATEWAY_STOP_TIMEOUT_SECONDS)
+        except BaseException as e:
+            proc.kill()  # nothing to do if poll() already reaped it
+            proc.wait()  # after SIGKILL: at once
+            if not isinstance(e, subprocess.TimeoutExpired):
+                raise
     finally:
-        if proc.stdin:
-            proc.stdin.close()
+        if stdin := getattr(proc, "stdin", None):
+            stdin.close()
 
 
 def _forget_previous_local_dirs() -> None:
