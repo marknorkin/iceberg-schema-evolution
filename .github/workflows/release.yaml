@@ -75,16 +75,19 @@ jobs:
           version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
           enable-cache: false # no Actions cache in a job that publishes (cache poisoning)
 
-      # The release tools (python-semantic-release, packaging) come from the `release` group of uv.lock: exact versions
-      # and hashes, nothing resolved at release time. --only-group installs neither the project nor its other groups.
+      # The release tools (python-semantic-release, packaging) are their own project, .github/release-tools, with its
+      # own uv.lock: exact versions and hashes, nothing resolved at release time. Run from the repo root, so
+      # semantic-release reads the root pyproject.toml.
       - name: Install the release tools
-        run: uv sync --frozen --only-group release
+        run: uv sync --project .github/release-tools --frozen
 
       - name: Determine next version
         id: semver
+        # No `|| echo ""`: if semantic-release fails (config, lock, regression), the job fails instead of reporting
+        # "No release needed". Nothing to release is exit 0 with the last tag (or nothing) on stdout.
         run: |
-          LAST_TAG=$(uv run --frozen --only-group release semantic-release version --print-last-released-tag 2>/dev/null || echo "")
-          NEXT_TAG=$(uv run --frozen --only-group release semantic-release version --print-tag 2>/dev/null || echo "")
+          LAST_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-last-released-tag)
+          NEXT_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-tag)
 
           if [ -z "$NEXT_TAG" ] || [ "$NEXT_TAG" = "$LAST_TAG" ]; then
             echo "release_needed=false" >> "$GITHUB_OUTPUT"
@@ -106,7 +109,7 @@ jobs:
         if: steps.semver.outputs.release_needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uv run --frozen --only-group release semantic-release version --skip-build --no-commit --no-changelog
+        run: uv run --project .github/release-tools --frozen semantic-release version --skip-build --no-commit --no-changelog
 
       - name: Build wheel and sdist
         if: steps.semver.outputs.release_needed == 'true'
@@ -115,7 +118,7 @@ jobs:
         run: |
           uv build --out-dir dist
           # hatch-vcs builds a dev version if HEAD isn't exactly at the tag or the tree is dirty: never ship that.
-          EXPECTED=$(uv run --frozen --only-group release python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${TAG#v}")
+          EXPECTED=$(uv run --project .github/release-tools --frozen python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${TAG#v}")
           ls dist
           wheels=(dist/*-"${EXPECTED}"-*.whl)
           [ -e "${wheels[0]}" ] || { echo "::error::Wheel version is not ${EXPECTED}."; exit 1; }

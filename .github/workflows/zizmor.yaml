@@ -9,8 +9,8 @@ name: zizmor
 # Locally: `GH_TOKEN=$(gh auth token) uvx zizmor@<version below> .`
 
 on:
+  # Every PR, whatever its base: alpha/** and beta/** publish prereleases too.
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 

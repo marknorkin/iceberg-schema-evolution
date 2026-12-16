@@ -153,10 +153,15 @@ skipping releases younger than 7 days (security updates skip that wait):
 
 | Ecosystem | Updates | Commit |
 |---|---|---|
-| uv, runtime dependencies | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
-| uv, dev/test/release groups | `uv.lock` only | `chore(deps):` |
+| uv, runtime dependencies, direct and transitive | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
+| uv, dev/test groups | `uv.lock` only | `chore(deps):` |
+| uv, release tools (`.github/release-tools/uv.lock`: semantic-release, packaging, pip-audit) | that lock only | `chore(deps):` |
 | GitHub Actions (workflows, `.github/actions/*`) | SHA pin and its `# vX.Y.Z` comment | `ci:` |
 | Docker | literal `FROM` images only; the Dockerfile's ARG base images are not seen | `fix(deps):` |
+
+The release tools are a separate project with their own lock, so their dependency caps never hold back what ships.
+The dev/test split relies on Dependabot classifying uv dependency groups as development. If it doesn't, those bumps
+also come as `fix(deps):` and cut a patch release: harmless, since nothing that should ship is left out.
 
 Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above) and the uv
 version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by

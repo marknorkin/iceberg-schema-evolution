@@ -106,14 +106,6 @@ test = [
     "pytest-xdist>=3.8.0",
     "testcontainers[postgres]>=4.13.3",
 ]
-# Tools the workflows run with a write token or as a gate (release.yaml, dependency-audit.yaml). uv.lock pins them
-# with hashes, replacing uvx's run-time resolution: `uv run --frozen --only-group release ...`. Floors, not `==`, so
-# Dependabot (lockfile-only) can bump the lock.
-release = [
-    "packaging>=26.4",
-    "pip-audit>=2.10.1",
-    "python-semantic-release>=10.7.0",
-]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs"]

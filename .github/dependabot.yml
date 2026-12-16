@@ -3,7 +3,8 @@
 # updates ignore the cooldown and the schedule, but use the same commit prefixes.
 #
 # Commit prefixes follow docs/versioning.md: a bump that changes what the wheel or images ship is `fix(deps):` and
-# cuts a patch release on merge; workflows and dev/test/release tooling are `ci:` / `chore(deps):` and release nothing.
+# cuts a patch release on merge; workflows, dev/test tools and .github/release-tools are `ci:` / `chore(deps):` and
+# release nothing.
 # Dependabot adds the colon itself.
 #
 # Not covered here, bumped by hand (the upstream canary reports some of them):
@@ -38,6 +39,13 @@ updates:
       default-days: 7
     # Only uv.lock changes. Ranges in pyproject.toml are policy (docs/versioning.md) and move by hand.
     versioning-strategy: lockfile-only
+    # Direct and transitive: most of uv.lock is transitive (urllib3, certifi, pyarrow, SQLAlchemy...), and by default
+    # Dependabot only bumps those when an advisory exists.
+    allow:
+      - dependency-type: all
+    # The split relies on Dependabot classifying uv dependency groups as development. GitHub documents
+    # `groups.*.dependency-type` for pip but not for uv: if it is ignored, every bump lands in `runtime` as
+    # fix(deps): and cuts a patch release. That errs toward shipping, never toward a runtime bump that does not ship.
     groups:
       runtime:
         dependency-type: production
@@ -46,6 +54,23 @@ updates:
     commit-message:
       prefix: fix(deps)
       prefix-development: chore(deps)
+
+  - package-ecosystem: uv
+    # The release and audit tools' own project (semantic-release, packaging, pip-audit): nothing here ships.
+    directory: "/.github/release-tools"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
+    groups:
+      release-tools:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore(deps)
 
   - package-ecosystem: docker
     # Dependabot only rewrites FROM lines with a literal image. The Dockerfile takes its base images as ARGs
