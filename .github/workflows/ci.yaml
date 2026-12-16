@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -51,9 +53,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       # The dev group only (ruff from uv.lock); no need to install pyspark to lint.
       - name: Install ruff
@@ -65,7 +71,7 @@ jobs:
   audit:
     # pip-audit over uv.lock (dependency-audit.yaml). On a PR: only if it changes uv.lock, and any advisory fails it.
     # On a release (release.yaml reuses this workflow): always, and only what the wheel and images ship can fail it.
-    uses: ./.github/workflows/dependency-audit.yaml
+    uses: $/.github/workflows/dependency-audit.yaml
     with:
       changed-only: ${{ github.event_name == 'pull_request' }}
       gate: ${{ github.event_name == 'pull_request' && 'all' || 'runtime' }}
@@ -85,6 +91,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
       - name: Set up Python
@@ -93,7 +101,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Spark jars cache
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -116,14 +124,16 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
-      checks: write
-      pull-requests: write
+      checks: write # publish the test results as a check
+      pull-requests: write # test results and coverage comments on the PR
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.tests) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -132,13 +142,15 @@ jobs:
 
       # Same JVM distribution as .sdkmanrc and the Docker image.
       - name: Set up Java (Temurin 17)
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       - name: Install dependencies
         env:
@@ -160,7 +172,7 @@ jobs:
 
       # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -192,7 +204,7 @@ jobs:
       # same-repo PRs and pushes.
       - name: Publish test results
         if: (!cancelled()) && matrix.report && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: EnricoMi/publish-unit-test-result-action@30eadd5010312f995f0d3b3cff7fe2984f69409e
+        uses: EnricoMi/publish-unit-test-result-action@30eadd5010312f995f0d3b3cff7fe2984f69409e # v2.16.1
         with:
           files: junit-report.xml
           check_name: 🔗 [View Tests Summary Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts)
@@ -235,6 +247,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -242,20 +256,25 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Set up Java (Temurin 17)
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       - name: Install dependencies
-        run: uv sync --frozen --all-groups --extra "${{ matrix.extra }}" --python "${{ matrix.python }}"
+        env:
+          EXTRA: ${{ matrix.extra }}
+          PYTHON: ${{ matrix.python }}
+        run: uv sync --frozen --all-groups --extra "$EXTRA" --python "$PYTHON"
 
       # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -286,6 +305,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
       - name: Set up Python
@@ -294,7 +315,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -307,10 +328,10 @@ jobs:
         run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           build-contexts: |
@@ -337,7 +358,7 @@ jobs:
       # the default line; it reuses the builder layers of the build above.
       - name: Build the Dockerfile's own jar fetch
         if: matrix.default
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: jars-fetch

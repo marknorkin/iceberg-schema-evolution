@@ -31,7 +31,6 @@ jobs:
   pip-audit:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     env:
-      PIP_AUDIT_VERSION: "2.10.1"
       PIP_AUDIT_ARGS: ""
     steps:
       - name: Checkout
@@ -66,7 +65,10 @@ jobs:
       - name: Set up uv
         if: steps.scope.outputs.audit == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
+      # pip-audit itself (and its dependencies) comes from the `release` group of uv.lock, pinned and hashed.
       # The exports are fully pinned and hashed from uv.lock, so pip-audit checks them as they are (--no-deps) and
       # installs nothing (--disable-pip).
       - name: Audit uv.lock
@@ -86,7 +88,7 @@ jobs:
                 -o "requirements-$extra-$scope.txt" > /dev/null
               echo "### $extra, $scope" >> "$GITHUB_STEP_SUMMARY"
               # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is a list of flags
-              if uvx "pip-audit==$PIP_AUDIT_VERSION" --disable-pip --no-deps --progress-spinner off \
+              if uv run --frozen --only-group release pip-audit --disable-pip --no-deps --progress-spinner off \
                   -r "requirements-$extra-$scope.txt" -f markdown -o "audit-$extra-$scope.md" $PIP_AUDIT_ARGS; then
                 echo "No known vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
                 continue

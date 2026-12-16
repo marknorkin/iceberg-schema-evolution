@@ -65,6 +65,13 @@ major_on_zero = false
 # with no tags 1.0.0, whatever the commits say.
 allow_zero_version = true
 
+# The release job's checkout keeps no credentials (persist-credentials: false): the tag push authenticates with this
+# token, passed explicitly as GH_TOKEN by release.yaml (the defaults, spelled out).
+[tool.semantic_release.remote]
+type = "github"
+token = { env = "GH_TOKEN" }
+ignore_token_for_push = false
+
 [tool.semantic_release.publish]
 upload_to_release = true
 dist_glob_patterns = ["dist/*"]
@@ -98,6 +105,14 @@ test = [
     "pytest-mock>=3.15.1",
     "pytest-xdist>=3.8.0",
     "testcontainers[postgres]>=4.13.3",
+]
+# Tools the workflows run with a write token or as a gate (release.yaml, dependency-audit.yaml). uv.lock pins them
+# with hashes, replacing uvx's run-time resolution: `uv run --frozen --only-group release ...`. Floors, not `==`, so
+# Dependabot (lockfile-only) can bump the lock.
+release = [
+    "packaging>=26.4",
+    "pip-audit>=2.10.1",
+    "python-semantic-release>=10.7.0",
 ]
 
 [build-system]

@@ -1,5 +1,7 @@
 # Iceberg Schema Evolution
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/marknorkin/iceberg-schema-evolution/badge)](https://scorecard.dev/viewer/?uri=github.com/marknorkin/iceberg-schema-evolution)
+
 A declarative schema evolution tool for Apache Iceberg tables. This utility automates the synchronization of a target Iceberg catalog with a set of local schema definitions (SQL or YAML). It is designed for CI/CD pipelines to safely apply schema changes (DDLs) to production data lakes.
 
 ## 🚀 Features

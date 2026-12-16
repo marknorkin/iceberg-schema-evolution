@@ -1,0 +1,64 @@
+# Automated dependency updates. Weekly, one grouped PR per ecosystem (and per dependency type for uv), held back by
+# a cooldown so a freshly published (possibly compromised or yanked) release is not picked up on day one. Security
+# updates ignore the cooldown and the schedule, but use the same commit prefixes.
+#
+# Commit prefixes follow docs/versioning.md: a bump that changes what the wheel or images ship is `fix(deps):` and
+# cuts a patch release on merge; workflows and dev/test/release tooling are `ci:` / `chore(deps):` and release nothing.
+# Dependabot adds the colon itself.
+#
+# Not covered here, bumped by hand (the upstream canary reports some of them):
+#   - Spark jars and their sha256 (SPARK_LINES in catalogs/local/config.py), pyspark/pyiceberg/sqlglot ranges
+#     (feat(deps): per docs/versioning.md; lockfile-only keeps Dependabot from moving them).
+#   - The uv version: UV_IMAGE in the Dockerfile and setup-uv `version:` in the workflows (test_workflows.py keeps
+#     them equal).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # The workflows, plus the repo's own composite actions.
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: uv
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    # Only uv.lock changes. Ranges in pyproject.toml are policy (docs/versioning.md) and move by hand.
+    versioning-strategy: lockfile-only
+    groups:
+      runtime:
+        dependency-type: production
+      dev:
+        dependency-type: development
+    commit-message:
+      prefix: fix(deps)
+      prefix-development: chore(deps)
+
+  - package-ecosystem: docker
+    # Dependabot only rewrites FROM lines with a literal image. The Dockerfile takes its base images as ARGs
+    # (PYTHON_IMAGE, JAVA_IMAGE, UV_IMAGE) so mirrors can override them, so today this finds nothing to bump. It
+    # starts working for any literal FROM added later.
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      images:
+        patterns: ["*"]
+    commit-message:
+      prefix: fix(deps)

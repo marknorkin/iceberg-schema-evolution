@@ -148,6 +148,20 @@ Release notes, generated from the commits.
 
 Bots that bump runtime dependencies (Renovate, Dependabot) must use `fix(deps)`, or the bump never ships.
 
+[`.github/dependabot.yml`](../.github/dependabot.yml) does this. Every Monday it opens one grouped PR per ecosystem,
+skipping releases younger than 7 days (security updates skip that wait):
+
+| Ecosystem | Updates | Commit |
+|---|---|---|
+| uv, runtime dependencies | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
+| uv, dev/test/release groups | `uv.lock` only | `chore(deps):` |
+| GitHub Actions (workflows, `.github/actions/*`) | SHA pin and its `# vX.Y.Z` comment | `ci:` |
+| Docker | literal `FROM` images only; the Dockerfile's ARG base images are not seen | `fix(deps):` |
+
+Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above) and the uv
+version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by
+`test_workflows.py`).
+
 ### Adding or changing a version
 
 The CI matrix only tests; it never publishes. Every release ships one wheel and one image per line.
