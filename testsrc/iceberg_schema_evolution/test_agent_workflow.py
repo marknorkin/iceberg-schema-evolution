@@ -1366,6 +1366,118 @@ def test_an_approved_run_publishes_while_a_run_that_merged_it_is_unapproved(wf, 
     assert result.returncode != 0 and "run gh-2-other" in result.stderr, "B's merge commit is still unreviewed"
 
 
+def test_an_amend_or_rebase_does_not_release_a_reviewed_revision(wf, plain_main, checks, tmp_path):
+    run = _make_run(wf, plain_main)
+    wf.cmd_checks(run, "implementer", runner=checks)
+    _review(wf, run, checks, "1", findings=["major"])
+    reviewed = _head(_tree(run))
+    independent = _scratch(plain_main, tmp_path, "independent", "main")
+    _commit(independent, "independent.py")
+    dependent = _scratch(plain_main, tmp_path, "dependent", reviewed)
+    _commit(dependent, "unrelated.py")
+    before = _remote_refs(plain_main)
+
+    def refused():
+        for refspecs in (("dependent",), ("dependent", "independent"), ("independent", "dependent")):
+            result = _push(dependent, *refspecs)
+            assert result.returncode != 0 and "run gh-1-summary" in result.stderr, (refspecs, result.stderr)
+        assert _remote_refs(plain_main) == before, "no remote ref changes"
+
+    refused()
+    tree = _tree(run)
+    (tree / "gh-1-summary.py").write_text("changed\n", encoding="utf-8")
+    _git(tree, "commit", "-q", "-a", "--amend", "-m", "amended")
+    assert _git(tree, "merge-base", "--is-ancestor", reviewed, "HEAD", check=False).returncode != 0
+    refused()
+    _git(tree, "reset", "-q", "--hard", run.load()["base_sha"])  # a rebase that drops the reviewed commit
+    _commit(tree, "rewritten.py")
+    refused()
+    assert [f["status"] for f in run.load()["findings"]] == ["open"]
+    assert _push(independent, "independent").returncode == 0
+
+
+def test_only_a_current_approval_releases_dependent_history(wf, plain_main, checks, tmp_path):
+    run = _make_run(wf, plain_main)
+    old = _approve(wf, run, checks)
+    child = _scratch(plain_main, tmp_path, "child", old)
+    _commit(child, "child.py")
+    main = plain_main
+
+    def child_push():
+        return _push(child, "child")
+
+    # A failed implementer rerun on the approved commit takes the release away; a passing rerun restores it.
+    checks.failing = {"test"}
+    wf.cmd_checks(run, "implementer", runner=checks, force=True)
+    assert wf.can_publish(run, run.load(), old) and _push(main, BRANCH).returncode != 0
+    before = _remote_refs(main)
+    result = child_push()
+    assert result.returncode != 0 and "run gh-1-summary" in result.stderr and _remote_refs(main) == before
+    checks.failing = set()
+    wf.cmd_checks(run, "implementer", runner=checks, force=True)
+    assert wf.can_publish(run, run.load(), old) == []
+
+    # Changed and confirmed requirements remove the approval; a fresh valid approval restores the release.
+    _set_requirements(run, REQUIREMENTS.replace("print a summary of the plan", "print a table"))
+    wf.cmd_confirm_requirements(run, "Mark: the table is right", ticket_version="2026-12-16T09:00:00Z")
+    assert run.load()["approval"] is None
+    result = child_push()
+    assert result.returncode != 0 and "run gh-1-summary" in result.stderr and _remote_refs(main) == before
+    new = _commit(_tree(run), "table.py")
+    wf.cmd_checks(run, "implementer", runner=checks)
+    _review(wf, run, checks, "1")
+    _review(wf, run, checks, "2")
+    _review(wf, run, checks, "final", verify=[("R2-01", "reopened")])
+    assert run.load()["approval"]["sha"] == new
+    assert new != old and _git(main, "merge-base", "--is-ancestor", old, new, check=False).returncode == 0
+    assert child_push().returncode == 0, "the old commit is an ancestor of the current approval"
+    assert not _remote_has(main, BRANCH)
+
+
+def test_an_approved_commit_on_main_is_trusted_history(wf, plain_main, checks):
+    run = _make_run(wf, plain_main)
+    sha = _approve(wf, run, checks)
+    _git(plain_main, "branch", "release-weekly", sha)
+    _git(plain_main, "tag", "weekly", sha)
+    assert _push(plain_main, "release-weekly").returncode != 0, "an approved commit goes only to its own branch"
+    assert _push(plain_main, "refs/tags/weekly").returncode != 0
+    assert wf.cmd_push(run) == sha
+    _git(plain_main, "push", "-q", "--no-verify", "origin", f"{sha}:refs/heads/main")  # the PR is merged
+    _git(plain_main, "fetch", "-q", "origin")
+    assert _push(plain_main, "release-weekly").returncode == 0
+    assert _push(plain_main, "refs/tags/weekly").returncode == 0
+    assert _push(plain_main, f"{sha}:refs/heads/elsewhere").returncode == 0
+    result = _push(plain_main, f"{sha}:refs/heads/fix/gh-1-summary")
+    assert result.returncode == 0, "fix/gh-1-summary is no run branch"
+    assert wf.push_problems(
+        plain_main, str(plain_main.parent / "origin.git"), [(f"refs/heads/{BRANCH}", sha, "refs/heads/x", ZERO)]
+    ), "a run branch still goes only to its own branch"
+
+
+def test_the_pre_push_check_does_not_grow_with_absent_index_entries(wf, two_runs, monkeypatch):
+    approved, _ = two_runs
+    main = approved.main
+    sha = _head(main)
+    update = [("refs/heads/x", sha, "refs/heads/x", ZERO)]
+    calls = []
+    real = wf.git
+    monkeypatch.setattr(wf, "git", lambda cwd, *args: calls.append(args[0]) or real(cwd, *args))
+
+    def count():
+        calls.clear()
+        assert wf.push_problems(main, "", update) == []
+        return len(calls)
+
+    small = count()
+    branches = main / "code-review" / ".branches"
+    for number in range(50):
+        branch = f"feat/gone-{number}"
+        (branches / branch.replace("/", "--")).write_text(
+            json.dumps({"branch": branch, "work_name": f"gone-{number}"}) + "\n", encoding="utf-8"
+        )
+    assert count() == small
+
+
 def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):
     approved, _ = two_runs
     main = approved.main

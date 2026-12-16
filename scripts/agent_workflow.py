@@ -1758,17 +1758,66 @@ def _is_commit_sha(value: str) -> bool:
     return bool(_SHA.fullmatch(value)) and set(value) != {"0"}
 
 
+def _local_commits(main: Path, shas: set[str]) -> set[str]:
+    """The names in `shas` that are commits in this repository, found with one `git cat-file --batch-check`."""
+    candidates = sorted(sha for sha in shas if _is_commit_sha(sha))
+    if not candidates:
+        return set()
+    result = subprocess.run(
+        ["git", "-C", str(main), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input="\n".join(candidates) + "\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return {line.split()[0] for line in result.stdout.splitlines() if line.endswith(" commit")}
+
+
 def _local_commit(main: Path, sha: str) -> bool:
-    return _is_commit_sha(sha) and git_or_none(main, "cat-file", "-e", f"{sha}^{{commit}}") is not None
+    return sha in _local_commits(main, {sha})
 
 
-def _run_tips(main: Path, index: dict[str, set[str]]) -> dict[str, set[str]]:
-    """The commits each run has locally: its branch tips and the HEAD of its worktree (detached or not)."""
+_RECORDED_SHA = re.compile(r"\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b")
+
+
+def _run_records(main: Path, names: set[str]) -> dict[str, tuple[dict | None, set[str]]]:
+    """For each run name: its valid state (or None) and every revision its record names.
+
+    A valid record names the revisions of its review attempts, findings and check results: work that a run had,
+    even after an amend or a rebase moved its branch away from it. A record that cannot be validated is searched
+    for anything that looks like a commit name (fail closed).
+    """
+    records: dict[str, tuple[dict | None, set[str]]] = {}
+    for name in sorted(names):
+        if not WORK_NAME.match(name):
+            continue
+        run = Run(main, name)
+        try:
+            state = run.load()
+        except WorkflowError:
+            try:
+                text = run.state_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            records[name] = (None, set(_RECORDED_SHA.findall(text)))
+            continue
+        recorded = {item["sha"] for key in ("attempts", "findings", "checks") for item in state[key]}
+        records[name] = (state, recorded)
+    return records
+
+
+def _run_tips(
+    main: Path, index: dict[str, set[str]], records: dict[str, tuple[dict | None, set[str]]]
+) -> dict[str, set[str]]:
+    """The commits each run has locally: its branch tips, its worktree HEAD and the revisions its record names."""
+    heads = {}
+    for line in git(main, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/").splitlines():
+        sha, ref = line.split(" ", 1)
+        heads[ref.removeprefix("refs/heads/")] = sha
     tips: dict[str, set[str]] = {}
     for branch, names in index.items():
-        sha = git_or_none(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
-        for name in names if sha else ():
-            tips.setdefault(name, set()).add(sha)
+        for name in names if branch in heads else ():
+            tips.setdefault(name, set()).add(heads[branch])
     worktrees = (main / WORKTREE_DIR).resolve()
     path = None
     for line in git(main, "worktree", "list", "--porcelain").splitlines():
@@ -1776,21 +1825,11 @@ def _run_tips(main: Path, index: dict[str, set[str]]) -> dict[str, set[str]]:
             path = Path(line.removeprefix("worktree ")).resolve()
         elif line.startswith("HEAD ") and path is not None and path.parent == worktrees and WORK_NAME.match(path.name):
             tips.setdefault(path.name, set()).add(line.removeprefix("HEAD "))
+    local = _local_commits(main, {sha for _, recorded in records.values() for sha in recorded})
+    for name, (_, recorded) in records.items():
+        if recorded & local:
+            tips.setdefault(name, set()).update(recorded & local)
     return tips
-
-
-def _approved_commits(main: Path, names: set[str]) -> dict[str, set[str]]:
-    """For each run with a valid record, every commit that one of its final reviews approved."""
-    approved: dict[str, set[str]] = {}
-    for name in sorted(names):
-        if not WORK_NAME.match(name):
-            continue
-        try:
-            state = Run(main, name).load()
-        except WorkflowError:
-            continue
-        approved[name] = {a["sha"] for a in state["attempts"] if a["round"] == "final" and a["verdict"] == "approved"}
-    return approved
 
 
 def _new_commits(main: Path, tips: set[str], excludes: list[str]) -> set[str]:
@@ -1804,27 +1843,53 @@ def push_problems(
 ) -> list[str]:
     """Why a push of (local ref, local sha, remote ref, remote sha) updates is refused. Every update is checked.
 
-    1. Unreviewed work. A run's unreviewed commits are those on its branches or worktree HEAD that are not on the
-       base branch and that no final review of any run approved (an approved commit covers its ancestors). An
-       update is refused if it would publish one of them: Git walks the history of the pushed commit, minus the
-       base branch and minus what the remote ref already has. So an exact tip, a child commit, a merge or another
-       branch name cannot carry unreviewed work out. The destination run's own commits are left to step 2.
+    1. Unreviewed work. A run's work is every commit reachable from its branches, its worktree HEAD and the
+       revisions its record names (so an amend or a rebase does not release an old revision). Trusted history is
+       `origin/<base>` and the run branches' remote-tracking refs (already published through this gate). Only a
+       run's current approval authorizes more: its approved commit (and ancestors) counts as reviewed only while
+       `can_publish` passes for it, so changed requirements, a failed check rerun or an open blocker take the
+       exemption away. An update is refused if the history it would publish (minus trusted history and what the
+       remote ref already has) holds a commit of another run that is neither trusted nor reviewed. So an exact
+       tip, a child commit, a merge or another branch name cannot carry that work out. The destination run's own
+       commits are left to step 2.
     2. Destination. An update belongs to a run if its local branch (`HEAD` is resolved in the pushing worktree)
        or its remote branch is the run's; otherwise if its commit is exactly a commit that the run's final
-       review approved (an approved commit goes only to its own branch). That run must be the only one, the
-       remote must be its own branch in its own repository, and `can_publish` must pass for the commit. A run
-       that only contains an approved commit of another run (it merged it) does not own that commit.
+       review approved and that is not yet on the base branch (an approved commit goes only to its own branch).
+       That run must be the only one, the remote must be its own branch in its own repository, and
+       `can_publish` must pass for the commit. A run that only contains an approved commit of another run (it
+       merged it) does not own that commit.
     """
     index = managed_branches(main)
-    tips = _run_tips(main, index)
+    state_names = {path.name.removesuffix(".state.json") for path in (main / RECORD_DIR).glob("*.state.json")}
+    records = _run_records(main, {name for names in index.values() for name in names} | state_names)
+    tips = _run_tips(main, index, records)
     if not index and not tips:
         return []
-    approved = _approved_commits(main, set(tips) | {name for names in index.values() for name in names})
-    base_ref = f"refs/remotes/origin/{BASE_BRANCH}"
-    base = [base_ref] if git_or_none(main, "rev-parse", "--verify", "--quiet", base_ref) else []
-    reviewed = sorted({sha for shas in approved.values() for sha in shas if _local_commit(main, sha)})
-    unreviewed = {name: _new_commits(main, shas, base + reviewed) for name, shas in tips.items()}
+    remote_refs = set(git(main, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/").splitlines())
+    trusted_refs = [f"refs/remotes/origin/{BASE_BRANCH}"] + [f"refs/remotes/origin/{branch}" for branch in index]
+    trusted = sorted(ref for ref in trusted_refs if ref in remote_refs)
+    base = [f"refs/remotes/origin/{BASE_BRANCH}"] if f"refs/remotes/origin/{BASE_BRANCH}" in remote_refs else []
+    approved: dict[str, set[str]] = {}
+    current: set[str] = set()
+    for name, (state, _) in records.items():
+        if state is None:
+            continue
+        approved[name] = {a["sha"] for a in state["attempts"] if a["round"] == "final" and a["verdict"] == "approved"}
+        approval = state["approval"]
+        if approval and not can_publish(Run(main, name), state, approval["sha"]):
+            current.add(approval["sha"])
+    reviewed = sorted(current & _local_commits(main, current))
+    unreviewed = {name: _new_commits(main, shas, trusted + reviewed) for name, shas in tips.items()}
     unreviewed = {name: commits for name, commits in unreviewed.items() if commits}
+    on_base = {
+        sha
+        for sha in _local_commits(main, {sha for shas in approved.values() for sha in shas})
+        if base
+        and subprocess.run(
+            ["git", "-C", str(main), "merge-base", "--is-ancestor", sha, base[0]], check=False
+        ).returncode
+        == 0
+    }
     problems = []
     for local_ref, sha, remote_ref, remote_sha in updates:
         if not _is_commit_sha(sha):
@@ -1834,12 +1899,12 @@ def push_problems(
             local = _branch_name(git_or_none(cwd, "symbolic-ref", "--quiet", "HEAD") or "HEAD")
         label = f"{local_ref} -> {remote_ref}"
         names = index.get(local, set()) | index.get(remote, set())
-        if not names:
+        if not names and sha not in on_base:
             names = {name for name, shas in approved.items() if sha in shas}
 
         others = {name: commits for name, commits in unreviewed.items() if name not in names}
         if others:
-            already = base + ([remote_sha] if _local_commit(main, remote_sha) else [])
+            already = trusted + ([remote_sha] if _local_commit(main, remote_sha) else [])
             published = _new_commits(main, {sha}, already)
             carried = sorted(name for name, commits in others.items() if commits & published)
             if carried:
