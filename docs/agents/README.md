@@ -20,33 +20,35 @@ and Codex hooks, and the git pre-push hook use it, so that they decide the same 
 ```text
 you ──request──▶ implementer (main session)
    1. reads the ticket, asks questions, writes requirements      wf start, then you confirm: wf confirm-requirements
-   2. .worktrees/<work name> on <type>/<work name>                wf worktree
+   2. .worktrees/<work name> on <type>/<work name>, git hook      wf worktree (runs wf install-hooks)
    3. code + tests, commit, all required checks pass             wf checks --role implementer
-   4. round 1 ──▶ new reviewer: checks, findings, verdict         wf request-review / begin-review / verdict
+   4. round 1 ──▶ new reviewer: claims the attempt, checks,       wf request-review / begin-review / verdict
+      findings, verdict
       answers every finding, commit, checks                       wf respond, wf checks
    5. round 2 ──▶ new reviewer: verifies answers, new findings
       answers every finding, commit, checks
    6. final   ──▶ new reviewer: verifies, read-only               approved | rejected
-   7. push (pre-push gate), open the PR                           wf can-publish, wf record-pr
-   8. post the open minor findings and recommendations            wf publish (one COMMENT review)
+   7. push (pre-push gate), open the PR                           wf push, wf open-pr
+   8. post the minor findings and recommendations left open       wf publish (one COMMENT review)
 ```
 
 Phase rules (each is enforced by `wf`, not only by the prompts):
 
 | Phase | Completion rule |
 |---|---|
-| Requirements | A readable source, section 1 with FR, NFR and AC (each with a source and a verification method), and the user's confirmation in their words. The work name is reserved atomically: a second `start` with the same name fails and keeps the old record. |
+| Requirements | A readable source, section 1 with at least one FR and one NFR (each with `(source: ...; verified by: ...)`), ACs in `Given ..., when ..., then ...` form that cover every FR, one AC marked `unhappy path`, no template placeholder, and the user's confirmation in their words. `wf` stores a digest of section 1: a later change blocks every gate until you confirm again, and the review rounds start again from round 1. The work name is reserved atomically with both files: a second `start` fails and keeps the old record; a Markdown record without a state file is refused unless you pass `--import-record`. |
 | Implementation | A clean worktree on the run's branch, and every required check passing for that commit (`implementer` role). |
-| Rounds 1 and 2 | A new reviewer accepts the exact handoff (run id, round, head commit), runs every required check itself, and gives a verdict. Rounds 2 and final first verify every answer. A blocked or abandoned round never counts. |
-| Final | Read-only. `approved` only with no open critical or major finding and all reviewer checks passing on that commit. |
-| Publish | The pushed commit must be the approved commit, on the run's branch, with passing checks of both roles. Any new commit needs a new final review. The PR must point to that commit. `publish` posts one `COMMENT` review, anchors comments to diff lines, puts the rest in the body, and is safe to retry (it finds its earlier review by a marker). With no open finding it posts nothing. |
+| Rounds 1 and 2 | Each request creates an attempt with a new id. A new reviewer claims it once (`begin-review` with the attempt id, round and head commit), runs every required check itself for that attempt, and gives a verdict. Every reviewer command needs the attempt id, so a reviewer of an abandoned attempt cannot write. Findings and decisions are staged and applied only with a completed verdict; a blocked or abandoned attempt keeps them as evidence, applies nothing and never counts. Rounds 2 and final first decide every answer. |
+| Final | Read-only. `approved` only with no open critical or major finding and all checks of that attempt passing on that commit. The approval freezes the minor findings and recommendations that stay open. After approval, `respond` is refused. |
+| Publish | `wf push` pushes only the approved commit, only to the run's own branch on the run's repository. `wf open-pr` checks that origin has that commit, then opens the PR against `main` (or adopts the open PR of the branch) and records it. `record-pr` and `publish` re-run every gate (a failing check rerun blocks them) and check the PR's repository, base branch, head branch and head commit. `publish` posts the frozen findings as one `COMMENT` review, anchors comments to diff lines, puts the rest in the body, and is safe to retry (it finds its earlier review by a marker). With no open finding it posts nothing. A done run only reports its result. |
 
 ### Required checks
 
 `uv run ruff check .`, `uv run ruff format --check .`, `uv run task test` and `uv run task e2e`. Each result is
-recorded with the commit, the exit code and the log path (`code-review/logs/<work name>/`). A failure or a missing
-result blocks the handoff and the approval. The implementer reuses a pass only for the same commit, lockfile,
-`pyproject.toml` and Python; the reviewer always runs its own. Only you can exempt a check for one run
+recorded with the commit, the exit code and its own log file (`code-review/logs/<work name>/`, one file per run).
+A failure or a missing result blocks the handoff and the approval. The implementer reuses a pass only for the same
+commit, lockfile, `pyproject.toml` and Python; reviewer results belong to one attempt and never count for another.
+The check list is fixed in the record: a record with another list is refused. Only you can exempt a check for one run
 (`wf exempt-check` records your words), for example e2e for a docs-only change.
 
 ### How the agents "wake up"
@@ -65,12 +67,18 @@ The requirements come from a ticket (GitHub Issue, Jira, or another tracker) or 
 writes them into section 1 of the record, with user amendments separate from the ticket, and you confirm them. The
 reviewer reads the ticket itself and checks section 1 against it. If it cannot read the ticket, it reports the round
 as `blocked`. It never writes requirements itself. So give both agents read access to the tracker (`gh`, or a Jira
-connector).
+connector). The Claude Code reviewer has no tool allowlist: it inherits the session's connectors, file edits are
+disallowed in its front matter, and the hook refuses connector writes for it.
 
 ### The run record
 
 `code-review/<work name>.md` (requirements and notes, plus a generated state section) and
-`code-review/<work name>.state.json` (machine state; only `wf` writes it, under a lock) in the main checkout. The
+`code-review/<work name>.state.json` (machine state; only `wf` writes it, under a lock) in the main checkout. `wf`
+validates the whole record, nested values included, and refuses a record that the gates could misread. A record of
+an older schema stays readable with `wf status --json`, but it authorizes nothing. `wf status` prints a short
+summary: the phase, the current attempt, the verdicts, the unresolved findings and the next action. The generated
+section of the Markdown record shows the attempts, the check logs, the approval and the publication result (PR URL,
+review id, posted findings). The
 work name is `<ticket id>-<short-desc>`, or `<short-desc>` without a ticket. Git ignores `code-review/` and
 `.worktrees/`, so the record stays after the worktree is removed, as local history. Template:
 `docs/agents/review-template.md`.
@@ -84,15 +92,18 @@ Severities: **critical** and **major** block the push. **minor** needs a fix or 
 |---|---|---|
 | Claude Code hook | `.claude/settings.json` (`PreToolUse`, `onFailure: block`) | Bash, edits and connector calls. Uses `agent_type` to apply the role rules below. |
 | Codex hook | `.codex/hooks.json` (`PreToolUse`) | The same function. Codex gives no agent role, so only the publish gate and the record protection apply. |
-| git pre-push | `.pre-commit-config.yaml` (`uv run pre-commit install` installs it) | The pushed commit of a run's branch must be the approved commit. Branches of no run pass. |
+| git pre-push | `.git/hooks/pre-push`, installed by `wf install-hooks` (and by `wf worktree`) | Every ref update of the push. For a run's branch: the local and remote branch are the run's branch, the remote is the run's repository, and the commit is the approved one. One refused ref stops the whole push. Branches of no run and deletions pass. A hook that was there before is kept as `pre-push.local` and runs after the check with the same input. |
 
-- **Publish gate** (all clients): `git push`, `gh pr create` (also with `-R`/`--repo`) and `gh api` POST to
-  `/pulls` from a run's worktree pass only when `wf can-publish` passes for HEAD. An agent role outside a run, or a
-  connector that creates a PR or pushes files, is refused.
-- **Implementer:** changes files only in its worktree and in `code-review/<work name>.md`; cannot run the
-  reviewer's `wf` commands.
+- **Publish gate** (all clients): raw `git push`, `gh pr create` and `gh api` POST to `/pulls`, and connector calls
+  that push or create a PR, are refused for an agent role, inside a run's worktree, and anywhere when they name a
+  run's branch. Use `wf push` and `wf open-pr`. A normal session can still push other branches.
+- **Implementer:** `wf start` or `wf resume` binds the session (by its session id) to one run. The session then
+  changes files only in that run's worktree and in that run's `code-review/<work name>.md`; a path that resolves
+  elsewhere (also through a symlink) is refused. It cannot run the reviewer's `wf` commands or `checks --role
+  reviewer`.
 - **Reviewer:** edits no files; no git or `gh` writes (reads such as `gh api -X GET` and `gh issue view` pass);
-  no shell writes (redirects to `/tmp` pass); connectors only to read; cannot run the implementer's `wf` commands.
+  no shell writes (redirects to `/tmp` pass); connectors only to read; cannot run the implementer's `wf` commands or
+  `checks --role implementer`.
 - **Records:** `*.state.json` changes only through `wf`. A worktree under `.worktrees/` without a record, a corrupt
   record, unreadable hook input or a crash of the hook blocks the call (fail closed).
 
@@ -102,7 +113,9 @@ Claude Code runs project hooks after you trust the folder; `onFailure` needs Cla
 ### Limits
 
 These guards stop mistakes. They are not a sandbox: an agent with a shell can bypass a command parser on purpose,
-and in Codex a custom agent inherits the parent's sandbox and approval settings. For a hard boundary:
+and in Codex a custom agent inherits the parent's sandbox and approval settings. Shell commands of the implementer
+are not limited to its worktree (only edit tools are), and Codex sends no agent role, so the role and session rules
+apply only in Claude Code. A client runs a hook only if the hook is installed and trusted. For a hard boundary:
 
 - Give push and PR rights only to the publish step: for example, let the agent sessions run without GitHub write
   credentials, and push from a session or CI job that runs `wf can-publish` first.
@@ -133,7 +146,8 @@ Codex (custom agents are subagents, so the main session takes the role from `AGE
 codex "Act as the implementer. Ticket: <ticket URL>"
 ```
 
-Run `uv run pre-commit install` once per clone, so that the pre-push gate is active.
+`wf worktree` installs the git pre-push hook. To install it in a clone by hand: `python3
+scripts/agent_workflow.py install-hooks`. Re-run it after you move the clone.
 
 ## Other ways to connect the agents
 
@@ -156,7 +170,7 @@ The design follows these published practices (read 2026-12-15).
 
 | Source | What we took |
 |---|---|
-| Anthropic, [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | File format and front matter (`tools`, `hooks`, `effort`), fresh context per subagent, subagents cannot ask the user, hooks in front matter. |
+| Anthropic, [Claude Code subagents](https://code.claude.com/docs/en/sub-agents) | File format and front matter (`tools` and `disallowedTools`, `hooks`, `effort`), fresh context per subagent, subagents cannot ask the user, hooks in front matter. |
 | Anthropic, [Claude Code best practices](https://code.claude.com/docs/en/best-practices) | Interview the user before you build; a reviewer that did not write the code; a read-limited reviewer; "skip style" so the reviewer does not create noise; one worktree per parallel task. |
 | Anthropic, [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) | Evaluator-optimizer loop with clear stop criteria. |
 | OpenAI, [Codex subagents](https://developers.openai.com/codex/subagents) | `.codex/agents/*.toml` with `name`, `description`, `developer_instructions`, `model_reasoning_effort`; one narrow job per agent; no per-agent sandbox. |

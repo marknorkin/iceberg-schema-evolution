@@ -88,22 +88,29 @@ def test_sync_writes_missing_files_and_check_reports_them(sync_agents, tmp_path,
     assert sync_agents.main(["--check"]) == 0
 
 
-def test_sync_reports_and_removes_orphaned_generated_files(sync_agents, tmp_path, monkeypatch, capsys):
+def test_sync_reports_and_removes_only_its_own_orphaned_files(sync_agents, tmp_path, monkeypatch, capsys):
     claude_dir = tmp_path / ".claude" / "agents"
     claude_dir.mkdir(parents=True)
     codex_dir = tmp_path / ".codex" / "agents"
     codex_dir.mkdir(parents=True)
-    (codex_dir / "old.toml").write_text(f"{sync_agents.GENERATED_MARKER}x.md\nname = 'old'\n", encoding="utf-8")
+    ours = sync_agents.render_codex("---\nname: old\ndescription: d\n---\nbody\n", ".claude/agents/old.md")
+    (codex_dir / "old.toml").write_text(ours, encoding="utf-8")
     (codex_dir / "mine.toml").write_text("name = 'mine'\n", encoding="utf-8")
+    (codex_dir / "foreign.toml").write_text(
+        "# Generated from schema.json by other-tool.\nname = 'f'\n", encoding="utf-8"
+    )
+    renamed = ours.replace(".claude/agents/old.md", ".claude/agents/other.md")
+    (codex_dir / "mismatch.toml").write_text(renamed, encoding="utf-8")
     monkeypatch.setattr(sync_agents, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(sync_agents, "CLAUDE_AGENTS", claude_dir)
     monkeypatch.setattr(sync_agents, "CODEX_AGENTS", codex_dir)
 
     assert sync_agents.main(["--check"]) == 1
-    assert "Generated without a source: .codex/agents/old.toml" in capsys.readouterr().err
+    assert "Generated without a source: .codex/agents/old.toml." in capsys.readouterr().err
     assert sync_agents.main([]) == 0
     assert not (codex_dir / "old.toml").exists()
-    assert (codex_dir / "mine.toml").exists(), "hand-written agent files are kept"
+    for kept in ("mine.toml", "foreign.toml", "mismatch.toml"):
+        assert (codex_dir / kept).exists(), f"{kept}: hand-written and other generators' files are kept"
     assert sync_agents.main(["--check"]) == 0
 
 
@@ -121,5 +128,12 @@ def test_hook_configuration_runs_the_workflow_policy_and_fails_closed():
     for tool in ("Bash", "apply_patch", "mcp__"):
         assert tool in entry["matcher"]
     pre_commit = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-    assert "scripts/agent_workflow.py pre-push" in pre_commit
-    assert "default_install_hook_types: [pre-commit, pre-push]" in pre_commit
+    assert "pre-push" not in pre_commit, "pre-commit passes one ref to a stage; the git-level hook checks all of them"
+
+
+def test_the_reviewer_inherits_connector_tools_but_cannot_edit(sync_agents):
+    meta, _ = sync_agents.split_front_matter((REPO_ROOT / ".claude" / "agents" / "reviewer.md").read_text("utf-8"))
+    assert "tools" not in meta, (
+        "an allowlist would hide the session's tracker connectors (Jira, Linear) from the reviewer"
+    )
+    assert {"Edit", "Write", "MultiEdit", "NotebookEdit"} <= {t.strip() for t in meta["disallowedTools"].split(",")}

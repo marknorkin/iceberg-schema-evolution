@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -61,17 +62,28 @@ def expected_files() -> dict[Path, str]:
 
 
 GENERATED_MARKER = "# Generated from "
+# The full first line that this script writes. Only a file with it is ours; other generators' files are kept.
+GENERATED_SIGNATURE = re.compile(
+    r"^# Generated from (\.claude/agents/[A-Za-z0-9_.-]+\.md) by \.github/scripts/sync_agents\.py\. "
+    r"Do not edit: change the \.md file and re-run\.\n"
+)
 
 
 def orphaned_files(expected: dict[Path, str]) -> list[Path]:
-    """Generated .toml files whose source .md is gone (renamed or deleted). Hand-written .toml files are kept."""
+    """Files this script generated whose source .md is gone (renamed or deleted).
+
+    Hand-written files and files from other generators are kept: only this script's exact first line counts.
+    """
     if not CODEX_AGENTS.is_dir():
         return []
-    return [
-        path
-        for path in sorted(CODEX_AGENTS.glob("*.toml"))
-        if path not in expected and path.read_text(encoding="utf-8").startswith(GENERATED_MARKER)
-    ]
+    orphans = []
+    for path in sorted(CODEX_AGENTS.glob("*.toml")):
+        if path in expected:
+            continue
+        match = GENERATED_SIGNATURE.match(path.read_text(encoding="utf-8"))
+        if match and Path(match.group(1)).stem == path.stem and not (REPO_ROOT / match.group(1)).exists():
+            orphans.append(path)
+    return orphans
 
 
 def main(argv: list[str] | None = None) -> int:

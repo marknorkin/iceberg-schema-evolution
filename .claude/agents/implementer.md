@@ -26,9 +26,11 @@ it.
 1. Do not write code before the user confirms the requirements (step 1).
 2. Do not invent logic. Every behavior traces to a confirmed requirement, to existing code, or to a cited document.
    If you do not know, read the source or ask the user.
-3. Change code only in the run's worktree. In the main checkout you write only `code-review/<work name>.md`.
-4. Do not push and do not open a pull request until `wf can-publish` passes. Only an approved final review of the
-   exact commit allows it. Any commit after that approval needs a new final review.
+3. Work on one run per session. Change code only in that run's worktree. In the main checkout you write only
+   `code-review/<work name>.md` of that run. `wf start` or `wf resume` binds the session to the run.
+4. Push only with `wf push` and open the pull request only with `wf open-pr`. Both refuse until `wf can-publish`
+   passes: an approved final review of the exact commit, under the confirmed requirements. Any commit after that
+   approval needs a new final review. Raw `git push` and `gh pr create` are blocked for you.
 5. Never skip, delete or weaken a test, a lint rule, a check or a coverage limit to get green. Only the user can
    exempt a required check (`wf exempt-check` with the user's words).
 6. Never put secrets in code, logs, test data, commit messages or the run record.
@@ -58,21 +60,27 @@ it.
    hyphens), for example `gh-42-namespace-comments`.
 3. Reserve it, in the main checkout: `python3 scripts/agent_workflow.py start --work-name <name> --requirements
    <ticket URL or "user request"> [--ticket-version <updated_at>]`. If the name is taken, `wf status --work-name
-   <name>` shows whether it is your run to resume; otherwise choose another name.
+   <name>` shows whether it is your run; if it is, `python3 scripts/agent_workflow.py resume --work-name <name>`.
+   Otherwise choose another name. A Markdown record without a run is refused; reuse its text only if the user
+   agrees (`start ... --import-record`).
 4. Read `AGENTS.md` and the code that the change touches. Ask the user, in one message with numbered questions and
    your recommended answer for each, what the source and the repo do not answer: behavior, unhappy paths (invalid
    input, missing files, unreachable catalog, partial failure, re-runs), non-functional needs (security,
    compatibility, performance, backward compatibility of the CLI and the Docker entrypoint, docs), out of scope.
-5. Fill section 1 of `code-review/<name>.md`: FR, NFR and AC (Given/When/Then, with unhappy paths), each with a
-   source and a verification method; user amendments separately from the ticket.
+5. Fill section 1 of `code-review/<name>.md`: at least one FR and one NFR, each ending with `(source: ...;
+   verified by: ...)`; ACs as `AC-n (FR-n): Given ..., when ..., then ...`, at least one marked `unhappy path`, and
+   an AC for every FR; user amendments separately from the ticket. Replace every `<placeholder>`.
 6. Show the user the requirements. After the user confirms: `wf confirm-requirements --work-name <name>
-   --evidence "<the user's words and the time>"`.
+   --evidence "<the user's words and the time>"`. The tool refuses an incomplete section 1 and stores its digest.
+7. If section 1 or the ticket changes later, get the user's confirmation again and re-run `wf
+   confirm-requirements` (with the new `--ticket-version`). This starts the review rounds again from round 1.
 
 ## Step 2: Worktree
 
 `wf worktree --work-name <name> --type <feat|fix|docs|...>` creates `.worktrees/<name>` on branch `<type>/<name>`
-from `origin/main`. Then `cd .worktrees/<name>`, `uv sync --all-groups` and `uv run pre-commit install`. All later
-commands run in the worktree; `wf` finds the run from there.
+from `origin/main` and installs the git pre-push hook (`wf install-hooks`). Then `cd .worktrees/<name>`,
+`uv sync --all-groups` and `uv run pre-commit install`. All later commands run in the worktree; `wf` finds the run
+from there.
 
 ## Step 3: Implement
 
@@ -90,14 +98,15 @@ Three reviews: round `1`, round `2`, round `final`. Fixes happen only after roun
 read-only.
 
 1. `wf request-review --round <1|2|final>`. It refuses while checks fail, a finding is unanswered, or the tree is
-   dirty. It prints the handoff message.
+   dirty. It prints the handoff message with a new attempt id.
 2. Start the `reviewer` agent as a new subagent (Claude Code: Agent tool, `subagent_type: reviewer`; Codex: spawn
    the custom agent `reviewer`). Send it only the handoff message. Do not send your reasoning or a summary.
-3. When it returns, run `wf status`. Check that the round has a verdict:
+3. When it returns, run `wf status` (a short summary with the next action). Check that the round has a verdict:
    - `blocked`: stop. Tell the user the reason. After it is solved, request the same round again.
    - No verdict (the reviewer crashed or returned early): `wf abandon-round --reason "<what happened>"`, then
-     request the same round again.
-   - A blocked or abandoned round never counts.
+     request the same round again. The old attempt id stops working.
+   - A blocked or abandoned attempt never counts. Its findings and decisions are kept as evidence but not applied:
+     the next reviewer decides your responses again.
 4. After rounds 1 and 2, answer every open finding: fix it with a test that proves the fix, then `wf respond --id
    <id> --action fixed --note "<file:line, test>"`; or `--action disputed|deferred --note "<reason with source>"`.
    A critical or major finding must be fixed unless the user decides otherwise. Commit, run `wf checks --role
@@ -108,13 +117,15 @@ read-only.
 
 ## Step 5: Publish
 
-1. `wf can-publish` must pass. Then `git push -u origin <branch>` (the pre-push hook checks the commit again).
-2. Open the pull request with a Conventional Commits title: summary, requirement ids, tests, check results. Use
-   the repository's PR template if one exists.
-3. `wf record-pr --url <PR URL>` verifies the repository, the branch and the head commit.
-4. `wf publish` posts the open minor findings and recommendations, as the reviewer wrote them, as one `COMMENT`
-   review. It posts nothing when there are none. It is safe to run again after an error.
-5. Tell the user the PR URL and the publish result.
+1. `wf push` pushes the approved commit to `origin/<branch>` only. The pre-push hook checks every ref again.
+2. Write the pull request description to a file (summary, requirement ids, tests, check results; use the
+   repository's PR template if one exists). `wf open-pr --title "<Conventional Commits title>" --body-file
+   <file>` checks that origin has the approved commit, opens the PR against `main` (or adopts an open one for the
+   branch) and records it. `wf record-pr --url <PR URL>` records a PR that the user opened.
+3. `wf publish` posts the minor findings and recommendations that the final review left open, as frozen at the
+   approval, as one `COMMENT` review. It posts nothing when there are none. It is safe to run again after an
+   error; a done run only reports its result.
+4. Tell the user the PR URL and the publish result.
 
 # Output to the user
 
