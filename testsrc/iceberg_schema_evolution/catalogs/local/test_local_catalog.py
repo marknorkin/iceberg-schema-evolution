@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -808,6 +809,50 @@ def test_a_popen_interrupted_after_the_fork_is_still_stopped(no_gateway, monkeyp
     (proc,) = started
     assert proc.returncode == -signal.SIGTERM
     assert getattr(pyspark.java_gateway, "Popen") is InterruptedAfterFork
+
+
+@pytest.mark.parametrize("threads", ["single", "threaded"])
+def test_a_ctrl_c_during_the_fork_does_not_lose_the_child(threads, no_gateway, monkeypatch):
+    """
+    A SIGINT that arrives while the fork call runs: CPython runs the Python handler as the call returns, before Popen
+    stores the pid. With another thread alive, the C-level signal may be taken there, but the handler runs here.
+    """
+    forked = []
+    fork_exec = subprocess._fork_exec
+
+    def fork_exec_then_ctrl_c(*args, **kwargs):
+        pid = fork_exec(*args, **kwargs)
+        forked.append(pid)
+        os.kill(os.getpid(), signal.SIGINT)
+        return pid
+
+    monkeypatch.setattr(subprocess, "_fork_exec", fork_exec_then_ctrl_c)
+    other = threading.Event()
+    if threads == "threaded":
+        threading.Thread(target=other.wait, daemon=True).start()
+    try:
+        with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+            getattr(pyspark.java_gateway, "Popen")(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.PIPE,
+                preexec_fn=lambda: None,  # as launch_gateway: Popen forks (fork_exec), never posix_spawn
+            )
+        (pid,) = forked
+        assert not _alive(pid), "the child of the interrupted fork was left running"
+    finally:
+        other.set()
+        for pid in forked:
+            if _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)  # still running, not a zombie of ours
+    except (ProcessLookupError, ChildProcessError):  # gone, or (pid reused) not ours
+        return False
 
 
 def test_a_popen_interrupted_before_the_fork_is_skipped(no_gateway, monkeypatch):

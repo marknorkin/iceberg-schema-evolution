@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import signal
 import subprocess
 import urllib.parse
 from collections.abc import Generator
@@ -183,9 +184,10 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
     the Popen object only once the launch has succeeded, so the processes it starts are recorded here (launch_gateway
     calls Popen through its module global).
 
-    Each Popen object is recorded before it is constructed: a Ctrl-C can land anywhere in Popen.__init__, which returns
-    only once the child has exec'd, and the object then still holds the child's pid (Popen sets the pid from the fork
-    call's return value). An object interrupted before the fork has no pid and is skipped.
+    A Ctrl-C can land anywhere in Popen.__init__, which returns only once the child has exec'd. Each Popen object is
+    recorded before it is constructed, and SIGINT is held back while it is (_sigint_deferred): one that arrives during
+    the fork would otherwise run its handler before Popen stores the child's pid, losing the child. An object
+    interrupted before the fork has no pid and is skipped.
     """
     launched: list[subprocess.Popen] = []
     # The module's own global (imported from subprocess), not part of its API: hence getattr/setattr.
@@ -194,7 +196,8 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
     class _RecordedPopen(popen):
         def __init__(self, *args, **kwargs):
             launched.append(self)
-            super().__init__(*args, **kwargs)
+            with _sigint_deferred():
+                super().__init__(*args, **kwargs)
 
     setattr(pyspark.java_gateway, "Popen", _RecordedPopen)
     try:
@@ -215,6 +218,28 @@ def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
         raise
     finally:
         setattr(pyspark.java_gateway, "Popen", popen)
+
+
+@contextmanager
+def _sigint_deferred() -> Generator[None, None, None]:
+    """
+    Holds back SIGINT's handler (KeyboardInterrupt) until the block has finished, then delivers the signal to whatever
+    handled it before. Python runs signal handlers in the main thread whichever thread the signal reached, so this
+    holds with other threads alive. Signal masks and the child's signal state are untouched. Only the main thread can
+    set a handler: elsewhere the block runs without it (and the main thread gets any Ctrl-C there).
+    """
+    received = []
+    try:
+        previous = signal.signal(signal.SIGINT, lambda signum, _frame: received.append(signum))
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if received:
+            signal.raise_signal(signal.SIGINT)
 
 
 def _stop_gateway_process(proc: subprocess.Popen) -> None:
