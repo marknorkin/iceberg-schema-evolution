@@ -159,3 +159,93 @@ def test_print_table_diff_format_version_upgrade_and_downgrade(console):
     assert "Format Version Upgrade v1 -> v2" in output
     assert "--allow-format-upgrade" in output
     assert "Format Version v2 -> v1: no downgrades" in output
+
+
+MARKUP = "[red]x[/red]"
+
+
+def test_print_visual_diff_table_shows_markup_in_data_literally(console):
+    schema_diff = SchemaDiff(
+        columns_to_add=[NestedField(1, f"new_{MARKUP}", IntegerType(), required=False)],
+        columns_to_drop=[f"old_{MARKUP}"],
+        columns_to_alter=[{"column": f"alt_{MARKUP}", "desired": f"type {MARKUP}"}],
+    )
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=schema_diff,
+        properties_to_set={"p": MARKUP, f"k_{MARKUP}": "v"},
+        properties_to_remove=[f"gone_{MARKUP}"],
+    )
+
+    print_visual_diff(console, f"db.{MARKUP}", diff)
+    output = console.export_text()
+
+    for literal in (
+        f"TABLE UPDATE: db.{MARKUP}",
+        f"new_{MARKUP}",
+        f"old_{MARKUP}",
+        f"alt_{MARKUP}",
+        f"type {MARKUP}",
+        f"k_{MARKUP}",
+        f"gone_{MARKUP}",
+    ):
+        assert literal in output
+    assert MARKUP in output.split("Table Properties")[1]  # the property value
+
+
+def test_print_visual_diff_database_shows_markup_in_data_literally(console):
+    diff = DatabaseDiff(
+        has_changes=True, properties_to_set={f"k_{MARKUP}": MARKUP}, properties_to_remove=[f"gone_{MARKUP}"]
+    )
+
+    print_visual_diff(console, f"db_{MARKUP}", diff)
+    output = console.export_text()
+
+    assert f"DATABASE UPDATE: db_{MARKUP}" in output
+    assert f"k_{MARKUP}" in output
+    assert f"SET '{MARKUP}'" in output
+    assert f"gone_{MARKUP}" in output
+
+
+def test_print_visual_diff_value_cannot_forge_a_row(console):
+    """A value cannot close the cell's style and print its own colored text."""
+    forged = "x[/green] [red]REMOVED[/red]"
+    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": forged})
+
+    print_visual_diff(console, "t", diff)
+
+    assert forged in console.export_text()
+
+
+CONTROL = "\x1b[1A\x1b[2K"  # cursor up, erase line
+
+
+def test_print_visual_diff_shows_control_sequences_in_data_instead_of_sending_them(console):
+    schema_diff = SchemaDiff(columns_to_add=[NestedField(1, f"c{CONTROL}", IntegerType(), required=False)])
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=schema_diff,
+        properties_to_set={"note": f"harmless{CONTROL}"},
+        properties_to_remove=[f"gone{CONTROL}"],
+    )
+
+    print_visual_diff(console, f"db.t{CONTROL}", diff)
+    output = console.export_text()
+
+    assert "\x1b" not in output
+    for literal in ("db.t\\x1b[1A\\x1b[2K", "c\\x1b[1A", "harmless\\x1b[1A", "gone\\x1b[1A"):
+        assert literal in output
+
+
+def test_shared_console_leaves_emoji_codes_in_data_as_text():
+    from iceberg_schema_evolution.logging import console as shared_console
+
+    with shared_console.capture() as captured:
+        print_visual_diff(
+            shared_console,
+            "t",
+            TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": ":white_check_mark:"}),
+        )
+
+    assert ":white_check_mark:" in captured.get()
+    assert "✅" not in captured.get()

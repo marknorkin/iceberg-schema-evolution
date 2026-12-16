@@ -1,20 +1,30 @@
+import fcntl
+import json
 import os
-import shutil
-import uuid
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
 from py4j.protocol import Py4JError
 
+from iceberg_schema_evolution import termination
 from iceberg_schema_evolution.catalogs.local.config import (
     CONFIG,
     SPARK_LINES,
+    LocalRunDir,
     UnsupportedSparkError,
+    local_run_dir,
     select_spark_line,
 )
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import DisallowedDDLError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import SQLTemplates
 from iceberg_schema_evolution.catalogs.local.local_catalog import (
+    _forget_previous_local_dirs,
     _get_spark_proxy_config,
     apply_ddl_locally,
     apply_declared_ddl_locally,
@@ -23,6 +33,9 @@ from iceberg_schema_evolution.catalogs.local.local_catalog import (
     load_local_catalog,
 )
 from iceberg_schema_evolution.jars import JarError
+
+# Mocked sessions never touch it.
+RUN_DIR = LocalRunDir(Path("/nonexistent/iceberg-schema-evolution-test"))
 
 
 def test_end_to_end_ddl_flow(spark_session, source_ice_catalog, source_test_catalog_name, unique_db_name):
@@ -45,14 +58,11 @@ def test_end_to_end_ddl_flow(spark_session, source_ice_catalog, source_test_cata
 def test_load_local_catalog_uses_only_driver_arguments():
     # The real URI, not a patched catalog: SQLAlchemy warns (an error under pytest's filterwarnings) about any query
     # argument its pysqlite driver would silently ignore.
-    run_id = f"test-{uuid.uuid4().hex}"
-    try:
-        catalog = load_local_catalog("local_uri_check", run_id)
+    with local_run_dir() as run_dir:
+        catalog = load_local_catalog("local_uri_check", run_dir)
         assert catalog.engine.url.query == {"timeout": "30"}
         assert catalog.list_namespaces() == []
-    finally:
-        shutil.rmtree(f"/tmp/iceberg_db/{run_id}", ignore_errors=True)
-        shutil.rmtree(f"/tmp/iceberg_warehouse/{run_id}", ignore_errors=True)
+        assert Path(catalog.engine.url.database) == run_dir.sqlite_db
 
 
 def test_no_proxy_environment():
@@ -166,7 +176,7 @@ def test_create_spark_session_binds_driver_to_loopback():
         mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
     ):
         spark_cls.builder = builder
-        create_spark_session("cat", "run", spark_config_overrides={"spark.driver.host": "override-host"})
+        create_spark_session("cat", RUN_DIR, spark_config_overrides={"spark.driver.host": "override-host"})
 
     applied = {c.args[0]: c.args[1] for c in builder.config.call_args_list}
     assert applied["spark.driver.bindAddress"] == "127.0.0.1"
@@ -183,7 +193,7 @@ def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
         mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
     ):
         spark_cls.builder = builder
-        create_spark_session("cat", "run")
+        create_spark_session("cat", RUN_DIR)
     return {c.args[0]: c.args[1] for c in builder.config.call_args_list}
 
 
@@ -215,7 +225,7 @@ def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
     applied = _applied_spark_conf({CONFIG.spark.JARS_DIR_ENV: str(tmp_path)})
 
     assert "spark.jars.packages" not in applied
-    assert os.path.isabs(applied["spark.jars.ivy"])
+    assert applied["spark.jars.ivy"] == str(RUN_DIR.ivy_dir)
     expected = [str((tmp_path / j.file_name).resolve()) for j in select_spark_line().jars]
     assert applied["spark.jars"].split(",") == expected
 
@@ -234,10 +244,45 @@ def test_create_spark_session_turns_off_variable_substitution_even_against_overr
         mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
     ):
         spark_cls.builder = builder
-        create_spark_session("cat", "run", spark_config_overrides={"spark.sql.variable.substitute": "true"})
+        create_spark_session("cat", RUN_DIR, spark_config_overrides={"spark.sql.variable.substitute": "true"})
 
     applied = {c.args[0]: c.args[1] for c in builder.config.call_args_list}
     assert applied["spark.sql.variable.substitute"] == "false"
+
+
+def _applied_with_overrides(overrides: dict[str, str]) -> dict[str, str]:
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR, spark_config_overrides=overrides)
+    return {c.args[0]: c.args[1] for c in builder.config.call_args_list}
+
+
+def test_create_spark_session_keeps_all_local_state_in_the_run_dir():
+    applied = _applied_spark_conf({})
+
+    assert applied["spark.sql.catalog.cat.uri"] == RUN_DIR.spark_uri
+    assert RUN_DIR.spark_uri.startswith(f"jdbc:sqlite:{RUN_DIR.sqlite_db}?")
+    assert applied["spark.sql.catalog.cat.warehouse"] == str(RUN_DIR.warehouse)
+    assert applied["spark.local.dir"] == str(RUN_DIR.spark_local_dir)
+    for key in ("spark.sql.catalog.cat.warehouse", "spark.local.dir"):
+        assert Path(applied[key]).is_relative_to(RUN_DIR.root)
+
+
+def test_create_spark_session_disables_the_ui_unless_overridden():
+    assert _applied_spark_conf({})["spark.ui.enabled"] == "false"
+    # A user who wants the UI (e.g. to debug a slow run) can still turn it on.
+    assert _applied_with_overrides({"spark.ui.enabled": "true"})["spark.ui.enabled"] == "true"
+
+
+def test_local_spark_session_runs_without_a_ui(spark_session):
+    assert spark_session.conf.get("spark.ui.enabled") == "false"
+    assert spark_session.sparkContext.uiWebUrl is None
 
 
 def test_local_spark_session_keeps_variable_references_literal(spark_session, source_test_catalog_name, unique_db_name):
@@ -478,10 +523,153 @@ def test_create_spark_session_starts_the_jvm_without_credential_env(launch_fails
         spark_cls.builder = builder
         if launch_fails:
             with pytest.raises(RuntimeError):
-                create_spark_session("cat", "run")
+                create_spark_session("cat", RUN_DIR)
         else:
-            assert create_spark_session("cat", "run") is mock.sentinel.session
+            assert create_spark_session("cat", RUN_DIR) is mock.sentinel.session
         after = dict(os.environ)
 
     assert seen_at_launch == {"PATH": "/bin", "JAVA_HOME": "/opt/java"}
     assert after == env
+
+
+_TWO_SESSIONS_SCRIPT = """
+import json, sys
+from pathlib import Path
+from iceberg_schema_evolution.catalogs.local.config import LocalRunDir
+from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
+
+base, result = Path(sys.argv[1]), []
+for name in ("first", "second"):
+    run_dir = LocalRunDir(base / name)
+    run_dir.root.mkdir(mode=0o700)
+    with create_spark_session("cat", run_dir, {"spark.sql.catalog.cat.uri": f"jdbc:sqlite:{base / name}.db"}) as spark:
+        utils = getattr(getattr(spark._jvm.org.apache.spark.util, "Utils$"), "MODULE$")
+        dirs = list(utils.getOrCreateLocalRootDirs(spark.sparkContext._jsc.sc().conf()))
+        result.append({"dirs": dirs, "ui": spark.conf.get("spark.ui.enabled"), "url": spark.sparkContext.uiWebUrl})
+print("RESULT " + json.dumps(result))
+"""
+
+
+def test_a_later_session_in_the_same_jvm_uses_its_own_run_dir(tmp_path):
+    """
+    Spark caches spark.local.dir per JVM: each session must use the dir of its own run, not the first one's (which
+    that run has removed). A separate process, as this worker's JVM already has an active session.
+    """
+    # Same lock as conftest's session helper: two cold Ivy resolutions at once corrupt each other.
+    with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        proc = subprocess.run(
+            [sys.executable, "-c", _TWO_SESSIONS_SCRIPT, str(tmp_path)], capture_output=True, text=True, timeout=300
+        )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    (line,) = [x for x in proc.stdout.splitlines() if x.startswith("RESULT ")]
+    first, second = json.loads(line.removeprefix("RESULT "))
+
+    assert [Path(d).parent for d in first["dirs"]] == [tmp_path / "first" / "spark-local"]
+    assert [Path(d).parent for d in second["dirs"]] == [tmp_path / "second" / "spark-local"]
+    assert first["ui"] == second["ui"] == "false"
+    assert first["url"] is None and second["url"] is None
+
+
+def test_forget_previous_local_dirs_only_without_an_active_context(monkeypatch):
+    jvm = mock.MagicMock()
+    module = "iceberg_schema_evolution.catalogs.local.local_catalog.SparkContext"
+    clear = getattr(getattr(jvm.org.apache.spark.util, "Utils$"), "MODULE$").clearLocalRootDirs
+
+    monkeypatch.setattr(f"{module}._jvm", None)
+    _forget_previous_local_dirs()  # no JVM yet: nothing to do
+
+    monkeypatch.setattr(f"{module}._jvm", jvm)
+    monkeypatch.setattr(f"{module}._active_spark_context", mock.sentinel.active)
+    _forget_previous_local_dirs()
+    clear.assert_not_called()  # getOrCreate will return the active session, whose dirs are its own
+
+    monkeypatch.setattr(f"{module}._active_spark_context", None)
+    _forget_previous_local_dirs()
+    clear.assert_called_once_with()
+
+
+def test_create_spark_session_finishes_the_launch_then_stops_on_sigterm():
+    """A SIGTERM during getOrCreate is acted on after it: the session that was started is stopped, then SystemExit."""
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    session = mock.MagicMock()
+
+    def launch():
+        signal.raise_signal(signal.SIGTERM)  # arrives mid-launch
+        return session  # the launch still completes
+
+    builder.getOrCreate.side_effect = launch
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+        termination.sigterm_unwinds(),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR)
+
+    assert exit_info.value.code == 143
+    session.stop.assert_called_once_with()
+
+
+_SIGTERM_DURING_LAUNCH_SCRIPT = """
+import os, signal, sys
+from pathlib import Path
+import pyspark.java_gateway
+from iceberg_schema_evolution import termination
+from iceberg_schema_evolution.catalogs.local.config import LocalRunDir
+from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
+
+popen = pyspark.java_gateway.Popen
+
+class SignalledRightAfterSpawn(popen):
+    # SIGTERM lands just as the gateway JVM has been spawned: the window in which an unwinding launch orphans it.
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        print(f"SPAWNED {self.pid}", flush=True)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+pyspark.java_gateway.Popen = SignalledRightAfterSpawn
+run_dir = LocalRunDir(Path(sys.argv[1]))
+with termination.sigterm_unwinds():
+    create_spark_session("cat", run_dir, {"spark.sql.catalog.cat.uri": f"jdbc:sqlite:{run_dir.root}/c.db"})
+print("NOT TERMINATED", flush=True)
+"""
+
+
+def _processes_mentioning(text: str) -> list[str]:
+    ps = subprocess.run(["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+    return [line for line in ps.stdout.splitlines() if text in line]
+
+
+def test_sigterm_during_the_gateway_launch_leaves_no_jvm_behind(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    # Files, not pipes: an orphaned JVM inherits them and would hold a pipe open, hanging the test instead of failing.
+    with (
+        open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock,
+        open(out, "w") as stdout,
+        open(err, "w") as stderr,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        returncode = subprocess.run(
+            [sys.executable, "-c", _SIGTERM_DURING_LAUNCH_SCRIPT, str(run_dir)],
+            stdout=stdout,
+            stderr=stderr,
+            timeout=300,
+        ).returncode
+    assert "SPAWNED" in out.read_text(), err.read_text()[-4000:]
+    assert "NOT TERMINATED" not in out.read_text()
+    assert returncode == 143, err.read_text()[-4000:]
+
+    # The JVM's command line carries the run dir (spark.local.dir): none may outlive the CLI. A JVM whose launch was
+    # finished exits within seconds of its parent; an orphaned one never does.
+    deadline = time.monotonic() + 30
+    while (left := _processes_mentioning(str(run_dir))) and time.monotonic() < deadline:
+        time.sleep(1)
+    for line in left:  # don't leak a JVM from a failed test
+        os.kill(int(line.split()[0]), signal.SIGKILL)
+    assert left == []

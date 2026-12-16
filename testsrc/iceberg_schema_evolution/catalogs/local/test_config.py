@@ -1,4 +1,8 @@
+import os
+import shutil
+import stat
 import sys
+import tempfile
 import tomllib
 import types
 from importlib import metadata
@@ -13,6 +17,7 @@ from iceberg_schema_evolution.catalogs.local.config import (
     UnsupportedSparkError,
     find_spark_line,
     installed_pyspark_version,
+    local_run_dir,
     select_spark_line,
 )
 
@@ -95,3 +100,49 @@ def test_installed_pyspark_version_falls_back_to_the_module(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "pyspark", None)  # import pyspark -> ImportError
     assert installed_pyspark_version() is None
+
+
+def test_local_run_dir_is_private_unique_and_removed():
+    with local_run_dir() as first, local_run_dir() as second:
+        assert first.root != second.root
+        for run_dir in (first, second):
+            assert run_dir.root.parent == Path(tempfile.gettempdir())
+            assert run_dir.root.name.startswith(config.RUN_DIR_PREFIX)
+            mode = run_dir.root.stat()
+            assert stat.S_IMODE(mode.st_mode) == 0o700
+            assert mode.st_uid == os.getuid()
+            assert run_dir.warehouse.is_dir()
+            for path in (run_dir.sqlite_db, run_dir.spark_local_dir, run_dir.ivy_dir):
+                assert path.parent == run_dir.root
+        (first.warehouse / "db" / "table").mkdir(parents=True)
+        first.sqlite_db.write_bytes(b"state")
+
+    assert not first.root.exists()
+    assert not second.root.exists()
+
+
+def test_local_run_dir_is_removed_when_the_run_fails():
+    with pytest.raises(RuntimeError, match="boom"), local_run_dir() as run_dir:
+        run_dir.sqlite_db.write_bytes(b"state")
+        raise RuntimeError("boom")
+
+    assert not run_dir.root.exists()
+
+
+def test_local_run_dir_cleanup_failure_is_a_warning_not_an_error(monkeypatch, caplog):
+    def fail(path):
+        raise PermissionError(f"denied: {path}")
+
+    monkeypatch.setattr(config.shutil, "rmtree", fail)
+    with local_run_dir() as run_dir:
+        pass
+    monkeypatch.undo()
+
+    assert "Could not remove the local run directory" in caplog.text
+    shutil.rmtree(run_dir.root)
+
+
+def test_local_run_dir_uris_point_at_the_run_db():
+    with local_run_dir() as run_dir:
+        assert run_dir.pyiceberg_uri == f"sqlite:///{run_dir.sqlite_db}?timeout=30"
+        assert run_dir.spark_uri.startswith(f"jdbc:sqlite:{run_dir.sqlite_db}?")

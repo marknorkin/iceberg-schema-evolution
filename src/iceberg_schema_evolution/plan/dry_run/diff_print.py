@@ -2,6 +2,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from iceberg_schema_evolution.display import as_markup_text
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 
@@ -9,13 +10,17 @@ from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 def print_visual_diff(console: Console, resource_name: str, diff):
     """
     Dispatcher: Routes the visualizer to the correct logic based on diff type.
+
+    Every name and value shown comes from the schema files or the target catalog, so each one goes through _data
+    (control characters made visible, Rich markup escaped): reviewers approve this output, and a value such as
+    "[green]..." or an ANSI escape sequence must not restyle or forge it.
     """
     if isinstance(diff, TableDiff):
         _print_table_diff(console, resource_name, diff)
     elif isinstance(diff, DatabaseDiff):
         _print_database_diff(console, resource_name, diff)
     else:
-        console.print(f"[bold red]Unknown diff type for {resource_name}[/bold red]")
+        console.print(f"[bold red]Unknown diff type for {_data(resource_name)}[/bold red]")
 
 
 def _print_database_diff(console: Console, db_name: str, diff: DatabaseDiff):
@@ -23,7 +28,7 @@ def _print_database_diff(console: Console, db_name: str, diff: DatabaseDiff):
     Renders changes to a Namespace (Database).
     """
     # 1. Header
-    console.print(Panel(f"[bold cyan]DATABASE UPDATE:[/bold cyan] {db_name}", expand=False))
+    console.print(Panel(f"[bold cyan]DATABASE UPDATE:[/bold cyan] {_data(db_name)}", expand=False))
 
     # 2. Properties Table
     if diff.properties_to_set or diff.properties_to_remove:
@@ -33,11 +38,11 @@ def _print_database_diff(console: Console, db_name: str, diff: DatabaseDiff):
 
         # A. Removed Properties
         for prop in diff.properties_to_remove:
-            table.add_row(prop, "[red]REMOVED[/red]")
+            table.add_row(_data(prop), "[red]REMOVED[/red]")
 
         # B. Set/Updated Properties
         for prop, val in diff.properties_to_set.items():
-            table.add_row(prop, f"[green]SET[/green] '{val}'")
+            table.add_row(_data(prop), f"[green]SET[/green] '{_data(val)}'")
 
         console.print(table)
 
@@ -48,11 +53,11 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
     """
     Renders changes to a Table (Schema, Partitioning, Properties).
     """
-    console.print(Panel(f"[bold cyan]TABLE UPDATE:[/bold cyan] {table_name}", expand=False))
+    console.print(Panel(f"[bold cyan]TABLE UPDATE:[/bold cyan] {_data(table_name)}", expand=False))
 
     # 0. Format version
     if diff.format_version_changed:
-        change = f"v{diff.current_format_version} -> v{diff.desired_format_version}"
+        change = _data(f"v{diff.current_format_version} -> v{diff.desired_format_version}")
         if diff.is_format_downgrade:
             console.print(f"[bold red]✗ Format Version {change}: no downgrades (apply fails)[/bold red]")
         else:
@@ -70,11 +75,11 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
 
         # Add
         for col in diff.schema_diff.columns_to_add:
-            schema_table.add_row(col.name, "[green]ADD[/green]", str(col.field_type))
+            schema_table.add_row(_data(col.name), "[green]ADD[/green]", _data(col.field_type))
 
         # Drop
         for col in diff.schema_diff.columns_to_drop:
-            schema_table.add_row(col, "[red]DROP[/red]", "-")
+            schema_table.add_row(_data(col), "[red]DROP[/red]", "-")
 
         # Alter
         for alter in diff.schema_diff.columns_to_alter:
@@ -87,7 +92,7 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
             if "doc" in alter:
                 details.append("Doc updated")
 
-            schema_table.add_row(alter["column"], "[yellow]ALTER[/yellow]", ", ".join(details))
+            schema_table.add_row(_data(alter["column"]), "[yellow]ALTER[/yellow]", _data(", ".join(details)))
 
         console.print(schema_table)
 
@@ -109,11 +114,16 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
         prop_table.add_column("Value")
 
         for prop in diff.properties_to_remove:
-            prop_table.add_row(prop, "[red]REMOVED[/red]")
+            prop_table.add_row(_data(prop), "[red]REMOVED[/red]")
 
         for prop, val in diff.properties_to_set.items():
-            prop_table.add_row(prop, f"[green]{val}[/green]")
+            prop_table.add_row(_data(prop), f"[green]{_data(val)}[/green]")
 
         console.print(prop_table)
 
     console.print("")  # Spacing
+
+
+def _data(value) -> str:
+    """A data value as literal, single-line text inside Rich markup."""
+    return as_markup_text(value)

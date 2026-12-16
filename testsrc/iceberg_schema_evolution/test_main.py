@@ -1,4 +1,5 @@
 import io
+import signal
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,8 +11,14 @@ from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
-from iceberg_schema_evolution.main import _execute_plans, run_schema_evolution_pipeline
-from iceberg_schema_evolution.plan.models import PlanAction
+from iceberg_schema_evolution.main import (
+    _execute_plans,
+    _report_changes,
+    main,
+    run_schema_evolution_pipeline,
+)
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
 
@@ -392,3 +399,189 @@ def test_pipeline_sql_database_reserved_dbproperty_fails_before_spark(pipeline_a
     ):
         run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
     spark.assert_not_called()
+
+
+def _run_dirs_seen_by(spark_factory):
+    return [c.args[1] for c in spark_factory.call_args_list]
+
+
+# KeyboardInterrupt and SystemExit (SIGTERM, see _sigterm_unwinds) are BaseExceptions that main() does not catch: the
+# cleanup must not depend on an `except Exception`.
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_pipeline_removes_the_run_dir_when_it_fails(pipeline_args, console, unique_db_name, error):
+    write_valid_yaml_configs(Path(pipeline_args.schemas_dir), unique_db_name, "t")
+    seen_while_running = []
+
+    def fail(*_):
+        run_dir = _run_dirs_seen_by(spark)[0]
+        seen_while_running.append(run_dir.root.is_dir())
+        raise error("materialization failed")
+
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main.materialize_local_state", side_effect=fail),
+        pytest.raises(error),
+    ):
+        run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
+
+    (run_dir,) = _run_dirs_seen_by(spark)
+    assert seen_while_running == [True]
+    assert not run_dir.root.exists()
+    # The session is stopped (context exit) before its directory is removed.
+    spark.return_value.__exit__.assert_called_once()
+
+
+def test_pipeline_removes_the_run_dir_after_success(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    write_valid_yaml_configs(Path(pipeline_args.schemas_dir), unique_db_name, "t")
+    pipeline_args.mode = "dry-run"
+    mock_spark_ctx = MagicMock()
+    mock_spark_ctx.__enter__.return_value = isolated_spark_session
+    with (
+        patch("iceberg_schema_evolution.main._init_target_catalog", return_value=isolated_target_catalog),
+        patch("iceberg_schema_evolution.main.load_local_catalog", return_value=isolated_source_catalog) as local,
+        patch("iceberg_schema_evolution.main.create_spark_session", return_value=mock_spark_ctx) as spark,
+    ):
+        run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
+
+    (run_dir,) = _run_dirs_seen_by(spark)
+    assert local.call_args.args[1] == run_dir
+    assert not run_dir.root.exists()
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "apply"])
+def test_main_prints_the_error_literally(pipeline_args, monkeypatch, capsys, mode):
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.mode = mode
+    pipeline_args.log_level = "INFO"
+    message = "bad value '[green]✅ Done![/green]\x1b[1A\x1b[2K'\n statement"
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=ValueError(message)),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
+
+    assert exit_info.value.code == 1
+    text = out.export_text()
+    # Markup as text, the escape sequence shown instead of moving the cursor, the line break kept.
+    assert "Error: bad value '[green]✅ Done![/green]\\x1b[1A\\x1b[2K'\n statement" in text
+    assert "\x1b" not in text
+    stderr = capsys.readouterr().err
+    assert "\x1b" not in stderr
+    if mode == "apply":  # the traceback too
+        assert "ValueError: bad value '[green]✅ Done![/green]\\x1b[1A\\x1b[2K'\n statement" in stderr
+
+
+def test_report_changes_prints_a_dropped_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    plan = MagicMock(action=PlanAction.DROP)
+    plan.identifier.fully_qualified_name = "db.[bold green]t[/bold green]"
+
+    _report_changes(out, [plan])
+
+    assert "DROP DETECTED: db.[bold green]t[/bold green]" in out.export_text()
+
+
+IDENT_WITH_MARKUP = "[bold green]t[/bold green]\x1b[2K"
+IDENT_SHOWN = "[bold green]t[/bold green]\\x1b[2K"
+
+
+def _plan(action, object_type, db="db", table=None):
+    return EvolutionPlan(
+        identifier=IcebergIdentifier(catalog=None, db=db, table=table, type=object_type),
+        action=action,
+    )
+
+
+def test_execute_plans_prints_the_applied_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    catalog = MagicMock()
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.TABLE, table=IDENT_WITH_MARKUP)
+
+    _execute_plans(out, catalog, [plan], allow_drops=True)
+
+    text = out.export_text()
+    assert f"Applying DROP on db.{IDENT_SHOWN}... DONE" in text
+    assert "\x1b" not in text
+    catalog.drop_table.assert_called_once_with(f"db.{IDENT_WITH_MARKUP}")
+
+
+def test_recursive_namespace_drop_prints_the_database_name_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.list_tables.return_value = [("x", "t1")]
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE, db=IDENT_WITH_MARKUP)
+
+    _execute_plans(out, catalog, [plan], allow_drops=True)
+
+    text = out.export_text()
+    assert f"Recursively dropping 1 tables in {IDENT_SHOWN}..." in text
+    assert "\x1b" not in text
+    catalog.drop_namespace.assert_called_once_with(IDENT_WITH_MARKUP)
+
+
+def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monkeypatch):
+    """SIGTERM during a py4j call: SystemExit breaks the gateway connection, and stopping the session then raises a Py4J
+    error that replaces it. The run was terminated, not failed: exit 143, no misleading CRITICAL FAILURE."""
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.log_level = "INFO"
+
+    def terminated_mid_call(*_):
+        with pytest.raises(SystemExit):
+            signal.raise_signal(signal.SIGTERM)
+        raise RuntimeError("org.apache.spark.sql.classic.SparkSession does not exist in the JVM")
+
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=terminated_mid_call),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
+
+    assert exit_info.value.code == 143
+    text = out.export_text()
+    assert "Terminated by SIGTERM." in text
+    assert "CRITICAL FAILURE" not in text
+    assert "does not exist in the JVM" not in text
+
+
+def _run_main(pipeline_args, monkeypatch, pipeline) -> tuple[int, str]:
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.log_level = "INFO"
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=pipeline),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
+    return exit_info.value.code, out.export_text()
+
+
+def test_main_reports_a_termination_whose_exit_propagates(pipeline_args, monkeypatch):
+    """SIGTERM in plain Python code (or held back during the Spark launch): its own SystemExit(143) reaches main()."""
+
+    def terminated(_args, console, _allow_drops):
+        console.print("✨ Target Catalog is already in sync.")
+        signal.raise_signal(signal.SIGTERM)
+
+    code, text = _run_main(pipeline_args, monkeypatch, terminated)
+
+    assert code == 143
+    assert text.rstrip().endswith("Terminated by SIGTERM.")
+    assert "Completed Successfully" not in text
+
+
+def test_main_says_nothing_about_termination_after_a_normal_run(pipeline_args, monkeypatch):
+    code, text = _run_main(pipeline_args, monkeypatch, lambda *_: None)
+
+    assert code == 0
+    assert "Completed Successfully" in text
+    assert "Terminated" not in text
