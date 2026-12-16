@@ -1832,6 +1832,37 @@ def _run_tips(
     return tips
 
 
+def _is_ancestor(main: Path, sha: str, ref: str) -> bool:
+    return (
+        subprocess.run(["git", "-C", str(main), "merge-base", "--is-ancestor", sha, ref], check=False).returncode == 0
+    )
+
+
+def _carried_message(records: dict[str, tuple[dict | None, set[str]]], carried: list[str], base: list[str]) -> str:
+    """Why an update that carries other runs' work is refused, with a recovery step for a finished run."""
+    described = []
+    hints = []
+    for name in carried:
+        if name.startswith("!"):
+            described.append(f"broken branch index entry {name[1:]}")
+            continue
+        described.append(f"run {name}")
+        state = records.get(name, (None, set()))[0]
+        if state and state["phase"] in ("published", "done") and state["approval"]:
+            onto = base[0].removeprefix("refs/remotes/") if base else f"origin/{BASE_BRANCH}"
+            hints.append(
+                f"run {name} is {state['phase']}: if its branch was squash-merged or rebased into {onto} and then "
+                f"deleted, its commits are no longer in trusted history. Replay only your own commits onto the "
+                f"updated base: `git fetch origin && git rebase --onto {onto} {state['approval']['sha'][:12]} "
+                "<your branch>`"
+            )
+    message = (
+        f"would publish commits from {', '.join(described)} that are outside trusted history (origin/"
+        f"{BASE_BRANCH} and the published run branches) and not covered by a run's current approval"
+    )
+    return message + ("; " + "; ".join(hints) if hints else "")
+
+
 def _new_commits(main: Path, tips: set[str], excludes: list[str]) -> set[str]:
     if not tips:
         return set()
@@ -1859,6 +1890,8 @@ def push_problems(
        `can_publish` must pass for the commit. A run that only contains an approved commit of another run (it
        merged it) does not own that commit.
     """
+    if not any(_is_commit_sha(update[1]) for update in updates):
+        return []  # deletions only: nothing is published
     index = managed_branches(main)
     state_names = {path.name.removesuffix(".state.json") for path in (main / RECORD_DIR).glob("*.state.json")}
     records = _run_records(main, {name for names in index.values() for name in names} | state_names)
@@ -1879,17 +1912,9 @@ def push_problems(
         if approval and not can_publish(Run(main, name), state, approval["sha"]):
             current.add(approval["sha"])
     reviewed = sorted(current & _local_commits(main, current))
-    unreviewed = {name: _new_commits(main, shas, trusted + reviewed) for name, shas in tips.items()}
-    unreviewed = {name: commits for name, commits in unreviewed.items() if commits}
-    on_base = {
-        sha
-        for sha in _local_commits(main, {sha for shas in approved.values() for sha in shas})
-        if base
-        and subprocess.run(
-            ["git", "-C", str(main), "merge-base", "--is-ancestor", sha, base[0]], check=False
-        ).returncode
-        == 0
-    }
+    excludes = trusted + reviewed
+    all_work: set[str] | None = None  # every run's work outside trusted and reviewed history, computed once if needed
+    run_work: dict[str, set[str]] = {}  # per run, computed only to name the runs of a refused update
     problems = []
     for local_ref, sha, remote_ref, remote_sha in updates:
         if not _is_commit_sha(sha):
@@ -1899,22 +1924,24 @@ def push_problems(
             local = _branch_name(git_or_none(cwd, "symbolic-ref", "--quiet", "HEAD") or "HEAD")
         label = f"{local_ref} -> {remote_ref}"
         names = index.get(local, set()) | index.get(remote, set())
-        if not names and sha not in on_base:
-            names = {name for name, shas in approved.items() if sha in shas}
+        owners = {name for name, shas in approved.items() if sha in shas}
+        if not names and owners and not (base and _is_ancestor(main, sha, base[0])):
+            names = owners
 
-        others = {name: commits for name, commits in unreviewed.items() if name not in names}
-        if others:
-            already = trusted + ([remote_sha] if _local_commit(main, remote_sha) else [])
-            published = _new_commits(main, {sha}, already)
-            carried = sorted(name for name, commits in others.items() if commits & published)
+        published = _new_commits(main, {sha}, excludes + ([remote_sha] if _local_commit(main, remote_sha) else []))
+        if published:
+            if all_work is None:
+                all_work = _new_commits(main, {tip for shas in tips.values() for tip in shas}, excludes)
+            hit = published & all_work
+            carried = []
+            for name in sorted(tips) if hit else ():
+                if name not in names:
+                    if name not in run_work:
+                        run_work[name] = _new_commits(main, tips[name], excludes)
+                    if run_work[name] & hit:
+                        carried.append(name)
             if carried:
-                described = [
-                    f"broken branch index entry {name[1:]}" if name.startswith("!") else f"run {name}"
-                    for name in carried
-                ]
-                problems.append(
-                    f"{label}: would publish commits that no final review approved, from {', '.join(described)}"
-                )
+                problems.append(f"{label}: {_carried_message(records, carried, base)}")
                 continue
         if not names:
             continue

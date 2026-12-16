@@ -1027,7 +1027,8 @@ def test_pre_push_fails_closed(wf, run, capsys):
     assert wf.cmd_pre_push(run.main, "/x", "only three fields\n") == 1
     assert "policy failed" in capsys.readouterr().err
     run.state_path.write_text("{", encoding="utf-8")
-    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/{BRANCH} {'1' * 40} refs/heads/{BRANCH} {ZERO}\n") == 1
+    tip = _head(_tree(run))
+    assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/{BRANCH} {tip} refs/heads/{BRANCH} {ZERO}\n") == 1
     assert "has no valid record" in capsys.readouterr().err
     base = wf.git(run.main, "rev-parse", "HEAD")
     assert wf.cmd_pre_push(run.main, "/x", f"refs/heads/x {base} refs/heads/x {ZERO}\n") == 0, "other branches"
@@ -1293,7 +1294,7 @@ def test_head_or_a_literal_sha_cannot_publish_an_unreviewed_tip(wf, plain_main, 
     result = _push(_tree(run), "HEAD:refs/heads/review-copy")
     assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
     result = _push(plain_main, f"{sha}:refs/heads/copy-2")
-    assert result.returncode != 0 and "no final review approved, from run gh-1-summary" in result.stderr
+    assert result.returncode != 0 and "commits from run gh-1-summary that are outside trusted history" in result.stderr
     assert _push(plain_main, "unrelated", f"{sha}:refs/heads/copy-3").returncode != 0
     assert _push(_tree(run), f"HEAD:refs/heads/{BRANCH}").returncode != 0, "not approved yet"
     for ref in ("review-copy", "copy-2", "copy-3", "unrelated", BRANCH):
@@ -1336,7 +1337,7 @@ def test_no_history_shape_carries_unreviewed_run_commits_out(wf, two_runs, tmp_p
         for refspecs in ((name,), (name, "independent"), ("independent", name), (f"HEAD:refs/heads/{name}",)):
             result = _push(path, *refspecs)
             assert result.returncode != 0, (name, refspecs)
-            assert "no final review approved, from run gh-2-other" in result.stderr, result.stderr
+            assert "commits from run gh-2-other that are outside trusted history" in result.stderr, result.stderr
         literal = _head(path)
         assert _push(main, f"{literal}:refs/heads/elsewhere").returncode != 0, name
     assert _remote_refs(main) == before, "a refused push changes no remote ref"
@@ -1454,28 +1455,80 @@ def test_an_approved_commit_on_main_is_trusted_history(wf, plain_main, checks):
     ), "a run branch still goes only to its own branch"
 
 
-def test_the_pre_push_check_does_not_grow_with_absent_index_entries(wf, two_runs, monkeypatch):
-    approved, _ = two_runs
-    main = approved.main
-    sha = _head(main)
-    update = [("refs/heads/x", sha, "refs/heads/x", ZERO)]
+def _count_subprocesses(wf, monkeypatch):
     calls = []
-    real = wf.git
-    monkeypatch.setattr(wf, "git", lambda cwd, *args: calls.append(args[0]) or real(cwd, *args))
+    real = subprocess.run
+
+    def counting(args, *rest, **kwargs):
+        calls.append(args[3] if args[:3] == ["git", "-C", args[2]] else args[0])
+        return real(args, *rest, **kwargs)
+
+    monkeypatch.setattr(wf.subprocess, "run", counting)
+    return calls
+
+
+def test_the_pre_push_check_does_not_grow_with_absent_entries_or_records(wf, plain_main, checks, monkeypatch):
+    main = plain_main
+    names = [f"gh-{number}-run" for number in range(1, 4)]
+    _approve(wf, _make_run(wf, main, names[0]), checks)
+    update = [("refs/heads/x", _head(main), "refs/heads/x", ZERO)]
+    calls = _count_subprocesses(wf, monkeypatch)
 
     def count():
         calls.clear()
         assert wf.push_problems(main, "", update) == []
         return len(calls)
 
-    small = count()
+    one = count()
+    assert wf.push_problems(main, "", [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == []
+    for name in names[1:]:
+        monkeypatch.undo()
+        _approve(wf, _make_run(wf, main, name), checks)
+    calls = _count_subprocesses(wf, monkeypatch)
+    assert count() == one, "completed records with distinct approved commits add no git processes"
     branches = main / "code-review" / ".branches"
     for number in range(50):
         branch = f"feat/gone-{number}"
         (branches / branch.replace("/", "--")).write_text(
             json.dumps({"branch": branch, "work_name": f"gone-{number}"}) + "\n", encoding="utf-8"
         )
-    assert count() == small
+    assert count() == one, "absent branches add no git processes"
+    calls.clear()
+    assert wf.push_problems(main, "", [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == []
+    assert calls == [], "a deletion-only push reads nothing"
+
+
+def test_a_squash_merged_run_gives_a_recovery_step_to_a_dependent_branch(wf, main, checks, tmp_path):
+    run = _make_run(wf, main)
+    sha = _approve(wf, run, checks)
+    _git(main, "push", "-q", "--no-verify", "origin", f"{sha}:refs/heads/{BRANCH}")  # what `wf push` does
+    _git(main, "fetch", "-q", "origin")
+    github = FakeGitHub(sha)
+    wf.cmd_record_pr(run, "https://github.com/owner/repo/pull/7", github)
+    wf.cmd_publish(run, github)
+    assert wf.cmd_publish(run, github)["phase"] == "done"
+    dependent = _scratch(main, tmp_path, "dependent", sha)
+    dependent_sha = _commit(dependent, "dependent.py")
+    update = [("refs/heads/dependent", dependent_sha, "refs/heads/dependent", ZERO)]
+    assert wf.push_problems(main, "", update) == [], "the published run branch is trusted history"
+
+    other = tmp_path / "other"
+    _git(tmp_path, "clone", "-q", str(tmp_path / "origin.git"), str(other))
+    _git(other, "merge", "-q", "--squash", f"origin/{BRANCH}")
+    _git(other, "commit", "-q", "-m", "feat: summary (#7)")
+    _git(other, "push", "-q", "origin", "main", f":refs/heads/{BRANCH}")
+    _git(main, "fetch", "-q", "--prune", "origin")
+    assert not _git(main, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{BRANCH}", check=False).stdout
+
+    result = _push(dependent, "dependent")
+    assert result.returncode != 0 and not _remote_has(main, "dependent")
+    assert "outside trusted history" in result.stderr and "no final review approved" not in result.stderr
+    assert "run gh-1-summary is done" in result.stderr and "squash-merged" in result.stderr
+    step = f"git rebase --onto origin/main {sha[:12]} <your branch>"
+    assert step in result.stderr, result.stderr
+    _git(dependent, "rebase", "-q", "--onto", "origin/main", sha[:12], "dependent")
+    assert _push(dependent, "dependent").returncode == 0, "the replayed dependent change passes"
+    assert run.load()["approval"]["sha"] == sha, "the approval checks are unchanged"
 
 
 def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):
