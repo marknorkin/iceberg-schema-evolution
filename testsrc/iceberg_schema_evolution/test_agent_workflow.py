@@ -1470,6 +1470,7 @@ def _count_subprocesses(wf, monkeypatch):
 def test_the_pre_push_check_does_not_grow_with_absent_entries_or_records(wf, plain_main, checks, monkeypatch):
     main = plain_main
     isolation = (os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"])
+    original_run = wf.subprocess.run  # saved before any patch: `subprocess` and `wf.subprocess` are one module
     names = [f"gh-{number}-run" for number in range(1, 4)]
     _approve(wf, _make_run(wf, main, names[0]), checks)
     update = [("refs/heads/x", _head(main), "refs/heads/x", ZERO)]
@@ -1481,6 +1482,8 @@ def test_the_pre_push_check_does_not_grow_with_absent_entries_or_records(wf, pla
 
     with monkeypatch.context() as probe:  # counts only here; the fixture's git isolation stays in force
         one = count(_count_subprocesses(wf, probe))
+        assert wf.subprocess.run is not original_run, "the counter is active inside the scope"
+    assert wf.subprocess.run is original_run
     for name in names[1:]:
         _approve(wf, _make_run(wf, main, name), checks)
     assert (os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"]) == isolation
@@ -1495,7 +1498,8 @@ def test_the_pre_push_check_does_not_grow_with_absent_entries_or_records(wf, pla
             )
         assert count(calls) == one, "absent branches add no git processes"
         assert count(calls, [("refs/heads/x", ZERO, "refs/heads/x", ZERO)]) == 0, "a deletion-only push reads nothing"
-    assert wf.subprocess.run is subprocess.run and os.environ["GIT_CONFIG_GLOBAL"] == isolation[0]
+    assert wf.subprocess.run is original_run
+    assert (os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"]) == isolation
 
 
 def test_no_test_undoes_the_fixture_git_isolation():
@@ -1584,6 +1588,39 @@ def test_no_rebase_command_is_offered_when_the_parent_was_rewritten(wf, main, ch
     assert _push(dependent, "dependent").returncode == 0
     _git(main, "fetch", "-q", "origin")
     assert "gh-1-summary.py" not in _remote_files(main, "dependent"), "the removed file does not come back"
+    assert _git(main, "diff", "--name-only", "origin/main", "origin/dependent").stdout.split() == ["another.txt"]
+
+
+def test_no_rebase_command_is_offered_for_a_branch_with_a_merge_commit(wf, main, checks, tmp_path):
+    run = _make_run(wf, main)
+    sha = _approve(wf, run, checks)
+    dependent = _scratch(main, tmp_path, "dependent", "main")
+    first = _commit(dependent, "another.txt", "line 1\n")
+    _git(dependent, "merge", "-q", "--no-ff", "--no-commit", sha)
+    (dependent / "another.txt").write_text("line 1\nuse parent integration\n", encoding="utf-8")
+    _git(dependent, "add", "another.txt")
+    _git(dependent, "commit", "-q", "-m", "merge the summary run")
+    merge = _head(dependent)
+    _complete_and_squash(wf, run, sha, main, tmp_path)
+
+    result = _push(dependent, "dependent")
+    assert result.returncode != 0 and not _remote_has(main, "dependent")
+    assert "merge commit" in result.stderr and "git rebase --onto" not in result.stderr, result.stderr
+    assert "-before-replay" in result.stderr
+
+    _git(main, "branch", "unsafe", merge)  # the command the hook used to print loses the merge edit
+    _git(main, "rebase", "-q", "--onto", "origin/main", sha, "unsafe")
+    assert _git(main, "show", "unsafe:another.txt").stdout == "line 1\n"
+
+    _git(dependent, "branch", "dependent-before-replay", "dependent")  # the replay the message describes
+    _git(dependent, "reset", "-q", "--hard", "origin/main")
+    _git(dependent, "cherry-pick", first)
+    patch = _git(dependent, "diff", f"{merge}^1", merge, "--", "another.txt").stdout
+    subprocess.run(["git", "-C", str(dependent), "apply"], input=patch, text=True, check=True)
+    _git(dependent, "commit", "-q", "-a", "-m", "reapply the merge edit")
+    assert _push(dependent, "dependent").returncode == 0
+    _git(main, "fetch", "-q", "origin")
+    assert _git(main, "show", "origin/dependent:another.txt").stdout == "line 1\nuse parent integration\n"
     assert _git(main, "diff", "--name-only", "origin/main", "origin/dependent").stdout.split() == ["another.txt"]
 
 

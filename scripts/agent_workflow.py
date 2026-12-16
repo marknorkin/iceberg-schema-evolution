@@ -1848,10 +1848,12 @@ def _carried_message(
 ) -> str:
     """Why an update that carries other runs' work is refused, with a recovery step for a finished run.
 
-    An exact `git rebase --onto` command is given only when it is known to replay just the dependent work: one
-    carried run, its approved commit is an ancestor of the pushed commit, and no commit after the approved one is
-    work of that run. Otherwise (a rewritten parent, mixed history, several runs) the developer finds the fork
-    point and checks the diff first, because a wrong upstream replays run commits that review removed.
+    An exact `git rebase --onto` command is given only when it is known to replay just the dependent work: the
+    history after the base has no merge commit (a rebase drops edits made in a merge), one run is carried, its
+    approved commit is an ancestor of the pushed commit, and no commit after the approved one is work of that run.
+    With a merge commit no rebase template is given at all. Otherwise (a rewritten parent, mixed history, several
+    runs) the developer finds the fork point and checks the diff first, because a wrong upstream replays run
+    commits that review removed. Every hint asks to keep the old tip and compare the result before pushing.
     """
     described = []
     hints = []
@@ -1870,20 +1872,32 @@ def _carried_message(
             f"onto {onto}"
         )
         approved = state["approval"]["sha"]
-        exact = (
+        merges = git_or_none(main, "rev-list", "--merges", "--max-count=1", sha, "--not", *base, "--")
+        backup = (
+            " Keep the old tip first (`git branch <your branch>-before-replay <your branch>`), and before you push "
+            f"check that `git diff {onto} <your branch>` shows all of your own changes (compare the files with "
+            "<your branch>-before-replay) and nothing else."
+        )
+        if merges is None or merges:
+            hint += (
+                ". Your branch has a merge commit after the base (or this could not be checked), and a rebase "
+                "drops edits made while resolving a merge, so no command is suggested: replay your own changes "
+                f"onto {onto} by hand (for example cherry-pick your non-merge commits, then reapply the edits from "
+                "each merge commit), and inspect the result." + backup
+            )
+        elif (
             len(carried) == 1
             and _is_ancestor(main, approved, sha)
             and not (_new_commits(main, {sha}, [approved]) & run_work.get(name, set()))
-        )
-        if exact:
-            hint += f": `git fetch origin && git rebase --onto {onto} {approved[:12]} <your branch>`"
+        ):
+            hint += f": `git fetch origin && git rebase --onto {onto} {approved[:12]} <your branch>`." + backup
         else:
             hint += (
                 f". Your branch does not start at the run's approved commit {approved[:12]} (the run was rewritten, "
                 "or the history is mixed), so no command is suggested: find the commit where your own work starts "
                 f"(`git log --oneline {onto}..<your branch>`), check that `git diff <that commit's parent> "
                 f"<your branch>` shows only your change, then run `git rebase --onto {onto} <that commit's parent> "
-                "<your branch>`"
+                "<your branch>`." + backup
             )
         hints.append(hint)
     message = (
