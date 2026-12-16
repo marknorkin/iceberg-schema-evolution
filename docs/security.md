@@ -1,0 +1,164 @@
+# Security model
+
+This page explains what the tool trusts, what it protects against, and how to run it with the least access. It
+describes the current release. To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+
+## How a run works
+
+A run reads the schema files, builds the desired state in a local, throwaway Spark session (an embedded SQLite catalog
+and a local warehouse), and reads the current state of the target catalog through PyIceberg. It then diffs the two.
+`dry-run` prints the plan. `apply` commits it to the target through PyIceberg transactions. No SQL is ever sent to the
+target, and Spark never connects to it. See [architecture.md](architecture.md) for the pipeline.
+
+## Trust boundaries
+
+| Input | Who controls it | How the tool treats it |
+|---|---|---|
+| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
+| CLI arguments and environment | the operator / the CI job definition | Trusted |
+| Target catalog (DB and object store) | the platform team | Trusted for integrity; its names and values are shown as data |
+| Spark jars | Maven Central or your mirror | Verified by sha256 in Docker / jars-dir mode only (below) |
+| Local working directory | the OS user running the tool | Private to that user, removed after the run |
+
+### Schema files are code-like input
+
+The schema files decide what gets created, changed and dropped in the target, and a local Spark JVM processes them on
+the machine that holds the target credentials. Treat a change to them like a code change: review it before it reaches
+a job with credentials.
+
+The tool narrows what a schema file can do:
+
+- **Declarations only.** Each SQL file holds exactly one `CREATE DATABASE`/`CREATE SCHEMA` or `CREATE TABLE`
+  statement, with provider `iceberg` or none. Queries (`AS SELECT`), `LIKE`, `OPTIONS`, `TEMPORARY`, column defaults,
+  function calls other than partition transforms, and `${` (Spark variable syntax) are rejected before Spark runs
+  anything.
+- **YAML is data.** It is parsed with `yaml.safe_load` and validated against a JSON Schema. Values are quoted and
+  escaped when the SQL is generated, and the generated SQL goes through the same checks as a SQL file.
+- **Second check in Spark.** Right before each statement runs, Spark's own parser checks it against an allow-list of
+  what a declaration may contain, and anything it doesn't recognize is rejected. Variable substitution is off in the
+  local session, and `--spark-conf` cannot turn it back on.
+- **Reserved properties.** Properties the catalog or the run owns (such as `location` and `owner`) are rejected in
+  the schema files.
+- **No credentials in the JVM's environment.** The tool's own credential variables are removed from the process
+  environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM starts, so it
+  never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python process.)
+- **Local only.** The Spark driver binds to `127.0.0.1`, and the web UI is off unless you turn it on with
+  `--spark-conf spark.ui.enabled=true`.
+
+These checks are defense in depth, not a sandbox. The Spark JVM runs as the same OS user as the Python process that
+holds the target credentials. Review the schema files anyway.
+
+The approval gates still apply whatever the files say: table and database drops are skipped and column drops fail
+without `--allow-drops`, format-version upgrades fail without `--allow-format-upgrade`, downgrades always fail, and
+`information_schema` is never dropped.
+
+### CLI arguments and environment
+
+Arguments and environment variables are trusted. This includes `--spark-conf` / `SPARK_CONF` (which can change any
+local Spark setting, including where jars come from) and `EXTRA_ARGS`. Set them in the job definition. Never take them
+from pull request content, issue text or any other input an outsider controls.
+
+### Target catalog
+
+The tool trusts the target to report its own state correctly. Names and values read from the target or the schema
+files are printed as data: Rich markup, emoji codes and control characters are shown literally, so a crafted name
+can't restyle the plan or forge lines in it.
+
+### Spark jars (Maven / Ivy)
+
+The local Spark session needs two jars: the Iceberg Spark runtime for the installed pyspark's line, and SQLite JDBC.
+They run inside the local JVM. Their versions and sha256 hashes are pinned in `SPARK_LINES`
+([`catalogs/local/config.py`](../src/iceberg_schema_evolution/catalogs/local/config.py)). Whether the hash is checked
+depends on how the jars arrive:
+
+| Mode | Where the jars come from | sha256 checked |
+|---|---|---|
+| Docker image | fetched with `python -m iceberg_schema_evolution.jars fetch` when the image is built | yes, at build time |
+| `SCHEMA_EVOLUTION_JARS_DIR` | a directory you filled with `jars fetch` or the release's `spark-jars-*.tar.gz` | yes, by `jars fetch`; at run time the tool only checks that the expected files are present |
+| pip / uv install, no jars dir | Spark's Ivy resolution from Maven Central or the repository set with `--spark-conf`, on first use | **no** |
+
+On the pip path, the jars are as trustworthy as the repository Ivy downloads from and the user's Ivy cache
+(`~/.ivy2`). To get verified jars on a pip install, fetch them once with `python -m iceberg_schema_evolution.jars fetch
+--dest DIR` (which checks every hash) and set `SCHEMA_EVOLUTION_JARS_DIR=DIR`. Keep that directory writable only by
+you, because the hashes are not checked again at run time. In the image, the jars directory belongs to root and the
+tool runs as an unprivileged user.
+
+When you build your own image with `--build-context jars=...`, the jars you supply are used as they are. Verify them
+first, for example with `python -m iceberg_schema_evolution.jars list` (`SHA256SUMS` format) and `sha256sum -c`.
+
+### Local working directory
+
+All local state (the SQLite catalog, the local warehouse, Spark's scratch space) lives in one directory per run. It is
+created with `tempfile.mkdtemp` (an unpredictable name under `$TMPDIR`, mode 0700, owned by the user running the tool)
+and removed when the run ends, whether it succeeded, failed, or was stopped with Ctrl-C or SIGTERM. Only a SIGKILL
+leaves it behind (`$TMPDIR/iceberg-schema-evolution-*`), and it can then be deleted.
+
+The Ivy download cache (`~/.ivy2`, pip installs only) is kept between runs on purpose.
+
+## Least privilege
+
+Give each mode only the access it needs. `dry-run` only reads from the target. Use separate credentials for the two
+modes, so the credentials a dry-run job holds can't change anything.
+
+| | `dry-run` | `apply` |
+|---|---|---|
+| Catalog DB | `SELECT` on the PyIceberg catalog tables (`iceberg_tables`, `iceberg_namespace_properties`) | `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the same tables |
+| Object store | read objects under the warehouse | read and write objects under the warehouse |
+
+Notes:
+
+- The catalog tables must already exist for a read-only role. If they are missing, PyIceberg tries to create them,
+  which needs `CREATE` on the schema. Grant that only for a first `apply` against an empty catalog DB.
+- Drops remove catalog entries only. The tool never deletes table data or metadata files, so it needs no delete
+  permission on the object store. One exception: PyIceberg removes old metadata files after a commit if a table sets
+  `write.metadata.delete-after-commit.enabled=true`.
+- The local Spark session needs no access to the target at all. It uses SQLite and a local directory.
+- The Docker image needs no network at run time except the catalog DB and the object store. A pip install also reaches
+  Maven Central (or your mirror) on first use, unless `SCHEMA_EVOLUTION_JARS_DIR` is set.
+
+## Credentials
+
+| Credential | How to pass it |
+|---|---|
+| Catalog DB user / password | `DB_USER`, `DB_PASSWORD`, or `DB_USER_FILE`, `DB_PASSWORD_FILE` (path of a file holding the value) |
+| S3 keys | `S3_ACCESS_KEY`, `S3_SECRET_KEY` (`MINIO_*` aliases), or their `*_FILE` variants; or neither, to use the default AWS credential chain |
+
+- **Keep secrets off the command line.** Arguments are visible to every process on the host (`ps`) and end up in
+  shell history and CI logs. The `--db-user`, `--db-password`, `--s3-access-key` and `--s3-secret-key` flags still
+  exist, but don't use them for secrets. The Docker entrypoint passes secrets to the CLI through the environment only,
+  and `EXTRA_ARGS` is not a place for secrets.
+- **`*_FILE`** reads the value from a file (Docker / Kubernetes secrets; one trailing newline is stripped). Setting
+  both `NAME` and `NAME_FILE` is an error.
+- **Short-lived cloud credentials.** Leave both S3 keys unset and PyArrow uses the default AWS credential chain:
+  environment, shared config, instance profile, IRSA / web identity. Prefer this to static keys where you can. S3 keys
+  are set both or neither.
+- **Catalog URI.** PyIceberg reads the DB credentials only from the URI, so the tool merges `DB_USER` / `DB_PASSWORD`
+  into it. Keep the URI itself free of credentials, so it can be stored as a plain, non-secret variable. A URI that
+  already holds different credentials is rejected. Without `DB_USER` / `DB_PASSWORD`, the URI is used as is, so
+  libpq's `PGPASSWORD` and `~/.pgpass` work too.
+- **What is never printed.** The merged URI and the catalog properties are not logged, error messages about
+  credentials don't include them, and `--help` does not show credential values from the environment.
+- **Proxies.** `http_proxy` / `https_proxy` are passed to the JVM as host and port only. The proxy variables
+  themselves stay in the environment the JVM inherits, so prefer a proxy that doesn't need credentials in its URL.
+
+## Running it in CI
+
+[`examples/github-actions/deploy-schemas.yaml`](../examples/github-actions/deploy-schemas.yaml) is a reference
+workflow: a dry-run job, then an apply job behind a GitHub Environment with required reviewers.
+
+- **No secrets for untrusted changes.** Never run the tool with target credentials on pull requests from forks or
+  other untrusted authors. On GitHub, don't use `pull_request_target` (or any trigger that exposes secrets) to check
+  out and run a pull request's schema files. A dry-run is not harmless here: it processes the proposed schema files
+  next to the credentials it is given.
+- **Read-only credentials for dry-run.** Give the dry-run job its own environment with read-only credentials (see
+  [Least privilege](#least-privilege)). Keep the write credentials in the environment of the apply job only.
+- **Restrict where the write credentials go.** Limit the apply environment's deployment branches to your default
+  branch (or release branches), so only reviewed and merged schema files ever run with write access.
+- **Review the dry-run, then approve the apply.** The approver should read the dry-run plan before approving the
+  gated apply. Leave `--allow-drops` and `--allow-format-upgrade` off by default and set them only for the run that
+  needs them.
+- **The apply plans again.** `apply` recomputes the plan when it runs; it doesn't replay the reviewed dry-run. Run
+  both jobs on the same commit (in the example they are one workflow run, so they are). If the target changed in
+  between, the apply does something other than what was reviewed. Compare the plan the apply prints with the reviewed
+  one.
+- **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.

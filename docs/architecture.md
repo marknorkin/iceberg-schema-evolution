@@ -168,6 +168,9 @@ Before communicating with the production catalog, the tool hydrates a **transien
 * **Mechanism:** It translates the plan into atomic Iceberg Transaction API calls (e.g., `update_schema().add_column(...)`).
 * **Safety:** It does **not** generate or execute raw SQL strings against the target, eliminating SQL injection risks and syntax errors during deployment.
 
+For trust boundaries, least-privilege access per mode and credential handling, see the
+[security model](security.md).
+
 ### 5.2 Handling Input Formats
 The tool treats both SQL and YAML as first-class citizens:
 * **SQL (`.sql`):** Parsed as standard DDL (`CREATE TABLE ...`). Ideal for teams who prefer "Code as Configuration" and standard SQL syntax.

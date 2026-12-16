@@ -65,6 +65,10 @@ and the tool is killed (SIGKILL), its working directory (`$TMPDIR/iceberg-schema
 is left behind and can be deleted. Pre-fetching the jars (see
 [Corporate & air-gapped networks](#-corporate--air-gapped-networks)) avoids the wait.
 
+**Security:** schema files are processed next to the target credentials, so treat them like code. For the trust
+boundaries, the read-only and read-write access each mode needs, credential handling and safe CI setup, see
+[docs/security.md](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 **Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables: if a later table fails, earlier tables keep their changes.
 
 ## 📥 Installation
@@ -279,8 +283,10 @@ Every external dependency can be redirected to a mirror or removed:
 | Custom CA | system trust store | Python: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
 
 The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
-[`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). Both the fetch
-helper and `SCHEMA_EVOLUTION_JARS_DIR` check them against that list, and a missing jar fails fast with a clear error.
+[`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). The fetch helper
+checks each download against its SHA-256. With `SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error,
+but the hashes are not checked again at run time, so keep that directory writable only by you. Ivy resolution (the
+default on a pip install) checks no hash; see [docs/security.md](docs/security.md#spark-jars-maven--ivy).
 `python -m iceberg_schema_evolution.jars list` prints them in `SHA256SUMS` format.
 
 ### Building your own image
@@ -345,6 +351,11 @@ Dependency changes follow the same rules; [docs/versioning.md](docs/versioning.m
 with no stored tokens) and bakes it into one multi-arch image per Spark line on GHCR, each with its SHA-256-verified
 Spark jars. It attaches a jars bundle per line, `compatibility.json` and `SHA256SUMS` to the GitHub Release, and adds a
 compatibility table to the release notes.
+
+## 🔒 Security
+
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). The security model is in
+[docs/security.md](docs/security.md).
 
 ## 📄 License
 
