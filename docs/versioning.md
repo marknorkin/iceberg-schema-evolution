@@ -204,11 +204,12 @@ published against an unchanged lock still opens the issue.
 ### Dependency audit
 
 [`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml) runs `pip-audit` over `uv.lock` for each Spark
-line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools).
+line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools),
+and over `.github/release-tools/uv.lock` (the release and audit tools), which fails like the all-groups scope.
 
 | Where | When it audits | What fails it |
 |---|---|---|
-| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes `uv.lock` | any advisory |
+| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes a `uv.lock` (root or `.github/release-tools`) or `dependency-audit.yaml` | any advisory |
 | `ci.yaml` in a release | always | a runtime advisory; dev/test ones are only reported |
 | `upstream-canary.yaml`, weekly | always | any advisory (opens the canary issue) |
 
