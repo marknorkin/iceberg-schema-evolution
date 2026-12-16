@@ -17,7 +17,7 @@ target, and Spark never connects to it. See [architecture.md](architecture.md) f
 | Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
 | CLI arguments and environment | the operator / the CI job definition | Trusted |
 | Target catalog (DB and object store) | the platform team | Trusted for integrity; its names and values are shown as data |
-| Spark jars | Maven Central or your mirror | Verified by sha256 in Docker / jars-dir mode only (below) |
+| Spark jars | Maven Central or your mirror | sha256 verified when fetched with `jars fetch` (Docker builds do this); not on the Ivy path (below) |
 | Local working directory | the OS user running the tool | Private to that user, removed after the run |
 
 ### Schema files are code-like input
@@ -39,9 +39,11 @@ The tool narrows what a schema file can do:
   local session, and `--spark-conf` cannot turn it back on.
 - **Reserved properties.** Properties the catalog or the run owns (such as `location` and `owner`) are rejected in
   the schema files.
-- **No credentials in the JVM's environment.** The tool's own credential variables are removed from the process
-  environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM starts, so it
-  never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python process.)
+- **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
+  process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
+  starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python
+  process.) Every other environment variable is inherited by the JVM, so don't run the tool with unrelated secrets in
+  its environment (CI tokens, other cloud credentials). The Docker image sees only the variables passed with `-e`.
 - **Local only.** The Spark driver binds to `127.0.0.1`, and the web UI is off unless you turn it on with
   `--spark-conf spark.ui.enabled=true`.
 
@@ -74,12 +76,15 @@ depends on how the jars arrive:
 | Mode | Where the jars come from | sha256 checked |
 |---|---|---|
 | Docker image | fetched with `python -m iceberg_schema_evolution.jars fetch` when the image is built | yes, at build time |
-| `SCHEMA_EVOLUTION_JARS_DIR` | a directory you filled with `jars fetch` or the release's `spark-jars-*.tar.gz` | yes, by `jars fetch`; at run time the tool only checks that the expected files are present |
+| `SCHEMA_EVOLUTION_JARS_DIR` | a directory you filled with `jars fetch` or the release's `spark-jars-*.tar.gz` | by `jars fetch` only; check a release tarball yourself (below). At run time the tool only checks that the expected files are present |
 | pip / uv install, no jars dir | Spark's Ivy resolution from Maven Central or the repository set with `--spark-conf`, on first use | **no** |
 
 On the pip path, the jars are as trustworthy as the repository Ivy downloads from and the user's Ivy cache
 (`~/.ivy2`). To get verified jars on a pip install, fetch them once with `python -m iceberg_schema_evolution.jars fetch
---dest DIR` (which checks every hash) and set `SCHEMA_EVOLUTION_JARS_DIR=DIR`. Keep that directory writable only by
+--dest DIR` (which checks every hash) and set `SCHEMA_EVOLUTION_JARS_DIR=DIR`. If you use the release's
+`spark-jars-*.tar.gz` instead, nothing checks it for you: verify the tarball against the release's `SHA256SUMS` (which
+also lists each jar) before unpacking it, or compare the jars with `python -m iceberg_schema_evolution.jars list` and
+`sha256sum -c`. Keep that directory writable only by
 you, because the hashes are not checked again at run time. In the image, the jars directory belongs to root and the
 tool runs as an unprivileged user.
 
@@ -107,13 +112,16 @@ modes, so the credentials a dry-run job holds can't change anything.
 
 Notes:
 
-- The catalog tables must already exist for a read-only role. If they are missing, PyIceberg tries to create them,
-  which needs `CREATE` on the schema. Grant that only for a first `apply` against an empty catalog DB.
+- The catalog tables must already exist for a read-only role. PyIceberg checks for them whenever it opens the
+  catalog, in dry-run too, and tries to create missing ones, which needs `CREATE` on the schema. So against an empty
+  catalog DB even a read-only dry-run fails. Create the catalog tables once before the first dry-run (with a role
+  that has `CREATE`, or have a DBA do it), then keep `CREATE` away from both roles.
 - Drops remove catalog entries only. The tool never deletes table data or metadata files, so it needs no delete
   permission on the object store. One exception: PyIceberg removes old metadata files after a commit if a table sets
   `write.metadata.delete-after-commit.enabled=true`.
 - The local Spark session needs no access to the target at all. It uses SQLite and a local directory.
-- The Docker image needs no network at run time except the catalog DB and the object store. A pip install also reaches
+- The Docker image needs no network at run time except the catalog DB and the object store (plus the instance
+  metadata service or STS, if you use the default AWS credential chain). A pip install also reaches
   Maven Central (or your mirror) on first use, unless `SCHEMA_EVOLUTION_JARS_DIR` is set.
 
 ## Credentials

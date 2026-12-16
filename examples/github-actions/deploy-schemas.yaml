@@ -7,9 +7,12 @@
 # Configure in that repository:
 #   Environments: two per target, e.g. "prod-plan" (no reviewers, used by dry-run) and
 #                 "prod" (required reviewers, used by apply). Environment secrets are only
-#                 visible to jobs that reference the environment, so both hold:
+#                 visible to jobs that reference the environment. Both hold:
 #     variables: TARGET_CATALOG_NAME, JDBC_URI, WAREHOUSE, S3_ENDPOINT, S3_REGION (optional)
 #     secrets:   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
+#   with different values: "prod-plan" holds READ-ONLY credentials (SELECT on the catalog tables,
+#   object-store read), and only the gated "prod" holds the write credentials. Limit "prod"'s
+#   deployment branches to your default branch. See docs/security.md in the tool's repo.
 #   JDBC_URI is a plain variable, so keep credentials out of it: the tool merges DB_USER/DB_PASSWORD
 #   into it. With OIDC (aws-actions/configure-aws-credentials), leave S3_ACCESS_KEY/S3_SECRET_KEY unset and add
 #   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION to both docker run steps:
@@ -50,7 +53,7 @@ env:
 jobs:
   dry-run:
     runs-on: ubuntu-latest # or self-hosted, if the catalog is only reachable from your network
-    environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding the same vars/secrets
+    environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding read-only credentials
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
