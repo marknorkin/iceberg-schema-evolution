@@ -82,14 +82,16 @@ depends on how the jars arrive:
 On the pip path, the jars are as trustworthy as the repository Ivy downloads from and the user's Ivy cache
 (`~/.ivy2`). To get verified jars on a pip install, fetch them once with `python -m iceberg_schema_evolution.jars fetch
 --dest DIR` (which checks every hash) and set `SCHEMA_EVOLUTION_JARS_DIR=DIR`. If you use the release's
-`spark-jars-*.tar.gz` instead, nothing checks it for you: verify the tarball against the release's `SHA256SUMS` (which
-also lists each jar) before unpacking it, or compare the jars with `python -m iceberg_schema_evolution.jars list` and
-`sha256sum -c`. Keep that directory writable only by
-you, because the hashes are not checked again at run time. In the image, the jars directory belongs to root and the
+`spark-jars-*.tar.gz` instead, nothing checks it for you. Check the unpacked jars against the hashes pinned in the
+installed package: inside the jars directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y |
+sha256sum -c` (without `--spark-line`, `jars list` prints every line's jars, and the check fails on the ones a
+single-line directory doesn't hold; on macOS, use `shasum -a 256 -c`). You can also check the tarball before unpacking it with
+`sha256sum --ignore-missing -c SHA256SUMS` from the release. Keep the jars directory writable only by you, because the
+hashes are not checked again at run time. In the image, the jars directory belongs to root and the
 tool runs as an unprivileged user.
 
 When you build your own image with `--build-context jars=...`, the jars you supply are used as they are. Verify them
-first, for example with `python -m iceberg_schema_evolution.jars list` (`SHA256SUMS` format) and `sha256sum -c`.
+first: inside the directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y | sha256sum -c`.
 
 ### Local working directory
 
