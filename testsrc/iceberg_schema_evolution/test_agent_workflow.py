@@ -387,7 +387,7 @@ def test_a_commit_after_the_final_approval_needs_a_new_final_review(wf, run, che
         "implementer check ruff-check has no result" in r for r in reasons
     )
     wf.cmd_checks(run, "implementer", runner=checks)
-    state = _review(wf, run, checks, "final")
+    state = _review(wf, run, checks, "final", verify=[("R2-01", "reopened")])
     assert state["approval"]["sha"] == new_head != approved
     assert wf.can_publish(run, state, new_head) == []
 
@@ -491,7 +491,7 @@ def test_abandoning_after_partial_verification_applies_nothing(wf, run, checks):
     assert len(state["attempts"][-1]["staged_verifications"]) == 1, "the evidence is kept"
     retry = _start_attempt(wf, run, "2")
     wf.cmd_checks(run, "reviewer", retry["id"], runner=checks)
-    with pytest.raises(wf.WorkflowError, match="verify every responded finding first: R1-01"):
+    with pytest.raises(wf.WorkflowError, match="decide every responded finding.*: R1-01"):
         wf.cmd_verdict(run, retry["id"], "complete", "ok")
     wf.cmd_verify_finding(run, retry["id"], "R1-01", "verified", "test passes")
     with pytest.raises(wf.WorkflowError, match="already decided"):
@@ -992,7 +992,7 @@ def test_the_installed_hook_checks_the_destination(wf, two_runs, tmp_path):
     assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
     _git(main, "branch", "other-name", "feat/gh-1-summary")
     result = _push(main, "other-name:feat/gh-1-summary")
-    assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
+    assert result.returncode != 0 and "push feat/gh-1-summary (or its approved commit)" in result.stderr
     fork = tmp_path / "fork.git"
     _git(tmp_path, "init", "-q", "--bare", str(fork))
     _git(main, "remote", "add", "fork", str(fork))
@@ -1114,23 +1114,73 @@ def test_a_missing_record_does_not_unmanage_a_run_branch(wf, plain_main):
     assert not _remote_has(plain_main, BRANCH)
 
 
-def test_a_shared_hooks_folder_is_left_unchanged(wf, plain_main, tmp_path):
+def _shared_hooks(wf, main, tmp_path, rest):
     shared = tmp_path / "shared-hooks"
-    shared.mkdir()
+    shared.mkdir(exist_ok=True)
     hook = shared / "pre-push"
-    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + rest, encoding="utf-8")
     hook.chmod(0o750)
+    _git(main, "config", "core.hooksPath", str(shared))
+    return hook
+
+
+def test_a_shared_hooks_folder_is_left_unchanged_and_the_suggested_block_works(wf, plain_main, tmp_path):
+    hook = _shared_hooks(wf, plain_main, tmp_path, "cat > /dev/null\nexit 0\n")
     before = (hook.read_bytes(), hook.stat().st_mode)
-    _git(plain_main, "config", "core.hooksPath", str(shared))
-    with pytest.raises(wf.WorkflowError, match="left unchanged.*agent_workflow.py pre-push"):
+    with pytest.raises(wf.WorkflowError, match="left unchanged") as refused:
         wf.install_hooks(plain_main)
-    run = _make_run(wf, plain_main)
-    assert (hook.read_bytes(), hook.stat().st_mode) == before and sorted(p.name for p in shared.iterdir()) == [
+    assert wf.SHARED_HOOK_SNIPPET in str(refused.value)
+    assert (hook.read_bytes(), hook.stat().st_mode) == before and [p.name for p in hook.parent.iterdir()] == [
         "pre-push"
     ]
-    assert not wf.hook_installed(plain_main)
-    with pytest.raises(wf.WorkflowError):
+    assert wf.hook_installed(plain_main), "the probe passes through the suggested block"
+    run = _make_run(wf, plain_main)
+    _git(plain_main, "branch", "unrelated", "main")
+    for refspecs in ((BRANCH,), ("unrelated", BRANCH), (BRANCH, "unrelated")):
+        result = _push(plain_main, *refspecs)
+        assert result.returncode != 0 and "pre-push blocked" in result.stderr, refspecs
+    assert not _remote_has(plain_main, BRANCH) and not _remote_has(plain_main, "unrelated")
+    assert _push(plain_main, "unrelated").returncode == 0, "the rest of the hook gets the lines and passes"
+
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + "cat > /dev/null\nexit 3\n", encoding="utf-8")
+    _git(plain_main, "branch", "other", "main")
+    assert _push(plain_main, "other").returncode != 0, "a refusal of the rest of the hook still stops the push"
+
+    neighbour = tmp_path / "neighbour"
+    _git(tmp_path, "clone", "-q", str(tmp_path / "origin.git"), str(neighbour))
+    _git(neighbour, "config", "core.hooksPath", str(hook.parent))
+    hook.write_text("#!/bin/sh\n" + wf.SHARED_HOOK_SNIPPET + "cat > /dev/null\nexit 0\n", encoding="utf-8")
+    _git(neighbour, "checkout", "-q", "-b", "n1")
+    assert _push(neighbour, "n1").returncode == 0, "a repository without the check is not affected"
+    assert run.load()["phase"] == "implementing"
+
+
+def test_a_hook_that_ignores_a_refusal_is_not_installed(wf, plain_main, tmp_path):
+    line = f'python3 {SCRIPT} pre-push "$1" "$2"\nexit 0\n'
+    _shared_hooks(wf, plain_main, tmp_path, "")
+    (tmp_path / "shared-hooks" / "pre-push").write_text("#!/bin/sh\n" + line, encoding="utf-8")
+    assert not wf.hook_installed(plain_main), "a text match alone is not enough"
+    run = _make_run(wf, plain_main)
+    with pytest.raises(wf.WorkflowError, match="not installed|push is blocked"):
         wf.cmd_push(run)
+
+
+def test_head_or_a_literal_sha_cannot_publish_an_unreviewed_tip(wf, plain_main, checks):
+    run = _make_run(wf, plain_main)
+    sha = _head(_tree(run))
+    _git(plain_main, "branch", "unrelated", "main")
+    result = _push(_tree(run), "HEAD:refs/heads/review-copy")
+    assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
+    result = _push(plain_main, f"{sha}:refs/heads/copy-2")
+    assert result.returncode != 0 and "publishes only to its own branch" in result.stderr
+    assert _push(plain_main, "unrelated", f"{sha}:refs/heads/copy-3").returncode != 0
+    assert _push(_tree(run), f"HEAD:refs/heads/{BRANCH}").returncode != 0, "not approved yet"
+    for ref in ("review-copy", "copy-2", "copy-3", "unrelated", BRANCH):
+        assert not _remote_has(plain_main, ref), ref
+    approved = _approve(wf, run, checks)
+    assert _push(_tree(run), "HEAD:refs/heads/review-copy").returncode != 0, "approval covers only its own branch"
+    assert _push(plain_main, f"{approved}:refs/heads/{BRANCH}").returncode == 0
+    assert _push(plain_main, "unrelated").returncode == 0
 
 
 def test_an_old_record_blocks_only_its_own_branch(wf, two_runs, checks):
@@ -1241,3 +1291,63 @@ def _approved_run_from_round_one(wf, run, checks):
     _review(wf, run, checks, "1")
     _review(wf, run, checks, "2")
     return _review(wf, run, checks, "final", findings=["critical"])
+
+
+# --- round 4 regressions -------------------------------------------------------------------------------------------
+
+
+def test_quoted_or_unknown_directories_cannot_reach_a_sibling_run(wf, run, main, monkeypatch, capsys):
+    other = _make_run(wf, main, "gh-2-other")
+    resume = "python3 scripts/agent_workflow.py resume --work-name gh-1-summary"
+    assert _hook(wf, _bash(resume, main, "implementer", "session-a"), monkeypatch, capsys)[0] == 0
+    before = other.load()["revision"]
+    abandon = "python3 scripts/agent_workflow.py abandon-round --reason x"
+    for prefix in (f'cd "{_tree(other)}" && ', f"cd '{_tree(other)}' && ", 'cd "/no such dir" && ', "cd $X && ", ""):
+        code, err = _hook(wf, _bash(prefix + abandon, main, "implementer", "session-a"), monkeypatch, capsys)
+        assert code == 2, (prefix, err)
+    assert (
+        _hook(wf, _bash(f'cd "{_tree(run)}" && {abandon}', main, "implementer", "session-a"), monkeypatch, capsys)[0]
+        == 0
+    )
+    assert other.load()["revision"] == before
+
+
+def test_a_repeat_final_review_decides_each_carried_finding(wf, run, checks):
+    state = _approved_run(wf, run, checks, final_findings=["minor"])
+    assert [f["id"] for f in state["approval"]["outstanding"]] == ["R2-01", "RF-01"]
+    _commit(_tree(run), "docstring.py")
+    assert "HEAD moved after the approval" in wf.next_action(run, run.load())
+    wf.cmd_checks(run, "implementer", runner=checks)
+    with pytest.raises(wf.WorkflowError, match="every carried finding.*R2-01, RF-01"):
+        _review(wf, run, checks, "final")
+    wf.cmd_abandon_round(run, "retry with decisions")
+    state = _review(wf, run, checks, "final", verify=[("R2-01", "verified"), ("RF-01", "reopened")])
+    assert state["attempts"][-1]["verdict"] == "approved"
+    assert [f["id"] for f in state["approval"]["outstanding"]] == ["RF-01"], "the fixed finding is not frozen again"
+    _commit(_tree(run), "rf01.py")
+    wf.cmd_checks(run, "implementer", runner=checks)
+    state = _review(wf, run, checks, "final", verify=[("RF-01", "verified")])
+    assert state["approval"]["outstanding"] == []
+    github = FakeGitHub(state["approval"]["sha"])
+    wf.cmd_record_pr(run, "https://github.com/owner/repo/pull/7", github)
+    assert wf.cmd_publish(run, github)["publication"]["result"] == "nothing to post" and github.posts == []
+
+
+def test_branch_ownership_is_exact_and_ordinary_assessments_are_not_runs(wf, two_runs):
+    approved, _ = two_runs
+    main = approved.main
+    (main / "code-review" / "pr-10.md").write_text("# my own review notes\n", encoding="utf-8")
+    for branch in ("docs/gh-1-summary", "docs/pr-10", "docs/independent"):
+        _git(main, "branch", branch, "main")
+        assert _push(main, branch).returncode == 0, branch
+
+
+def test_a_broken_index_entry_blocks_only_its_branch(wf, two_runs):
+    approved, _ = two_runs
+    main = approved.main
+    (main / "code-review" / ".branches" / "feat--broken").write_text("{}", encoding="utf-8")
+    _git(main, "branch", "unrelated", "main")
+    _git(main, "branch", "feat/broken", "main")
+    assert _push(main, "unrelated").returncode == 0
+    result = _push(main, "feat/broken")
+    assert result.returncode != 0 and "broken branch index entry" in result.stderr

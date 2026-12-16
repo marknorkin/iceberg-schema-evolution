@@ -677,6 +677,11 @@ def _claimed_attempt(state: dict, attempt_id: str) -> dict:
     return attempt
 
 
+def _decides_carried(attempt: dict, finding: dict) -> bool:
+    """A final review decides again every finding that an earlier final review left open, on its own commit."""
+    return attempt["round"] == "final" and finding["status"] in OPEN and _carried_over(finding)
+
+
 def _carried_over(finding: dict) -> bool:
     """A minor finding or recommendation left open by a final review goes to the pull request; it needs no answer."""
     last_round = finding["history"][-1].get("round") if finding["history"] else finding["round"]
@@ -1149,12 +1154,16 @@ def cmd_add_finding(
 
 
 def cmd_verify_finding(run: Run, attempt_id: str, finding_id: str, result: str, note: str) -> dict:
-    """Stage the decision on a responded finding. It is applied only when this attempt completes its verdict."""
+    """Stage the decision on a responded finding, or (in a final review) on a finding carried from an earlier final
+    review. It is applied only when this attempt completes its verdict."""
     with run.update() as state:
         attempt = _claimed_attempt(state, attempt_id)
         finding = _finding(state, finding_id)
-        if finding["status"] != "responded":
-            raise WorkflowError(f"{finding_id} is {finding['status']}: only a responded finding can be verified")
+        if finding["status"] != "responded" and not _decides_carried(attempt, finding):
+            raise WorkflowError(
+                f"{finding_id} is {finding['status']}: only a responded finding, or a finding carried from an "
+                "earlier final review (in a final review), can be decided"
+            )
         if any(v["finding"] == finding_id for v in attempt["staged_verifications"]):
             raise WorkflowError(f"{finding_id} is already decided in this attempt")
         if result not in VERIFY_RESULTS:
@@ -1185,9 +1194,16 @@ def cmd_verdict(run: Run, attempt_id: str, result: str, summary: str) -> dict:
         if drift or attempt["requirements_version"] != state["requirements"]["version"]:
             raise WorkflowError("the requirements changed during the review: report blocked")
         decided = {v["finding"] for v in attempt["staged_verifications"]}
-        unverified = [f["id"] for f in state["findings"] if f["status"] == "responded" and f["id"] not in decided]
+        unverified = [
+            f["id"]
+            for f in state["findings"]
+            if (f["status"] == "responded" or _decides_carried(attempt, f)) and f["id"] not in decided
+        ]
         if unverified:
-            raise WorkflowError(f"verify every responded finding first: {', '.join(unverified)}")
+            raise WorkflowError(
+                f"decide every responded finding, and in a final review every carried finding, first "
+                f"(verified if fixed on this commit, reopened if it stays): {', '.join(unverified)}"
+            )
         for decision in attempt["staged_verifications"]:
             finding = _finding(state, decision["finding"])
             finding["status"] = decision["result"]
@@ -1357,6 +1373,12 @@ def next_action(run: Run, state: dict) -> str:
     if phase == "published":
         return "run `publish`"
     if phase == "approved":
+        head = git_or_none(Path(state["worktree"]), "rev-parse", "HEAD") if state["worktree"] else None
+        if head and head != state["approval"]["sha"]:
+            return (
+                f"HEAD moved after the approval of {state['approval']['sha'][:12]}: commit, run `checks --role "
+                "implementer`, then `request-review --round final` (the reviewer decides the carried findings again)"
+            )
         return "run `push`, then `open-pr`"
     attempt = pending_attempt(state)
     if attempt and not attempt["started_at"]:
@@ -1527,7 +1549,21 @@ def bound_run(main: Path, session_id: str) -> str | None:
 # --- git hooks -----------------------------------------------------------------------------------------------------
 
 
-def _hook_script(script: Path) -> str:
+WRAPPER_NAME = "agent-workflow-pre-push"
+PROBE_ENV = "AGENT_WORKFLOW_PROBE"
+PROBE_REF = "refs/heads/agent-workflow-probe"
+
+
+def _wrapper_script(script: Path) -> str:
+    """The repository-scoped check, in the git common dir. Both the private hook and a shared hook call it."""
+    return f"""#!/bin/sh
+{HOOK_SIGNATURE}
+# Checks every ref line on stdin for this repository. Exit 1 refuses the push.
+exec python3 {shlex.quote(str(script))} pre-push "$1" "$2"
+"""
+
+
+def _hook_script() -> str:
     return f"""#!/bin/sh
 {HOOK_SIGNATURE}
 # Git passes one line per ref update. All lines go to the policy, then the same input goes to the hook that was
@@ -1535,7 +1571,8 @@ def _hook_script(script: Path) -> str:
 input_file=$(mktemp) || exit 1
 trap 'rm -f "$input_file"' EXIT
 cat > "$input_file" || exit 1
-python3 {shlex.quote(str(script))} pre-push "$1" "$2" < "$input_file" || exit 1
+gitdir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+"$gitdir/{WRAPPER_NAME}" "$1" "$2" < "$input_file" || exit 1
 previous="$(dirname "$0")/pre-push.local"
 if [ -x "$previous" ]; then
     "$previous" "$@" < "$input_file" || exit $?
@@ -1544,82 +1581,130 @@ exit 0
 """
 
 
+# The block to put at the top of a shared pre-push hook (core.hooksPath outside the repository). It runs the
+# check only in repositories that have the wrapper, stops the push on a refusal, and gives the rest of the hook
+# the same ref lines on stdin.
+SHARED_HOOK_SNIPPET = f"""# agent-workflow: per-repository pre-push check (scripts/agent_workflow.py)
+agent_workflow_input=$(mktemp) || exit 1
+cat > "$agent_workflow_input" || exit 1
+agent_workflow_gitdir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+if [ -x "$agent_workflow_gitdir/{WRAPPER_NAME}" ]; then
+    "$agent_workflow_gitdir/{WRAPPER_NAME}" "$1" "$2" < "$agent_workflow_input" || exit 1
+fi
+exec 0< "$agent_workflow_input"
+rm -f "$agent_workflow_input"
+"""
+
+
 def _hooks_dir(main: Path) -> Path:
     return Path(git(main, "rev-parse", "--path-format=absolute", "--git-path", "hooks")).resolve()
 
 
-def _private_hooks_dir(main: Path) -> Path:
-    """The hooks folder, if it belongs to this repository only (inside its git dir). A shared folder is refused."""
-    hooks = _hooks_dir(main)
-    common = Path(git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-    if not hooks.is_relative_to(common):
-        raise WorkflowError(
-            f"core.hooksPath points to {hooks}, which other repositories can share, so it is left unchanged. Add "
-            f"this line to its pre-push hook, before any other command: python3 {Path(__file__).resolve()} "
-            'pre-push "$1" "$2" (it reads the ref lines on stdin, so keep a copy for later commands)'
-        )
-    return hooks
+def _common_dir(main: Path) -> Path:
+    return Path(git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+
+
+def _write_executable(path: Path, content: str) -> None:
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    os.chmod(temp, 0o755)
+    os.replace(temp, path)
 
 
 def install_hooks(main: Path) -> Path:
-    """Install the git-level pre-push hook into this repository's own hooks folder.
+    """Install the pre-push check for this repository.
 
-    A hook that was there before moves to pre-push.local and still runs. The new hook is written to a temporary
-    file and moved into place under a lock, so a concurrent install or push never sees a half-written hook.
+    The wrapper always goes into the git common dir (private to this repository). The hook goes into the hooks
+    folder only if that folder is private too; a hook that was there before moves to pre-push.local and still
+    runs. A shared folder (core.hooksPath outside the repository) is never changed: the error prints the block to
+    add to it. Files are written to a temporary name and moved into place under a lock.
     """
     import fcntl
 
-    hooks = _private_hooks_dir(main)
-    hooks.mkdir(parents=True, exist_ok=True)
+    common = _common_dir(main)
     script = main / "scripts" / "agent_workflow.py"
-    content = _hook_script(script if script.exists() else Path(__file__).resolve())
-    with open(hooks / ".agent-workflow.lock", "a+", encoding="utf-8") as lock:
+    with open(common / ".agent-workflow.lock", "a+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _write_executable(common / WRAPPER_NAME, _wrapper_script(script if script.exists() else Path(__file__)))
+        hooks = _hooks_dir(main)
+        if not hooks.is_relative_to(common):
+            raise WorkflowError(
+                f"core.hooksPath points to {hooks}, which other repositories can share, so it is left unchanged. "
+                "Put this block at the top of its pre-push hook (it does nothing in repositories without the "
+                f"check), then run install-hooks again to verify it:\n{SHARED_HOOK_SNIPPET}"
+            )
+        hooks.mkdir(parents=True, exist_ok=True)
         hook = hooks / "pre-push"
         if hook.exists() and HOOK_SIGNATURE not in hook.read_text(encoding="utf-8", errors="replace"):
             previous = hooks / "pre-push.local"
             if previous.exists():
                 raise WorkflowError(f"{hook} and {previous} both exist: merge them by hand, then run install-hooks")
             os.replace(hook, previous)
-        fd, temp = tempfile.mkstemp(dir=hooks, prefix=".pre-push.", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.chmod(temp, 0o755)
-        os.replace(temp, hook)
+        _write_executable(hook, _hook_script())
+    if not hook_installed(main):
+        raise WorkflowError(f"{hook} was written, but a test push through it was not refused")
     return hook
 
 
 def hook_installed(main: Path) -> bool:
+    """True only if the configured pre-push hook really refuses a push that the check refuses.
+
+    The hook text is not trusted: the hook runs with a probe ref line that the check always refuses (a deletion,
+    so other tools in the hook ignore it), and it must exit non-zero with the probe's token.
+    """
     hook = _hooks_dir(main) / "pre-push"
-    try:
-        text = hook.read_text(encoding="utf-8")
-    except OSError:
+    if not os.access(hook, os.X_OK):
         return False
-    return (HOOK_SIGNATURE in text or "agent_workflow.py pre-push" in text) and os.access(hook, os.X_OK)
+    token = uuid.uuid4().hex
+    try:
+        result = subprocess.run(
+            [str(hook), "origin", "agent-workflow-probe"],
+            input=f"{PROBE_REF} {'0' * 40} {PROBE_REF} {'0' * 40}\n",
+            capture_output=True,
+            text=True,
+            cwd=main,
+            env=dict(os.environ, **{PROBE_ENV: token}),
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode != 0 and token in result.stderr
 
 
 def _index_file(main: Path, branch: str) -> Path:
     return main / RECORD_DIR / BRANCHES_DIR / branch.replace("/", "--")
 
 
-def managed_branches(main: Path) -> dict[str, set[str]]:
-    """Every branch that belongs (or may belong) to a run, and the run names, found without trusting one source.
+_MD_BRANCH = re.compile(r"^- Branch: `([^`]+)`", re.MULTILINE)
 
-    Sources: the branch index written by `worktree`, the git worktrees under .worktrees/, the names of the run
-    records (state or Markdown; every branch type), and the branch named in a readable state file. So a missing,
-    renamed or old record cannot turn a run's branch into an ordinary branch.
+
+def managed_branches(main: Path) -> dict[str, set[str]]:
+    """Every branch that belongs to a run, and the run names, found without trusting one source.
+
+    Sources: the branch index written by `worktree`, the git worktrees under .worktrees/, the branch in each state
+    file, and the branch in the generated block of each run record. A state file that cannot be read reserves
+    `<type>/<name>` for every type (fail closed). A Markdown file without the generated block is not a run record.
+    A broken index entry is returned as a name starting with "!", so that only its own branch is refused.
     """
     found: dict[str, set[str]] = {}
 
-    def add(branch: str, name: str) -> None:
-        if branch and WORK_NAME.match(name):
+    def add(branch: str | None, name: str) -> None:
+        if branch and (WORK_NAME.match(name) or name.startswith("!")):
             found.setdefault(branch, set()).add(name)
 
     records = main / RECORD_DIR
-    for entry in sorted((records / BRANCHES_DIR).glob("*")) if (records / BRANCHES_DIR).is_dir() else []:
-        with contextlib.suppress(OSError, ValueError, AttributeError):
+    index_dir = records / BRANCHES_DIR
+    for entry in sorted(index_dir.iterdir()) if index_dir.is_dir() else []:
+        branch = entry.name.replace("--", "/", 1)
+        try:
             data = json.loads(entry.read_text(encoding="utf-8"))
-            add(data["branch"], data["work_name"])
+            if not (isinstance(data, dict) and data.get("branch") == branch and WORK_NAME.match(data["work_name"])):
+                raise ValueError("unexpected content")
+            add(branch, data["work_name"])
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            add(branch, f"!{entry} ({error})")
     worktrees = (main / WORKTREE_DIR).resolve()
     path = None
     for line in git(main, "worktree", "list", "--porcelain").splitlines():
@@ -1627,22 +1712,50 @@ def managed_branches(main: Path) -> dict[str, set[str]]:
             path = Path(line.removeprefix("worktree ")).resolve()
         elif line.startswith("branch ") and path is not None and path.parent == worktrees:
             add(_branch_name(line.removeprefix("branch ")), path.name)
-    names = {p.name.removesuffix(".state.json") for p in records.glob("*.state.json")}
-    names |= {p.stem for p in records.glob("*.md")}
-    for name in names:
-        for branch_type in BRANCH_TYPES:
-            add(f"{branch_type}/{name}", name)
-        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
-            branch = json.loads((records / f"{name}.state.json").read_text(encoding="utf-8")).get("branch")
-            if isinstance(branch, str):
-                add(branch, name)
+    for state_path in records.glob("*.state.json"):
+        name = state_path.name.removesuffix(".state.json")
+        try:
+            branch = json.loads(state_path.read_text(encoding="utf-8")).get("branch")
+            if branch is not None and not isinstance(branch, str):
+                raise TypeError("branch is not a string")
+            add(branch, name)
+        except (OSError, ValueError, TypeError, AttributeError):
+            for branch_type in BRANCH_TYPES:
+                add(f"{branch_type}/{name}", name)
+    for md_path in records.glob("*.md"):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            text = md_path.read_text(encoding="utf-8")
+            if RENDER_BEGIN in text:
+                match = _MD_BRANCH.search(text.split(RENDER_BEGIN, 1)[1])
+                if match and match.group(1) != "None":
+                    add(match.group(1), md_path.stem)
     return found
 
 
-def push_problems(main: Path, remote_url: str, updates: list[tuple[str, str, str]]) -> list[str]:
+def _runs_containing(main: Path, sha: str, index: dict[str, set[str]]) -> set[str]:
+    """Runs whose branch contains `sha`, unless `sha` is already on the base branch (then it is reviewed history)."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha) or set(sha) == {"0"}:
+        return set()
+    base = f"refs/remotes/origin/{BASE_BRANCH}"
+    if git_or_none(main, "rev-parse", "--verify", "--quiet", base) and (
+        subprocess.run(["git", "-C", str(main), "merge-base", "--is-ancestor", sha, base], check=False).returncode == 0
+    ):
+        return set()
+    containing = git_or_none(main, "for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/") or ""
+    names: set[str] = set()
+    for ref in containing.splitlines():
+        names |= index.get(_branch_name(ref), set())
+    return names
+
+
+def push_problems(
+    main: Path, remote_url: str, updates: list[tuple[str, str, str]], cwd: Path | None = None
+) -> list[str]:
     """Why a push of (local ref, local sha, remote ref) updates is refused. Every update is checked.
 
-    Only the records of the branches in this push are loaded, so an old record of another branch does not block it.
+    An update belongs to a run if its local or remote branch is the run's, if its source is `HEAD` of a run
+    worktree, or if its commit is on a run branch and not yet on the base branch (a literal SHA or another branch
+    name). Only the records of those runs are loaded, so an old record of another branch does not block the push.
     """
     problems = []
     index = managed_branches(main)
@@ -1650,12 +1763,18 @@ def push_problems(main: Path, remote_url: str, updates: list[tuple[str, str, str
         if set(sha) == {"0"}:
             continue  # a deletion publishes no commit
         local, remote = _branch_name(local_ref), _branch_name(remote_ref)
-        names = index.get(local, set()) | index.get(remote, set())
+        if local == "HEAD" and cwd is not None:
+            local = _branch_name(git_or_none(cwd, "symbolic-ref", "--quiet", "HEAD") or "HEAD")
+        names = index.get(local, set()) | index.get(remote, set()) | _runs_containing(main, sha, index)
         if not names:
             continue
         label = f"{local_ref} -> {remote_ref}"
+        broken = sorted(name for name in names if name.startswith("!"))
+        if broken:
+            problems.append(f"{label}: broken branch index entry {broken[0][1:]}: delete it, then run `worktree` again")
+            continue
         if len(names) > 1:
-            problems.append(f"{label}: the branch belongs to more than one run ({', '.join(sorted(names))})")
+            problems.append(f"{label}: the commit or branch belongs to more than one run ({', '.join(sorted(names))})")
             continue
         run = Run(main, names.pop())
         try:
@@ -1663,15 +1782,14 @@ def push_problems(main: Path, remote_url: str, updates: list[tuple[str, str, str
         except WorkflowError as error:
             problems.append(f"{label}: run {run.work_name} has no valid record ({error})")
             continue
-        if not state["branch"] or state["branch"] not in (local, remote):
-            problems.append(
-                f"{label}: the branch name belongs to run {run.work_name}, whose branch is {state['branch']}"
-            )
+        if not state["branch"]:
+            problems.append(f"{label}: run {run.work_name} has no branch yet")
             continue
-        if not (local == remote == state["branch"]) and not (
-            re.fullmatch(r"[0-9a-f]{40,64}|HEAD", local_ref) and remote == state["branch"]
-        ):
+        if remote != state["branch"]:
             problems.append(f"{label}: run {run.work_name} publishes only to its own branch {state['branch']}")
+            continue
+        if local != state["branch"] and not re.fullmatch(r"[0-9a-f]{40,64}", local_ref):
+            problems.append(f"{label}: push {state['branch']} (or its approved commit) to {state['branch']}")
             continue
         try:
             destination = github_repo(remote_url) if remote_url else ""
@@ -1688,6 +1806,10 @@ def push_problems(main: Path, remote_url: str, updates: list[tuple[str, str, str
 
 def cmd_pre_push(cwd: Path, remote_url: str, stdin: str) -> int:
     """git pre-push: refuse the whole push if any ref update is not allowed (fails closed)."""
+    token = os.environ.get(PROBE_ENV)
+    if token and stdin.split()[:1] == [PROBE_REF]:
+        print(f"pre-push probe refused as expected ({token})", file=sys.stderr)
+        return 1
     try:
         updates = []
         for line in stdin.splitlines():
@@ -1697,7 +1819,7 @@ def cmd_pre_push(cwd: Path, remote_url: str, stdin: str) -> int:
             if len(parts) != 4:
                 raise WorkflowError(f"unexpected pre-push input line: {line!r}")
             updates.append((parts[0], parts[1], parts[2]))
-        problems = push_problems(main_checkout(cwd), remote_url, updates)
+        problems = push_problems(main_checkout(cwd), remote_url, updates, cwd)
     except Exception as error:  # noqa: BLE001 - fail closed
         problems = [f"agent workflow policy failed ({type(error).__name__}: {error})"]
     for problem in problems:
@@ -1738,7 +1860,6 @@ _GH_API_OPTIONS_WITH_VALUE = frozenset(
 )
 _GH_API_BODY = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
 _SEGMENTS = re.compile(r"&&|\|\||[;|&\n()`]|\$\(")
-_CD_PREFIX = re.compile(r"^\s*cd\s+(\S+)\s*&&")
 _REDIRECT = re.compile(r"(?<![0-9&<>])>{1,2}\s*(?!&)([^\s;&|]+)")
 _FILE_WRITERS = frozenset({"rm", "mv", "cp", "tee", "truncate", "touch", "ln", "dd", "install", "chmod", "chown"})
 _INPLACE = re.compile(r"\b(sed|perl|ruby)\b[^;&|]*\s-[a-zA-Z]*i")
@@ -1848,16 +1969,34 @@ def _shell_writes_files(command: str) -> bool:
     return any(Path(tokens[0]).name in _FILE_WRITERS for s in _SEGMENTS.split(command) if (tokens := _tokens(s)))
 
 
-def workflow_invocations(command: str) -> list[list[str]]:
-    """The arguments of each call of this tool in a shell command (subcommand first)."""
-    found = []
+def workflow_calls(command: str, cwd: Path) -> list[tuple[list[str], Path | None]]:
+    """Each call of this tool in a shell command: its arguments (subcommand first) and the directory it runs in.
+
+    `cd` and `pushd` are followed with shell-aware tokenization (quotes, spaces, `~`). The directory is None when it
+    cannot be known (a variable, a command substitution, or a path that does not exist).
+    """
+    found: list[tuple[list[str], Path | None]] = []
+    current: Path | None = cwd
     for segment in _SEGMENTS.split(command):
         tokens = _tokens(segment)
+        if tokens[:1] in (["cd"], ["pushd"]):
+            target = tokens[1] if len(tokens) > 1 else "~"
+            if current is None or "$" in target or target == "-":
+                current = None
+            else:
+                candidate = (current / Path(target).expanduser()).resolve()
+                current = candidate if candidate.is_dir() else None
+            continue
         for index, token in enumerate(tokens[:-1]):
             if Path(token).name == "agent_workflow.py":
-                found.append(tokens[index + 1 :])
+                found.append((tokens[index + 1 :], current))
                 break
     return found
+
+
+def workflow_invocations(command: str) -> list[list[str]]:
+    """The arguments of each call of this tool in a shell command (subcommand first)."""
+    return [args for args, _ in workflow_calls(command, Path.cwd())]
 
 
 def _option(args: list[str], name: str) -> str | None:
@@ -1870,9 +2009,9 @@ def _option(args: list[str], name: str) -> str | None:
 
 
 def _command_dir(command: str, cwd: Path) -> Path:
-    match = _CD_PREFIX.match(command)
-    if match:
-        return (cwd / Path(match.group(1)).expanduser()).resolve()
+    tokens = _tokens(_SEGMENTS.split(command)[0])
+    if tokens[:1] == ["cd"] and len(tokens) == 2:
+        return (cwd / Path(tokens[1]).expanduser()).resolve()
     for segment in _SEGMENTS.split(command):
         tokens = _tokens(segment)
         for index, token in enumerate(tokens[:-2]):
@@ -1913,9 +2052,10 @@ def _raw_publish(directory: Path, role: str, text: str, tool: str) -> str | None
     return None
 
 
-def _session_policy(payload: dict, invocations: list[list[str]], cwd: Path) -> str | None:
-    """Bind an implementer session to the run that it starts or resumes."""
+def _session_policy(payload: dict, calls: list[tuple[list[str], Path | None]], cwd: Path) -> str | None:
+    """Bind an implementer session to the run that it starts or resumes, and keep its commands on that run."""
     session = str(payload.get("session_id") or "")
+    invocations = [args for args, _ in calls]
     for args in invocations:
         if args[:1] not in (["start"], ["resume"]):
             continue
@@ -1930,18 +2070,18 @@ def _session_policy(payload: dict, invocations: list[list[str]], cwd: Path) -> s
             return "the hook input has no session id, so the session cannot be bound to a run"
         if args[0] == "resume" or not exists:
             bind_session(main, session, name)
-    for args in invocations:
+    for args, directory in calls:
         if not args or args[0] not in RUN_MUTATIONS:
             continue
-        main = _main_or_none(cwd)
-        if main is None:
-            continue
+        unknown = f"cannot tell which run `{args[0]}` changes: run it in the run's worktree, or pass --work-name"
         target = _option(args, "--work-name")
+        main = _main_or_none(directory or cwd)
         if target is None:
-            top = toplevel(cwd)
-            target = top.name if top is not None and top.parent == (main / WORKTREE_DIR).resolve() else None
-        if target is None:
-            continue  # the tool itself refuses a run-specific command without a run
+            top = toplevel(directory) if directory is not None else None
+            inside = main is not None and top is not None and top.parent == (main / WORKTREE_DIR).resolve()
+            target = top.name if inside else None
+        if target is None or main is None:
+            return unknown
         bound = bound_run(main, session) if session else None
         if bound != target:
             return (
@@ -1981,7 +2121,8 @@ def decide(payload: Any) -> str | None:
     if tool == "Bash":
         command = str(tool_input.get("command") or "")
         directory = _command_dir(command, cwd)
-        invocations = workflow_invocations(command)
+        calls = workflow_calls(command, cwd)
+        invocations = [args for args, _ in calls]
         subcommands = [args[0] for args in invocations if args]
         if ".state.json" in command and not subcommands:
             return "run records change only through scripts/agent_workflow.py"
@@ -2001,7 +2142,7 @@ def decide(payload: Any) -> str | None:
         if role == "implementer":
             if any(sub in REVIEWER_COMMANDS for sub in subcommands):
                 return "the implementer cannot record review results"
-            reason = _session_policy(payload, invocations, directory)
+            reason = _session_policy(payload, calls, cwd)
             if reason:
                 return reason
         if is_push_command(command):

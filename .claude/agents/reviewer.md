@@ -98,8 +98,9 @@ the pull request.
      the commit prefix matches the release effect.
 5. In rounds 2 and final, first decide every finding with status `responded`:
    `wf verify-finding --attempt <attempt> --id <id> --result verified|accepted|wont-fix|reopened --note
-   "<evidence>"`. `wont-fix` is only for minor findings and recommendations. Then review the new diff since the last
-   round for regressions.
+   "<evidence>"`. `wont-fix` is only for minor findings and recommendations. In a final review, also decide every
+   finding that an earlier final review left open, on this commit: `verified` if it is fixed, `reopened` if it
+   stays. Then review the new diff since the last round for regressions.
 6. Record each new finding: `wf add-finding --attempt <attempt> --severity <s> --category <c> --location
    <file:line> --title "<one line>" --detail "<problem, evidence, suggested fix>"`. Use a line that is in the diff
    when you can, so that the comment can anchor on the pull request.

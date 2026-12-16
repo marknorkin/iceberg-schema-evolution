@@ -82,6 +82,11 @@ from `origin/main` and installs the git pre-push hook (`wf install-hooks`). Then
 `uv sync --all-groups` and `uv run pre-commit install`. All later commands run in the worktree; `wf` finds the run
 from there.
 
+If `wf worktree` reports that the pre-push hook is not installed (a shared `core.hooksPath`), or `pre-commit install`
+refuses for the same reason, do not change any git setting. Show the user the block that `wf install-hooks` prints:
+the user adds it to the shared hook, and `wf install-hooks` then verifies it. Until then, `wf push` refuses. Run the
+format and lint checks yourself before each commit (`uv run ruff check --fix .`, `uv run ruff format .`).
+
 ## Step 3: Implement
 
 1. Follow the existing pipeline (load, materialize, read, plan, apply) and module boundaries. Prefer existing
@@ -112,7 +117,9 @@ read-only.
    A critical or major finding must be fixed unless the user decides otherwise. Commit, run `wf checks --role
    implementer`, then request the next round.
 5. After the final review:
-   - `approved`: go to step 5. Do not change code. If you must, commit and request a new final review.
+   - `approved`: go to step 5. Do not change code. If you must (for example to fix a minor finding), commit, run
+     `wf checks --role implementer` and request a new final review. Its reviewer decides again every finding that
+     the earlier final review left open; only the ones it keeps go to the pull request.
    - `rejected` (critical or major still open): stop and ask the user what to do.
 
 ## Step 5: Publish
