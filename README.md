@@ -56,6 +56,15 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
   * **With `--allow-format-upgrade`:** The upgrade is committed in the **same transaction** as the table's other changes, applied first so they follow the new version's rules.
   * A declared version **lower** than the target's always fails: Iceberg tables cannot be downgraded. A table whose files don't declare `format-version` is never upgraded.
 
+**Stopping a run:** on SIGTERM (`docker stop`, Kubernetes, `timeout`, a cancelled CI job) the tool prints
+`Terminated by SIGTERM.`, stops its local Spark session, removes its private working directory and exits with code
+143. Tables already committed keep their changes (see Atomicity below). A SIGTERM that arrives while Spark is starting
+takes effect once it has started: about a second with the Docker image or `SCHEMA_EVOLUTION_JARS_DIR`, but on a pip
+install with an empty Ivy cache, starting includes downloading the Spark jars. If a short grace period runs out first
+and the tool is killed (SIGKILL), its working directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you)
+is left behind and can be deleted. Pre-fetching the jars (see
+[Corporate & air-gapped networks](#-corporate--air-gapped-networks)) avoids the wait.
+
 **Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables: if a later table fails, earlier tables keep their changes.
 
 ## 📥 Installation

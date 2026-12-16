@@ -60,6 +60,12 @@ def deferred() -> Iterator[None]:
     """
     Holds back the SystemExit of a termination signal until the block has finished, then raises it. Only for steps
     that end on their own (such as a process launch): the run stops as soon as the block is done.
+
+    The cost: the signal waits for the whole step. For the Spark launch that is about a second with pre-downloaded
+    jars (the Docker image), but with spark.jars.packages and a cold Ivy cache (or a slow mirror) the launch includes
+    the jar download, which can outlast a short grace period (docker stop: 10 s, Kubernetes: 30 s). The SIGKILL that
+    follows is still safe for the JVM (launch_gateway's cleanup never runs, so the JVM gets its connection file and
+    exits when its stdin closes), but the run dir is left in $TMPDIR (mode 0700, safe to delete).
     """
     global _deferring, _pending
     _deferring += 1

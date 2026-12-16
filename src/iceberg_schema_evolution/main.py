@@ -68,11 +68,19 @@ def main(argv: list[str] = None):
         console.print("\n[bold green]✅ Schema Evolution Completed Successfully![/bold green]")
         sys.exit(0)
 
+    except SystemExit:
+        # The signal's own SystemExit (from the handler, or held back during the Spark launch): say why the run stopped,
+        # so output that ends in a plan or "in sync" line isn't read as a success.
+        signum = termination.received()
+        if signum is not None:
+            _print_terminated(console, signum)
+        raise
+
     except Exception as e:
         signum = termination.received()
         if signum is not None:
             # A signal interrupted a call into Spark (py4j): the error it left behind is a consequence, not the cause.
-            console.print(f"\n[bold yellow]Terminated by {signal.Signals(signum).name}.[/bold yellow]")
+            _print_terminated(console, signum)
             logger.debug(f"Error after the termination signal: {e}")
             sys.exit(termination.exit_code(signum))
         console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
@@ -82,6 +90,10 @@ def main(argv: list[str] = None):
         if args.mode == "apply":
             sys.stderr.write(visible(traceback.format_exc(), multiline=True))
         sys.exit(1)
+
+
+def _print_terminated(console: Console, signum: int) -> None:
+    console.print(f"\n[bold yellow]Terminated by {signal.Signals(signum).name}.[/bold yellow]")
 
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):

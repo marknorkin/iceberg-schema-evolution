@@ -549,3 +549,39 @@ def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monke
     assert "Terminated by SIGTERM." in text
     assert "CRITICAL FAILURE" not in text
     assert "does not exist in the JVM" not in text
+
+
+def _run_main(pipeline_args, monkeypatch, pipeline) -> tuple[int, str]:
+    out = Console(record=True, width=200, file=io.StringIO())
+    monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
+    monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
+    pipeline_args.log_level = "INFO"
+    with (
+        patch("iceberg_schema_evolution.main.parse_args", return_value=pipeline_args),
+        patch("iceberg_schema_evolution.main.run_schema_evolution_pipeline", side_effect=pipeline),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        main([])
+    return exit_info.value.code, out.export_text()
+
+
+def test_main_reports_a_termination_whose_exit_propagates(pipeline_args, monkeypatch):
+    """SIGTERM in plain Python code (or held back during the Spark launch): its own SystemExit(143) reaches main()."""
+
+    def terminated(_args, console, _allow_drops):
+        console.print("✨ Target Catalog is already in sync.")
+        signal.raise_signal(signal.SIGTERM)
+
+    code, text = _run_main(pipeline_args, monkeypatch, terminated)
+
+    assert code == 143
+    assert text.rstrip().endswith("Terminated by SIGTERM.")
+    assert "Completed Successfully" not in text
+
+
+def test_main_says_nothing_about_termination_after_a_normal_run(pipeline_args, monkeypatch):
+    code, text = _run_main(pipeline_args, monkeypatch, lambda *_: None)
+
+    assert code == 0
+    assert "Completed Successfully" in text
+    assert "Terminated" not in text
