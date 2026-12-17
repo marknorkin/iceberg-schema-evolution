@@ -4,7 +4,7 @@ import pytest
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import SortOrder
-from pyiceberg.transforms import DayTransform
+from pyiceberg.transforms import DayTransform, IdentityTransform
 from pyiceberg.types import (
     IntegerType,
     ListType,
@@ -327,11 +327,48 @@ def test_apply_unsupported_schema_change_fails_before_any_change(target_ice_cata
     assert [f.name for f in unchanged.schema().fields] == ["device"]
 
 
-def create_table_meta(schema: Schema) -> IcebergMetadata:
+def create_table_meta(schema: Schema, partition_spec: PartitionSpec | None = None) -> IcebergMetadata:
     return IcebergMetadata(
         resource_type=IcebergSupportedObjectType.TABLE,
         schema=schema,
         properties={},
-        partition_spec=PartitionSpec(),
+        partition_spec=partition_spec or PartitionSpec(),
         sort_order=SortOrder(fields=[]),
     )
+
+
+def test_apply_partition_on_nested_field_resolves_the_full_path(target_ice_catalog, unique_db_name):
+    """
+    Scenario: Partition an unpartitioned table by identity(device.os). The desired spec's source id is the local
+              run's, and only the dotted name 'device.os' (not the leaf 'os') finds the column in the target.
+    Result: The target is partitioned by device.os, and diffing again finds nothing.
+    """
+    # given
+    table = create_target_table(
+        target_ice_catalog,
+        unique_db_name,
+        "nested_partition",
+        Schema(
+            NestedField(1, "a", IntegerType()), NestedField(2, "device", StructType(NestedField(3, "os", StringType())))
+        ),
+    )
+    desired_schema = Schema(
+        NestedField(1, "a", IntegerType()), NestedField(2, "device", StructType(NestedField(5, "os", StringType())))
+    )
+    desired = create_table_meta(
+        desired_schema,
+        PartitionSpec(PartitionField(source_id=5, field_id=1000, transform=IdentityTransform(), name="device_os")),
+    )
+    current = create_table_meta(table.schema())
+    diff = calculate_table_diff(current, desired)
+    assert diff.partition_spec_changed is True
+
+    # when
+    apply_diff_to_table(table, diff, allow_drops=False)
+
+    # then
+    updated = target_ice_catalog.load_table(f"{unique_db_name}.nested_partition")
+    assert [(updated.schema().find_column_name(f.source_id), f.name) for f in updated.spec().fields] == [
+        ("device.os", "device_os")
+    ]
+    assert calculate_table_diff(create_table_meta(updated.schema(), updated.spec()), desired).has_changes is False

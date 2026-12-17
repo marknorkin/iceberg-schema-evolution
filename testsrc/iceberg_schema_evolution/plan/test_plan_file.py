@@ -289,12 +289,14 @@ def test_another_tool_version_is_refused(tmp_path):
         plan_file.read_plan_file(str(path), "1.2.4")
 
 
-@pytest.mark.parametrize("version", [2, 0, "1", True, None, 1.0])
+@pytest.mark.parametrize("version", [1, 3, 0, "2", True, None, 2.0])
 def test_another_format_version_is_refused(tmp_path, version):
     path = _write(tmp_path, plan_file.build_plan_document(_context(), _plans()))
     _rewrite(path, lambda d: d.update(format_version=version), redigest=True)
 
-    with pytest.raises(PlanFileError, match="format version .*reads only version 1"):
+    with pytest.raises(
+        PlanFileError, match=f"format version .*reads only version {plan_file.PLAN_FILE_FORMAT_VERSION}"
+    ):
         plan_file.read_plan_file(str(path), TOOL)
 
 
@@ -332,7 +334,7 @@ def test_an_edited_plan_with_a_recomputed_digest_is_still_refused(tmp_path):
         (b'{"format_version": NaN}', "not valid JSON"),
         # Python <= 3.13 stops parsing; 3.14 parses it, and the top level is then not an object: refused either way.
         (b"[" * 100_000 + b"]" * 100_000, "not valid JSON|top level is not a JSON object"),
-        (b'{"format_version": 1, "tool_version": "1.2.3"}', "unexpected fields"),
+        (b'{"format_version": %d, "tool_version": "1.2.3"}' % plan_file.PLAN_FILE_FORMAT_VERSION, "unexpected fields"),
     ],
 )
 def test_malformed_files_are_refused(tmp_path, content, message):

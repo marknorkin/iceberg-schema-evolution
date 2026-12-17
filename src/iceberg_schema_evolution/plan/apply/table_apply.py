@@ -133,9 +133,10 @@ def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) ->
         # 2. Add Desired Fields
         for field in diff.desired_partition_spec.fields:
             try:
-                # Map Source ID -> Column Name (Critical for portability)
-                source_col = diff.desired_schema.find_field(field.source_id)
-                column_name = source_col.name
+                # Map Source ID -> full dotted column name ('device.os', not the leaf 'os'): ids are not portable
+                column_name = diff.desired_schema.find_column_name(field.source_id)
+                if column_name is None:
+                    raise ValueError(f"no column with field id {field.source_id} in the desired schema")
 
                 spec_txn.add_field(
                     source_column_name=column_name, transform=field.transform, partition_field_name=field.name
