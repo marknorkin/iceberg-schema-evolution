@@ -4,6 +4,7 @@ from typing import Any
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import SortOrder
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.types import IcebergType, ListType, MapType, NestedField, StructType
 
 from iceberg_schema_evolution.models import (
@@ -251,7 +252,12 @@ def _check_sort_order_changes(diff: TableDiff, current: IcebergMetadata, desired
 
 
 def _partition_fields(meta: IcebergMetadata) -> list[tuple[str, str, str]]:
-    return [(_source_name(meta, f.source_id), str(f.transform), f.name) for f in meta.partition_spec.fields]
+    # 'void' fields are skipped: format v1 keeps a removed partition field as one, and it partitions nothing
+    return [
+        (_source_name(meta, f.source_id), str(f.transform), f.name)
+        for f in meta.partition_spec.fields
+        if not isinstance(f.transform, VoidTransform)
+    ]
 
 
 def _sort_fields(meta: IcebergMetadata) -> list[tuple[str, str, str, str]]:

@@ -1,7 +1,7 @@
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
 
 from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
@@ -644,3 +644,23 @@ def test_partition_and_sort_on_another_column_are_changes():
     assert diff.partition_spec_changed is True
     assert diff.desired_partition_spec == desired.partition_spec
     assert diff.sort_order_changed is True
+
+
+def test_void_partition_fields_are_not_a_change():
+    """
+    Scenario: A format v1 target keeps a removed partition field as a 'void' transform ('country' here).
+    Result: Not a change: the void field partitions nothing, and apply could never remove it.
+    """
+    # given
+    current, desired, _ = _reordered_ids_metas(partition="device.os", sort="device.os")
+    country = current.schema.find_field("country").field_id
+    current.partition_spec = PartitionSpec(
+        PartitionField(source_id=country, field_id=1000, transform=VoidTransform(), name="p_1000"),
+        *[PartitionField(f.source_id, 1001, f.transform, f.name) for f in current.partition_spec.fields],
+    )
+
+    # when
+    diff = calculate_table_diff(current, desired)
+
+    # then
+    assert diff.partition_spec_changed is False

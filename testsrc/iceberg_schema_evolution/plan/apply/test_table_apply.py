@@ -4,7 +4,7 @@ import pytest
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import SortOrder
-from pyiceberg.transforms import DayTransform, IdentityTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
 from pyiceberg.types import (
     IntegerType,
     ListType,
@@ -372,3 +372,154 @@ def test_apply_partition_on_nested_field_resolves_the_full_path(target_ice_catal
         ("device.os", "device_os")
     ]
     assert calculate_table_diff(create_table_meta(updated.schema(), updated.spec()), desired).has_changes is False
+
+
+# Partition evolution on format v1 and v2. In v1 a removed partition field stays in the spec as a 'void' transform
+# under its old name, so re-adding that name in the same update collided ('Cannot add duplicate partition field name').
+
+
+def _partition_schema(first_id: int) -> Schema:
+    return Schema(
+        NestedField(first_id, "a", IntegerType()),
+        NestedField(first_id + 1, "b", StringType()),
+        NestedField(first_id + 2, "ts", TimestampType()),
+    )
+
+
+def _spec(schema: Schema, *fields: tuple[str, str, str]) -> PartitionSpec:
+    transforms = {"identity": IdentityTransform(), "day": DayTransform(), "bucket[4]": BucketTransform(4)}
+    return PartitionSpec(
+        *[
+            PartitionField(
+                source_id=schema.find_field(column).field_id, field_id=1000 + i, transform=transforms[t], name=n
+            )
+            for i, (column, t, n) in enumerate(fields)
+        ]
+    )
+
+
+def _spec_fields(table, include_void: bool = False) -> list[tuple[str, str, str]]:
+    return [
+        (table.schema().find_column_name(f.source_id), str(f.transform), f.name)
+        for f in table.spec().fields
+        if include_void or str(f.transform) != "void"
+    ]
+
+
+def _create_partitioned_table(catalog, db, format_version, *fields):
+    catalog.create_namespace(db)
+    schema = _partition_schema(1)
+    return catalog.create_table(
+        identifier=f"{db}.partitioned",
+        schema=schema,
+        partition_spec=_spec(schema, *fields),
+        properties={"format-version": str(format_version)},
+    )
+
+
+def _evolve_partitioning(catalog, table, *desired_fields):
+    """Diffs the table against a local-run-like desired state (other field ids), applies, and checks convergence."""
+    desired_schema = _partition_schema(101)
+    desired = create_table_meta(desired_schema, _spec(desired_schema, *desired_fields))
+    diff = calculate_table_diff(create_table_meta(table.schema(), table.spec()), desired)
+    assert diff.partition_spec_changed is True
+
+    versions_before = len(table.metadata.metadata_log)
+
+    apply_diff_to_table(table, diff, allow_drops=False)
+
+    updated = catalog.load_table(table.name())
+    assert len(updated.metadata.metadata_log) == versions_before + 1  # one commit, also when the spec updates twice
+    assert _spec_fields(updated) == list(desired_fields)
+    assert calculate_table_diff(create_table_meta(updated.schema(), updated.spec()), desired).has_changes is False
+    return updated
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_apply_partition_change_to_another_column(target_ice_catalog, unique_db_name, format_version):
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, format_version, ("a", "identity", "a"))
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, ("b", "identity", "b"))
+
+    # then
+    expected = [("a", "void", "a"), ("b", "identity", "b")] if format_version == 1 else [("b", "identity", "b")]
+    assert _spec_fields(updated, include_void=True) == expected
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_apply_partition_field_added_keeps_the_existing_one(target_ice_catalog, unique_db_name, format_version):
+    """Result: 'a' is kept as it is (same partition field id), not removed and re-added."""
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, format_version, ("a", "identity", "a"))
+    a_field_id = table.spec().fields[0].field_id
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, ("a", "identity", "a"), ("b", "identity", "b"))
+
+    # then
+    assert _spec_fields(updated, include_void=True) == [("a", "identity", "a"), ("b", "identity", "b")]
+    assert updated.spec().fields[0].field_id == a_field_id
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+@pytest.mark.parametrize(
+    "current, desired",
+    [
+        # same name, another source column
+        ([("a", "identity", "p")], [("b", "identity", "p")]),
+        # same name and column, another transform
+        ([("ts", "day", "p")], [("a", "identity", "a"), ("ts", "bucket[4]", "p")]),
+        # same fields, another order: the order is part of the spec
+        ([("a", "identity", "a"), ("b", "identity", "b")], [("b", "identity", "b"), ("a", "identity", "a")]),
+    ],
+    ids=["other-column", "other-transform", "reordered"],
+)
+def test_apply_partition_change_reusing_a_removed_name(
+    target_ice_catalog, unique_db_name, format_version, current, desired
+):
+    """Result: The removed field's name is free for the new field (on v1, the void field left behind is renamed)."""
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, format_version, *current)
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, *desired)
+
+    # then
+    voids = [f for f in _spec_fields(updated, include_void=True) if f[1] == "void"]
+    assert len(voids) == (1 if format_version == 1 else 0)
+    assert all(name not in {n for _, _, n in desired} for _, _, name in voids)
+
+
+def test_apply_v1_partition_round_trip_re_adds_a_removed_field(target_ice_catalog, unique_db_name):
+    """
+    Scenario: v1 table: identity(a) -> identity(b) -> identity(a). After the first change 'a' is a void field.
+    Result: 'a' is partitioned by again (the void field is renamed out of the way), and no diff is left.
+    """
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, 1, ("a", "identity", "a"))
+    table = _evolve_partitioning(target_ice_catalog, table, ("b", "identity", "b"))
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, ("a", "identity", "a"))
+
+    # then
+    assert [f for f in _spec_fields(updated, include_void=True) if f[2] == "a"] == [("a", "identity", "a")]
+    assert ("b", "void", "b") in _spec_fields(updated, include_void=True)
+
+
+def test_apply_partition_field_on_unknown_desired_column_fails(target_ice_catalog, unique_db_name):
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, 2, ("a", "identity", "a"))
+    diff = TableDiff(
+        has_changes=True,
+        partition_spec_changed=True,
+        desired_partition_spec=PartitionSpec(PartitionField(999, 1000, IdentityTransform(), "x")),
+        desired_schema=_partition_schema(101),
+    )
+
+    # when / then
+    with pytest.raises(ValueError, match="Partition field 'x': no column with field id 999"):
+        apply_diff_to_table(table, diff, allow_drops=False)
+    assert _spec_fields(target_ice_catalog.load_table(table.name())) == [("a", "identity", "a")]

@@ -1,6 +1,9 @@
 import logging
+from typing import Any
 
+from pyiceberg.partitioning import PartitionField
 from pyiceberg.table import Table, Transaction
+from pyiceberg.transforms import Transform, VoidTransform
 
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 
@@ -120,27 +123,56 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
 
 
 def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) -> None:
+    """
+    Changes only the partition fields that differ. Fields are matched by (source column name, transform, name), as in
+    table_diff._partition_fields: the longest prefix of the desired spec found in the current spec, in order, is kept as
+    it is (field ids too); every other current field is removed and the rest of the desired spec is added.
+
+    Removing everything and re-adding it fails on format v1, where a removed field stays in the spec as a 'void'
+    transform under its old name, and on any version when an added field reuses a removed field's name. Such a plan
+    is applied as two spec updates in the same transaction (one commit): the removals, then the additions. PyIceberg
+    then renames a v1 void field out of the way ('<name>_<field id>') when its name is added again.
+    """
     if not diff.desired_partition_spec or not diff.desired_schema:
         logger.info("  ! Warning: Partition changed but missing desired spec/schema info. Skipping.")
         return
 
+    desired = [_desired_partition_field(diff, field) for field in diff.desired_partition_spec.fields]
+    current_schema = txn.table_metadata.schema()
+    current = [
+        (current_schema.find_column_name(field.source_id), str(field.transform), field.name)
+        for field in txn.table_metadata.spec().fields
+        if not isinstance(field.transform, VoidTransform)
+    ]
+
+    kept: list[int] = []
+    for column_name, transform, name in desired:
+        start = kept[-1] + 1 if kept else 0
+        match = next((i for i in range(start, len(current)) if current[i] == (column_name, str(transform), name)), None)
+        if match is None:
+            break
+        kept.append(match)
+    to_remove = [name for i, (_, _, name) in enumerate(current) if i not in kept]
+    to_add = desired[len(kept) :]
+
+    logger.info(f"  - Partition fields: keeping {len(kept)}, removing {to_remove}, adding {[f[2] for f in to_add]}")
+    if {name for _, _, name in to_add} & set(to_remove):
+        with txn.update_spec() as spec_txn:
+            for name in to_remove:
+                spec_txn.remove_field(name)
+        to_remove = []
     with txn.update_spec() as spec_txn:
-        # 1. Clear existing fields
-        current_field_names = {f.name for f in table.spec().fields}
-        for field_name in current_field_names:
-            spec_txn.remove_field(field_name)
+        for name in to_remove:
+            spec_txn.remove_field(name)
+        for column_name, transform, name in to_add:
+            spec_txn.add_field(source_column_name=column_name, transform=transform, partition_field_name=name)
 
-        # 2. Add Desired Fields
-        for field in diff.desired_partition_spec.fields:
-            try:
-                # Map Source ID -> full dotted column name ('device.os', not the leaf 'os'): ids are not portable
-                column_name = diff.desired_schema.find_column_name(field.source_id)
-                if column_name is None:
-                    raise ValueError(f"no column with field id {field.source_id} in the desired schema")
 
-                spec_txn.add_field(
-                    source_column_name=column_name, transform=field.transform, partition_field_name=field.name
-                )
-            except ValueError:
-                logger.error(f"  ! Error: Could not resolve partition field source_id={field.source_id}")
-                raise
+def _desired_partition_field(diff: TableDiff, field: PartitionField) -> tuple[str, Transform[Any, Any], str]:
+    # Source id -> full dotted column name ('device.os', not the leaf 'os'): ids are not portable
+    column_name = diff.desired_schema.find_column_name(field.source_id) if diff.desired_schema else None
+    if column_name is None:
+        raise ValueError(
+            f"Partition field '{field.name}': no column with field id {field.source_id} in the desired schema"
+        )
+    return column_name, field.transform, field.name
