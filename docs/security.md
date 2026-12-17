@@ -86,7 +86,8 @@ On the pip path, the jars are as trustworthy as the repository Ivy downloads fro
 installed package: inside the jars directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y |
 sha256sum -c` (without `--spark-line`, `jars list` prints every line's jars, and the check fails on the ones a
 single-line directory doesn't hold; on macOS, use `shasum -a 256 -c`). You can also check the tarball before unpacking it with
-`sha256sum --ignore-missing -c SHA256SUMS` from the release. Keep the jars directory writable only by you, because the
+`sha256sum --ignore-missing -c SHA256SUMS` from the release, after checking the provenance of the tarball and
+`SHA256SUMS` ([Verifying a release](#verifying-a-release)). Keep the jars directory writable only by you, because the
 hashes are not checked again at run time. In the image, the jars directory belongs to root and the
 tool runs as an unprivileged user.
 
@@ -172,3 +173,56 @@ workflow: a dry-run job, then an apply job behind a GitHub Environment with requ
   between, the apply does something other than what was reviewed. Compare the plan the apply prints with the reviewed
   one.
 - **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.
+
+## Verifying a release
+
+Releases after 0.1.6 are signed in the release workflow ([`release.yaml`](../.github/workflows/release.yaml)) with
+short-lived Sigstore certificates bound to this repository. No long-lived signing keys exist. Earlier releases carry
+none of the attestations below.
+
+| What | Attestation | Check it with |
+|---|---|---|
+| Wheel and sdist on PyPI | PEP 740 publish attestation (Trusted Publishing identity) | PyPI's file page, `pypi-attestations`, or `gh attestation verify` |
+| Wheel, sdist, `spark-jars-*.tar.gz` and `SHA256SUMS` on the GitHub Release | SLSA build provenance | `gh attestation verify` |
+| Docker images (`ghcr.io/marknorkin/iceberg-schema-evolution`, every tag) | SLSA build provenance, stored on GitHub and pushed next to the image | `gh attestation verify oci://...` |
+
+`gh attestation verify` checks the signature, that the file's (or image's) digest is the one that was signed, and
+which repository and workflow signed it. `--signer-workflow` pins the workflow as well:
+
+```bash
+REPO=marknorkin/iceberg-schema-evolution
+WORKFLOW=$REPO/.github/workflows/release.yaml
+
+# A Docker image (any tag of it: the attestation is bound to the digest the tag points to)
+gh attestation verify oci://ghcr.io/$REPO:X.Y.Z-spark4.1 --repo $REPO --signer-workflow $WORKFLOW
+
+# Release assets
+gh release download vX.Y.Z --repo $REPO --dir release
+gh attestation verify release/spark-jars-vX.Y.Z-spark4.1.tar.gz --repo $REPO --signer-workflow $WORKFLOW
+gh attestation verify release/SHA256SUMS --repo $REPO --signer-workflow $WORKFLOW
+(cd release && sha256sum --ignore-missing -c SHA256SUMS)   # every other asset, through the attested SHA256SUMS
+
+# The wheel pip installs is the same file as the release's
+pip download iceberg-schema-evolution==X.Y.Z --no-deps --dest wheel
+gh attestation verify wheel/*.whl --repo $REPO --signer-workflow $WORKFLOW
+```
+
+**PyPI provenance.** On a file's page on pypi.org (*Download files*, then the file), the *Provenance* section shows the
+publisher: this repository, `release.yaml` and the `pypi` environment. To check it from the command line, with
+[`pypi-attestations`](https://github.com/pypi/pypi-attestations):
+
+```bash
+pypi-attestations verify pypi --repository https://github.com/marknorkin/iceberg-schema-evolution \
+  pypi:iceberg_schema_evolution-X.Y.Z-py3-none-any.whl
+```
+
+The raw provenance is served by PyPI's Integrity API:
+`https://pypi.org/integrity/iceberg-schema-evolution/X.Y.Z/<filename>/provenance`.
+
+**Release immutability.** Release assets are uploaded to a draft before the release is published, and are never
+replaced. With GitHub's Immutable Releases enabled on the repository, a published release's tag and assets can't be
+changed, and GitHub adds its own release attestation, which `gh release verify vX.Y.Z --repo $REPO` and
+`gh release verify-asset vX.Y.Z <file> --repo $REPO` check.
+
+The images also carry BuildKit's own provenance and SBOM (`docker buildx imagetools inspect --format
+'{{json .Provenance}}' <image>`). Those are unsigned; the GitHub attestation above is the signed one.

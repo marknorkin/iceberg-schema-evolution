@@ -12,9 +12,14 @@ name: Release
 # Prereleases come from alpha/* and beta/* branches: PyPI X.Y.Z{a,b}N and images
 # X.Y.Z-beta.N[-sparkA.B]; they never move a floating tag.
 #
+# Provenance (docs/security.md, "Verifying a release"): the wheel and sdist carry PEP 740 attestations on PyPI, and
+# every image, the wheel/sdist and the release assets carry a Sigstore-signed SLSA build provenance attestation
+# (`gh attestation verify ... --repo <owner>/<repo>`). The GitHub Release is created as a draft, gets its assets, and
+# only then is published, so it works with Immutable Releases (assets and tag locked once published).
+#
 # One-time setup:
 #   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
-#   - GHCR: nothing; GITHUB_TOKEN is used.
+#   - GHCR: nothing; GITHUB_TOKEN is used. Image publishing runs in the "release" environment (required reviewer).
 #   - Rulesets: main requires a PR and the `ci-ok` check; v* tags can't be moved or deleted.
 #     Releases never push to main: semantic-release only creates the tag, which needs no bypass.
 #
@@ -51,6 +56,8 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: write # push the tag, create the GitHub Release and upload its assets
+      id-token: write # Sigstore signing certificate for the provenance attestation
+      attestations: write # store the attestation in this repository
     outputs:
       released: ${{ steps.semver.outputs.release_needed }}
       tag: ${{ steps.semver.outputs.tag }}
@@ -100,16 +107,18 @@ jobs:
             echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
           fi
 
-      # Tag-only release: tags the merge commit, pushes only the tag and creates the GitHub Release; its notes are
-      # the changelog. Nothing is committed to main, so CI needs no ruleset bypass. The build below reads the version
-      # from that tag (hatch-vcs). The checkout keeps no credentials (persist-credentials: false): this step is the
-      # only one that pushes, and semantic-release authenticates the push with GH_TOKEN itself
-      # ([tool.semantic_release.remote] in pyproject.toml).
-      - name: Create release
+      # Tag-only: tags the merge commit and pushes only the tag. Nothing is committed to main, so CI needs no ruleset
+      # bypass, and no GitHub Release is created here (--no-vcs-release): the last step creates it as a draft. The
+      # build below reads the version from that tag (hatch-vcs). The checkout keeps no credentials
+      # (persist-credentials: false): this step is the only one that pushes, and semantic-release authenticates the
+      # push with GH_TOKEN itself ([tool.semantic_release.remote] in pyproject.toml).
+      - name: Create tag
         if: steps.semver.outputs.release_needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uv run --project .github/release-tools --frozen semantic-release version --skip-build --no-commit --no-changelog
+        run: >-
+          uv run --project .github/release-tools --frozen
+          semantic-release version --skip-build --no-commit --no-changelog --no-vcs-release
 
       - name: Build wheel and sdist
         if: steps.semver.outputs.release_needed == 'true'
@@ -148,26 +157,52 @@ jobs:
           uv run --frozen --no-dev python -m iceberg_schema_evolution.compat notes > compatibility.md
           cat compatibility.md
 
-      - name: Attach artifacts to the GitHub Release
+      - name: Release assets and checksums
         if: steps.semver.outputs.release_needed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.semver.outputs.tag }}
           LINES: ${{ steps.lines.outputs.lines }}
         run: |
           (cd dist && sha256sum -- *) > SHA256SUMS
-          bundles=()
+          mkdir bundles
           for line in $LINES; do
-            bundle="spark-jars-${TAG}-spark${line}.tar.gz"
+            bundle="bundles/spark-jars-${TAG}-spark${line}.tar.gz"
             tar -czf "$bundle" -C "jars/spark${line}" .
-            sha256sum "$bundle" >> SHA256SUMS
-            bundles+=("$bundle")
+            (cd bundles && sha256sum -- "${bundle#bundles/}") >> SHA256SUMS
           done
           (cd jars && sha256sum -- */*.jar) >> SHA256SUMS
           sha256sum compatibility.json >> SHA256SUMS
-          gh release upload "$TAG" dist/* "${bundles[@]}" compatibility.json SHA256SUMS --clobber
-          { gh release view "$TAG" --json body --jq .body; echo; cat compatibility.md; } > notes.md
-          gh release edit "$TAG" --notes-file notes.md
+          cat SHA256SUMS
+
+      # One Sigstore-signed SLSA provenance attestation for every file a user downloads from the release or PyPI
+      # (SHA256SUMS covers compatibility.json and the individual jars too).
+      - name: Attest build provenance
+        if: steps.semver.outputs.release_needed == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*
+            bundles/*
+            SHA256SUMS
+
+      # The notes are semantic-release's (the changelog) plus the compatibility table. Draft first, upload, then
+      # publish: once published, an immutable release can't take more assets, and the upload never overwrites an
+      # existing asset. A re-run after a failure here finds the tag already released and stops at "No release
+      # needed" (docs/versioning.md, "How a release is published").
+      - name: Create the GitHub Release (draft, upload, publish)
+        if: steps.semver.outputs.release_needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.semver.outputs.tag }}
+          PRERELEASE: ${{ steps.semver.outputs.prerelease }}
+        run: |
+          uv run --project .github/release-tools --frozen python .github/scripts/release_notes.py "$TAG" notes.md
+          { echo; echo; cat compatibility.md; } >> notes.md
+          flags=(--draft --verify-tag --title "$TAG" --notes-file notes.md)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" "${flags[@]}"
+          gh release upload "$TAG" dist/* bundles/* compatibility.json SHA256SUMS
+          gh release edit "$TAG" --draft=false
 
       - name: Upload dist
         if: steps.semver.outputs.release_needed == 'true'
@@ -191,7 +226,7 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     environment: pypi
     permissions:
-      id-token: write # PyPI Trusted Publishing (OIDC): no long-lived token stored
+      id-token: write # PyPI Trusted Publishing (OIDC) and the PEP 740 attestations: no long-lived token stored
     steps:
       - name: Download dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -205,6 +240,13 @@ jobs:
           version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
           enable-cache: false # no Actions cache in a job that publishes (cache poisoning)
 
+      # PEP 740 attestations (dist/*.publish.attestation), signed with this job's Trusted Publishing identity;
+      # `uv publish` finds and uploads them next to each file. Only for PyPI: a PYPI_PUBLISH_URL index uses a token,
+      # not Trusted Publishing. uv is already on PATH, so the action installs none of its own.
+      - name: Generate PEP 740 attestations
+        if: vars.PYPI_PUBLISH_URL == ''
+        uses: astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5 # v0.0.8
+
       - name: Publish
         env:
           PYPI_PUBLISH_URL: ${{ vars.PYPI_PUBLISH_URL }}
@@ -214,6 +256,7 @@ jobs:
             uv publish --publish-url "$PYPI_PUBLISH_URL" dist/*
           else
             unset UV_PUBLISH_TOKEN
+            ls dist/*.publish.attestation
             uv publish --trusted-publishing always dist/*
           fi
 
@@ -222,9 +265,13 @@ jobs:
     needs: release
     if: needs.release.outputs.released == 'true'
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    # Required reviewer, like pypi: nothing is pushed to the registry until a maintainer approves.
+    environment: release
     permissions:
       contents: read
-      packages: write # push the images to GHCR
+      packages: write # push the images (and their provenance attestation) to GHCR
+      id-token: write # Sigstore signing certificate for the provenance attestation
+      attestations: write # store the attestation in this repository
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.release.outputs.images) }}
@@ -292,6 +339,7 @@ jobs:
             iceberg-schema-evolution.python=${{ matrix.python }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -307,3 +355,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: true
           sbom: true
+
+      # Signed provenance for the pushed multi-arch index (the digest every tag of this line points to), stored in
+      # this repository and pushed next to the image. The BuildKit provenance/SBOM above are unsigned.
+      # create-storage-record: false, as storage records exist only for organization-owned repositories.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false

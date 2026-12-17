@@ -192,6 +192,25 @@ Push the change to a `beta/<topic>` branch (or `alpha/<topic>`). The release wor
 `X.Y.Z-beta.N[-sparkA.B]`. No floating tag moves. The person who asked for the version can try it on their platform
 before it reaches `main`.
 
+### How a release is published
+
+[`release.yaml`](../.github/workflows/release.yaml) runs the tests, then:
+
+1. semantic-release pushes the tag `vX.Y.Z` (nothing else).
+2. The wheel, sdist and jar bundles are built from the tag, `SHA256SUMS` is written, and a signed build provenance
+   attestation is created for all of them.
+3. The GitHub Release is created as a draft with semantic-release's notes plus the compatibility table, the assets are
+   uploaded, and only then is it published. Assets are never replaced, and with Immutable Releases on, nothing about a
+   published release can change.
+4. After approval in the `pypi` environment: PEP 740 attestations, then `uv publish`. After approval in the `release`
+   environment: one image per Spark line, each with a signed provenance attestation pushed next to it.
+
+How to check all of this: [security.md](security.md#verifying-a-release).
+
+If steps 2–3 fail, the tag exists but nothing reached PyPI or GHCR, and a re-run doesn't resume: it finds the tag
+already released and stops at "No release needed". Delete the draft release (if any) and ship the fix in the next
+release; that version stays unpublished.
+
 ### Upstream canary
 
 [`upstream-canary.yaml`](../.github/workflows/upstream-canary.yaml) runs weekly and keeps a single issue

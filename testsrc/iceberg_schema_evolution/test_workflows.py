@@ -49,3 +49,30 @@ def test_release_workflow_disables_the_uv_cache():
     for workflow, block in _setup_uv_steps():
         if workflow == "release.yaml":
             assert re.search(r"^\s+enable-cache:\s*false\b", block, re.MULTILINE), workflow
+
+
+def _uses_lines() -> list[tuple[str, str]]:
+    paths = [*WORKFLOWS, *sorted((REPO / ".github" / "actions").glob("*/action.y*ml"))]
+    return [
+        (path.name, line.strip())
+        for path in paths
+        for line in path.read_text().splitlines()
+        if re.match(r"^\s*(- )?uses:", line)
+    ]
+
+
+def test_every_action_is_pinned_to_a_full_sha():
+    """The repo's Actions policy requires full-SHA pins; the `# vX.Y.Z` comment is what Dependabot updates."""
+    assert _uses_lines()
+    for workflow, line in _uses_lines():
+        if re.match(r"^(- )?uses: \$/", line):  # this repository (self-repository syntax)
+            continue
+        assert re.match(r"^(- )?uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+)*$", line), f"{workflow}: {line}"
+
+
+def test_release_assets_are_never_replaced():
+    """Draft, upload, publish: with Immutable Releases a published release takes no assets, and none is replaced."""
+    release = (REPO / ".github" / "workflows" / "release.yaml").read_text()
+    assert "--clobber" not in release
+    assert "--no-vcs-release" in release, "semantic-release must not create (and publish) the GitHub Release"
+    assert "gh release create" in release and "--draft" in release

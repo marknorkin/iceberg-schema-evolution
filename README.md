@@ -358,6 +358,8 @@ compatibility table to the release notes.
 
 Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). The security model is in
 [docs/security.md](docs/security.md).
+Release files and images carry signed build provenance, and the PyPI files PEP 740 attestations:
+[how to verify them](docs/security.md#verifying-a-release).
 
 ## 📄 License
 
