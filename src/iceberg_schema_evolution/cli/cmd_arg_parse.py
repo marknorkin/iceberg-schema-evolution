@@ -62,6 +62,21 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--plan-out",
+        metavar="FILE",
+        default=None,
+        help="dry-run only: write the plan to FILE (JSON, no secrets), for a later 'apply --plan FILE'.",
+    )
+
+    parser.add_argument(
+        "--plan",
+        metavar="FILE",
+        default=None,
+        help="apply only: a plan file from 'dry-run --plan-out'. Apply recomputes the plan and changes nothing "
+        "unless it equals the file (same tool version, schema files, target, options and plans).",
+    )
+
+    parser.add_argument(
         "--allow-drops",
         action="store_true",
         help=(
@@ -153,6 +168,10 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
         args = parser.parse_args(argv)
 
     # Post-Parsing Validation
+    if args.plan_out is not None and args.mode != "dry-run":
+        parser.error("--plan-out is for --mode dry-run; apply a saved plan with --plan.")
+    if args.plan is not None and args.mode != "apply":
+        parser.error("--plan is for --mode apply; write a plan with --mode dry-run --plan-out.")
     if args.target_catalog_type == "jdbc":
         _validate_jdbc_args(args, parser)
 

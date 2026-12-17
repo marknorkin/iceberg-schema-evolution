@@ -17,7 +17,8 @@
 #
 # Optional:
 #   MODE, DDL_FORMAT, ALLOW_DROPS, ALLOW_FORMAT_UPGRADE, MAX_FORMAT_VERSION, LOG_LEVEL, S3_REGION,
-#   SPARK_CONF (newline-separated KEY=VALUE), EXTRA_ARGS, SCHEMAS_GIT_SHA
+#   SPARK_CONF (newline-separated KEY=VALUE), EXTRA_ARGS, SCHEMAS_GIT_SHA,
+#   PLAN_OUT (MODE=dry-run: write the plan file there), PLAN (MODE=apply: apply only if the plan still equals it)
 ###############################################################################
 set -euo pipefail
 
@@ -98,6 +99,15 @@ if [[ -n "${MAX_FORMAT_VERSION:-}" ]]; then
     CMD+=(--max-format-version "${MAX_FORMAT_VERSION}")
 fi
 
+# Plan file: dry-run writes it, apply refuses to change anything unless the recomputed plan equals it.
+# The CLI rejects PLAN_OUT outside dry-run and PLAN outside apply.
+if [[ -n "${PLAN_OUT:-}" ]]; then
+    CMD+=(--plan-out "${PLAN_OUT}")
+fi
+if [[ -n "${PLAN:-}" ]]; then
+    CMD+=(--plan "${PLAN}")
+fi
+
 # Extra local Spark config: one KEY=VALUE per line (values may contain spaces), e.g.
 #   SPARK_CONF=$'spark.driver.memory=2g\nspark.sql.shuffle.partitions=4'
 # The tool's jars are pre-baked (SCHEMA_EVOLUTION_JARS_DIR). Ivy repository settings (spark.jars.repositories,
@@ -135,4 +145,7 @@ echo "▶ Running schema evolution CLI (mode=${MODE:-dry-run})"
 echo "  Schemas dir:          ${SCHEMAS_DIR}"
 echo "  Schemas commit (SHA): ${SCHEMAS_GIT_SHA:-not provided}"
 echo "  Target catalog:       ${TARGET_CATALOG_NAME}"
+if [[ -n "${PLAN:-}" ]]; then
+    echo "  Plan file:            ${PLAN}"
+fi
 exec "${CMD[@]}"

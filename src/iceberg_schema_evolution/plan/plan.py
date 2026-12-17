@@ -3,7 +3,7 @@ from dataclasses import replace
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 
-from iceberg_schema_evolution.catalogs.common_catalog_functions import extract_full_metadata
+from iceberg_schema_evolution.catalogs.common_catalog_functions import extract_full_metadata, table_metadata
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
     LoadedDatabase,
     LoadedDDLs,
@@ -161,7 +161,8 @@ def _create_table_plan(
     _check_target_can_write_format_version(table_ident, desired_meta.format_version)
 
     try:
-        current_meta = extract_full_metadata(target_catalog, table_ident)
+        target_table = target_catalog.load_table(f"{table_ident.db}.{table_ident.table}")
+        current_meta = table_metadata(target_table)
         declared = _as_declared(desired_meta, loaded_table.declared_properties)
         # An existing table only changes version when its file declares one.
         _check_readers_support_format_version(table_ident, declared.format_version, max_format_version)
@@ -173,6 +174,7 @@ def _create_table_plan(
             current_metadata=current_meta,
             desired_metadata=desired_meta,
             table_diff=diff,
+            target_table=target_table,
         )
 
     except NoSuchTableError:

@@ -43,6 +43,11 @@ def _version(dist: str) -> str | None:
         return None
 
 
+def tool_version() -> str:
+    """This tool's installed version ("unknown" when it is not installed as a package)."""
+    return _version(DIST_NAME) or "unknown"
+
+
 def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(p) for p in version.split(".")[:2])
 
@@ -82,7 +87,7 @@ def installed_stack() -> InstalledStack:
     pyspark = installed_pyspark_version()
     line = find_spark_line(pyspark) if pyspark else None
     stack = InstalledStack(
-        tool=_version(DIST_NAME) or "unknown",
+        tool=tool_version(),
         python=python,
         pyspark=pyspark,
         line=line,

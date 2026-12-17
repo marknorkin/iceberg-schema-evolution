@@ -60,13 +60,8 @@ def test_plan_create_new_database_and_table(
     # Mock Extract: Always returns some metadata
     mock_extract.return_value = empty_metadata
 
-    # Mock Table Existence: Raises error on Target lookup
-    def extract_side_effect(catalog, ident):
-        if catalog == mock_target_catalog and ident.type == IcebergSupportedObjectType.TABLE:
-            raise NoSuchTableError("Missing")
-        return empty_metadata
-
-    mock_extract.side_effect = extract_side_effect
+    # Mock Table Existence: the planner loads the target table itself (and keeps it for the apply)
+    mock_target_catalog.load_table.side_effect = NoSuchTableError("Missing")
 
     # when
     plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
@@ -235,11 +230,11 @@ def test_max_format_version_rejects_creating_a_table_above_it(mock_extract, mock
     """
     mock_target_catalog.list_namespaces.return_value = []
 
+    mock_target_catalog.load_table.side_effect = NoSuchTableError("t1")
+
     def extract(catalog, ident):
         if ident.type == IcebergSupportedObjectType.NAMESPACE:
             return _table_meta(None, {})
-        if catalog is mock_target_catalog:
-            raise NoSuchTableError(ident.table)
         return _table_meta(2, {})
 
     mock_extract.side_effect = extract

@@ -332,3 +332,18 @@ def test_max_format_version(global_args, jdbc_args):
     assert args.max_format_version == 1
     with pytest.raises(SystemExit):
         parse_args(global_args + ["--max-format-version", "4", "jdbc"] + jdbc_args + creds)
+
+
+def test_plan_out_is_for_dry_run_and_plan_for_apply(jdbc_args, capsys):
+    base = ["--schemas-dir", "/s", "--target-catalog-name", "c"]
+    dry_run = parse_args(base + ["--mode", "dry-run", "--plan-out", "p.json", "jdbc"] + jdbc_args + _CREDS)
+    assert (dry_run.plan_out, dry_run.plan) == ("p.json", None)
+    apply = parse_args(base + ["--mode", "apply", "--plan", "p.json", "jdbc"] + jdbc_args + _CREDS)
+    assert (apply.plan_out, apply.plan) == (None, "p.json")
+
+    with pytest.raises(SystemExit):
+        parse_args(base + ["--mode", "apply", "--plan-out", "p.json", "jdbc"] + jdbc_args + _CREDS)
+    assert "--plan-out is for --mode dry-run" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        parse_args(base + ["--plan", "p.json", "jdbc"] + jdbc_args + _CREDS)
+    assert "--plan is for --mode apply" in capsys.readouterr().err

@@ -19,6 +19,7 @@ target, and Spark never connects to it. See [architecture.md](architecture.md) f
 | Target catalog (DB and object store) | the platform team | Trusted for integrity; its names and values are shown as data |
 | Spark jars | Maven Central or your mirror | sha256 verified on download, and on every run from the pip install's cache; not on the Ivy opt-in (below) |
 | Local working directory | the OS user running the tool | Private to that user, removed after the run |
+| Plan file (`--plan`) | whoever can write the file or the CI artifact | Untrusted: compared with the recomputed plan, never executed (below) |
 
 ### Schema files are code-like input
 
@@ -119,6 +120,38 @@ add other packages after a comma:
 When you build your own image with `--build-context jars=...`, the jars you supply are used as they are. Verify them
 first: inside the directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y | sha256sum -c`.
 
+### Plan files are a guard, not instructions
+
+`dry-run --plan-out FILE` writes the plan; `apply --plan FILE` applies only if the plan it recomputes is equal to it.
+The design follows Terraform's saved plans, with one difference: Terraform applies the saved plan, and this tool
+applies only its own recomputed one.
+
+- **Nothing in the file is executed.** Apply plans from the schema files and the target exactly as without a plan
+  file, renders that plan the same way, and compares. Every change comes from the recomputed plan. A tampered or
+  forged file (the digest is a plain sha256, not a signature, so anyone who can edit the file can recompute it) can
+  only make apply refuse. It can't make apply do anything the schema files and flags wouldn't do anyway.
+- **Read as untrusted input.** At most 64 MiB, a regular file (no FIFO or device), strict UTF-8 JSON (no duplicate
+  keys, no `NaN`), exactly the expected fields, the exact format version and tool version, and a digest that matches
+  the content. All of this is checked before the schema files are loaded or Spark starts. Error messages quote values
+  from the file only shortened and with control characters made visible.
+- **All or nothing, then one transaction per table.** Any difference refuses the whole plan before the first change:
+  other schema files (digest of every loaded file's path and bytes), another target, other flags, or any difference
+  in the planned objects (`Saved plan is stale`). Then each table is committed in its own PyIceberg transaction,
+  built on the table as it was read for the plan. Schema and partition changes fail to commit if the table's schema
+  or spec changed since that read. Property-only and format-version changes assert only the table's identity
+  (PyIceberg adds no other requirement for them), and namespace property updates have no compare-and-swap, so a
+  concurrent write to those in the seconds between the check and the commit is not detected. The catalog has no
+  transaction across tables: a failure part way leaves the earlier tables changed, and the run lists what was
+  applied, what failed and what was not attempted.
+- **No secrets, so no encryption.** The file holds the tool and format version, a digest of the schema files, the
+  target's identity (catalog type and name; URI, warehouse and S3 endpoint reduced to scheme, host, port and path;
+  region), the plan-relevant flags, and the plans (object names, schemas, properties, partition specs). It never holds
+  DB users or passwords, S3 keys, URI query strings (libpq accepts `password=` there) or `--spark-conf`. Like
+  Terraform's plan files it is plain text. (OpenTofu encrypts plans because its plans can contain secrets.) Treat it
+  like the schema files: it reveals your table layout and property values, not access to them.
+- **Valid only for the version that wrote it.** A file from another tool version or plan format is refused. Run the
+  dry-run again; there is no migration.
+
 ### Local working directory
 
 All local state (the SQLite catalog, the local warehouse, Spark's scratch space) lives in one directory per run. It is
@@ -194,10 +227,12 @@ workflow: a dry-run job, then an apply job behind a GitHub Environment with requ
 - **Review the dry-run, then approve the apply.** The approver should read the dry-run plan before approving the
   gated apply. Leave `--allow-drops` and `--allow-format-upgrade` off by default and set them only for the run that
   needs them.
-- **The apply plans again.** `apply` recomputes the plan when it runs; it doesn't replay the reviewed dry-run. Run
-  both jobs on the same commit (in the example they are one workflow run, so they are). If the target changed in
-  between, the apply does something other than what was reviewed. Compare the plan the apply prints with the reviewed
-  one.
+- **Apply the reviewed plan.** Without a plan file, `apply` recomputes the plan when it runs: if the target changed
+  after the review, it does something other than what was reviewed. The example passes the dry-run's plan file to the
+  apply job as an artifact (`PLAN_OUT`, then `PLAN`), so the apply refuses and changes nothing unless the plan is
+  still the reviewed one ([Plan files](#plan-files-are-a-guard-not-instructions)). The dry-run's job summary shows the
+  plan digest; the apply prints the digest it matched. Both jobs pass the same flags (they are part of the plan) and
+  run on the same commit (one workflow run).
 - **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.
 
 ## Verifying a release

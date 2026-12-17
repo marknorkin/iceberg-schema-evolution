@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((REPO / ".github" / "workflows").glob("*.y*ml"))
 
@@ -105,3 +107,28 @@ def test_trivy_is_installed_only_by_the_pinned_action():
     assert "sha256sum --check" in action
     for workflow, line in _uses_lines():
         assert "aquasecurity/" not in line, f"{workflow}: {line}"
+
+
+def test_example_workflow_is_hardened_and_applies_the_reviewed_plan():
+    """The reference consumer workflow follows the repo's own rules, and hands the dry-run's plan to the gated apply."""
+    example = REPO / "examples" / "github-actions" / "deploy-schemas.yaml"
+    jobs = yaml.safe_load(example.read_text())["jobs"]
+    for name, job in jobs.items():
+        for step in job["steps"]:
+            if "uses" in step:
+                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"]), (name, step["uses"])
+                if step["uses"].startswith("actions/checkout@"):
+                    assert step["with"]["persist-credentials"] is False, name
+            if "run" in step:
+                assert "${{" not in step["run"], (name, step.get("name"))
+    assert re.search(r"actions/checkout@\w+ # v", example.read_text()), "pins carry their version as a comment"
+
+    dry_run = "\n".join(s.get("run", "") for s in jobs["dry-run"]["steps"])
+    apply = "\n".join(s.get("run", "") for s in jobs["apply"]["steps"])
+    assert "PLAN_OUT=/plan/plan.json" in dry_run and "PLAN=/plan/plan.json" in apply
+    uploads = [s for s in jobs["dry-run"]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    downloads = [s for s in jobs["apply"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    assert uploads[0]["with"]["name"] == downloads[0]["with"]["name"]
+    # The flags are part of the plan: both jobs pass the same ones.
+    for flag in ("ALLOW_DROPS", "ALLOW_FORMAT_UPGRADE"):
+        assert f"-e {flag}" in dry_run and f"-e {flag}" in apply

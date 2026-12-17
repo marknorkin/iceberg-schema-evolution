@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import subprocess
@@ -13,6 +14,7 @@ import pytest
 import yaml
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+from pyiceberg.types import StringType
 from sqlalchemy.engine import URL, make_url
 
 from iceberg_schema_evolution.main import main
@@ -454,3 +456,63 @@ def test_drop_column_protection(e2e_infrastructure, tmp_path, unique_db_name, ca
     # Verify column 'b' still exists (Validation that the drop was blocked)
     table = catalog_client.load_table(f"{unique_db_name}.safe_table")
     assert len(table.schema().fields) == 2
+
+
+@pytest.mark.e2e
+def test_plan_file_applies_the_reviewed_plan_and_holds_no_secrets(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    """dry-run --plan-out, then apply --plan: the reviewed plan is applied; the file carries no credential."""
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    create_database_file(schemas_dir, unique_db_name)
+    create_schema_file(schemas_dir / "orders.yaml", unique_db_name, "orders", [{"name": "id", "type": "long"}])
+    plan = tmp_path / "plan.json"
+
+    dry_run = ["--plan-out", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")
+    assert run_main_safe(dry_run) == 0
+    with pytest.raises(NoSuchTableError):
+        catalog_client.load_table(f"{unique_db_name}.orders")
+
+    content = plan.read_text()
+    assert_no_secrets(content)
+    for credential in (PG_USER, S3_ACCESS_KEY):
+        assert credential not in content
+    document = json.loads(content)
+    assert document["target"]["catalog_name"] == TARGET_CATALOG_NAME
+    assert document["target"]["uri"] == e2e_infrastructure["PG_URI"]
+
+    assert run_main_safe(["--plan", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+    out = capsys.readouterr().out
+    assert "Plan file matches the target" in out
+    assert [f.name for f in catalog_client.load_table(f"{unique_db_name}.orders").schema().fields] == ["id"]
+
+
+@pytest.mark.e2e
+def test_plan_file_is_refused_once_the_target_changed(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    create_database_file(schemas_dir, unique_db_name)
+    create_schema_file(schemas_dir / "orders.yaml", unique_db_name, "orders", [{"name": "id", "type": "long"}])
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0
+
+    columns = [{"name": "id", "type": "long"}, {"name": "note", "type": "string"}]
+    create_schema_file(schemas_dir / "orders.yaml", unique_db_name, "orders", columns)
+    plan = tmp_path / "plan.json"
+    dry_run = ["--plan-out", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")
+    assert run_main_safe(dry_run) == 0
+
+    # Between review and apply, someone else changes the table.
+    with catalog_client.load_table(f"{unique_db_name}.orders").update_schema() as update:
+        update.add_column("added_elsewhere", StringType())
+    capsys.readouterr()
+
+    assert run_main_safe(["--plan", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure)) == 1
+    output = capsys.readouterr()
+    assert "Saved plan is stale" in output.out
+    assert "Applying" not in output.out
+    assert_no_secrets(output.out + output.err)
+    fields = [f.name for f in catalog_client.load_table(f"{unique_db_name}.orders").schema().fields]
+    assert fields == ["id", "added_elsewhere"]

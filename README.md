@@ -8,6 +8,7 @@ A declarative schema evolution tool for Apache Iceberg tables. This utility auto
 
 * **Declarative Schema Management:** Define your desired state in local files (YAML or SQL).
 * **Dry-Run Capability:** Preview changes with a rich visual diff before applying them.
+* **Reviewed Plans:** `dry-run --plan-out` saves the plan; `apply --plan` applies it only if it is still exactly what was reviewed, and otherwise changes nothing.
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
@@ -70,7 +71,7 @@ directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you) is left b
 boundaries, the read-only and read-write access each mode needs, credential handling and safe CI setup, see
 [docs/security.md](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-**Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables: if a later table fails, earlier tables keep their changes.
+**Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables (the JDBC catalog has no multi-table transaction): if a later table fails, earlier tables keep their changes. The run then lists what was applied, what failed and what was not attempted, and exits 1; fix the cause and run again, and the new plan holds only what is still missing.
 
 ## 📥 Installation
 
@@ -238,6 +239,29 @@ iceberg-schema-evolution ... --max-format-version 1 jdbc ...
 
 In Docker: `-e MAX_FORMAT_VERSION=1`.
 
+#### 6. Apply Exactly the Reviewed Plan (Plan Files)
+Without a plan file, `apply` plans again when it runs, so what it does can differ from the dry-run someone reviewed
+(the target or the files may have changed in between). Save the plan with the dry-run, and give it to the apply:
+
+```bash
+iceberg-schema-evolution ... --mode dry-run --plan-out plan.json jdbc ...   # review the output
+iceberg-schema-evolution ... --mode apply   --plan     plan.json jdbc ...   # same schema files, target and flags
+```
+
+`apply --plan` still recomputes the plan, and it applies the recomputed plan only if it equals the saved one. A plan
+file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses with
+`Saved plan is stale` and changes **nothing** if the target, the schema files, the target identity or the flags
+(`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`) differ from the dry-run's, and it
+refuses a file written by another tool version (no migration; run the dry-run again). After that check each table is
+committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
+meantime.
+
+The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
+the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and
+`--spark-conf` are left out), so it can be stored as a CI artifact and shown to reviewers. It does hold your table
+and column names and property values. In Docker: `-e PLAN_OUT=/plan/plan.json` for the dry-run, `-e
+PLAN=/plan/plan.json` for the apply, with a directory mounted at `/plan`.
+
 ### Docker
 
 The image builds the same command from environment variables (see `docker-entrypoint.sh` for the full list):
@@ -268,7 +292,8 @@ whitespace (no quoting, no globbing); don't put secrets in it.
 
 * **Deploying schemas from your own repository:** see
   [`examples/github-actions/deploy-schemas.yaml`](examples/github-actions/deploy-schemas.yaml). A dry-run job
-  shows the plan, and an apply job runs behind a GitHub Environment approval gate.
+  shows the plan and saves it as an artifact, and an apply job runs behind a GitHub Environment approval gate and
+  applies that plan only if it is still current (plan files, above).
 * **Other CI systems** (GitLab CI, Jenkins, Argo, K8S Jobs): run the Docker image with the environment
   variables above. It needs no Java, Maven or PyPI access at runtime.
 
