@@ -3,21 +3,10 @@
 # applies to each ID of its block, and expires (`exp:`): after that date Trivy reports it again, so it gets looked at
 # again (test_workflows.py checks the format). An ID here is ignored for every package, so keep the reasons specific.
 #
-# Jar findings never fail a build (.github/trivy-gate.rego); they are listed here to keep code scanning to what is
-# new. Their versions come with pyspark and the Iceberg runtime pinned in SPARK_LINES: re-check this file when those
-# move, and drop IDs that no longer show up.
-
-# Debian packages fixed in trixie-security (DSA-6682-1 openssl, DLA-4946-1 zstd, DLA-4975-1 glibc, DLA-4990-1 shadow)
-# after the python:3.11/3.13-slim-trixie images were built (2026-11-24; 3.14's of 2026-12-08 lacks only shadow). The
-# image installs no apt packages, so the fixes arrive with the upstream rebuild of the base image and our next release.
-# Exposure meanwhile: OpenSSL's issues are in its QUIC stack (unused: only TLS clients to the catalog DB and object
-# store); glibc's and shadow's need a local user running setuid or account-management tools; zstd's needs crafted
-# input to Debian's libzstd, which only Python's compression.zstd links (unused; pyarrow bundles its own zstd).
-CVE-2026-107494 exp:2027-01-17
-CVE-2026-124709 exp:2027-01-17
-CVE-2026-124851 exp:2027-01-17
-CVE-2026-136270 exp:2027-01-17
-CVE-2026-150246 exp:2027-01-17
+# Only jar findings are listed. They never fail a build (.github/trivy-gate.rego); listing them keeps code scanning to
+# what is new. Debian findings aren't triaged here: they don't fail either, and the images run `apt-get upgrade`.
+# Jar versions come with pyspark and the Iceberg runtime pinned in SPARK_LINES: re-check this file when those move,
+# and drop IDs that no longer show up.
 
 # Netty (io.netty:*, standalone jars and inside spark-connect-client-jvm): Spark's RPC and block-transfer transport.
 # The tool's Spark is local[*] with the driver bound to 127.0.0.1 (spark.driver.bindAddress) and the UI off: it

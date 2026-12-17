@@ -19,7 +19,7 @@
 #
 # ── Build ──────────────────────────────────────────────────────────────────
 #
-#   # From source (contributors, forks): needs PyPI + Maven Central or mirrors
+#   # From source (contributors, forks): needs PyPI + Maven Central or mirrors, and deb.debian.org
 #   docker build -t schema-evolution:local .                          # default Spark line
 #   docker build --build-arg SPARK_LINE=3.5 \
 #     --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
@@ -147,6 +147,15 @@ FROM ${JAVA_IMAGE} AS java
 # ---------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS runtime
 ARG SPARK_LINE
+
+# Debian security fixes published after the base image was built. `apt-get upgrade` only upgrades installed packages
+# (it installs none), from the base image's own apt sources, anonymously. So a release ships every Debian fix there is,
+# without waiting for the upstream python:*-slim-trixie rebuild. Needs deb.debian.org at build time; behind a firewall,
+# point PYTHON_IMAGE at an internal copy of the base whose apt sources name your mirror. CI and release builds use no
+# layer cache, so this always runs; for a local rebuild that picks up new fixes, pass --no-cache (or --pull).
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
 
 LABEL org.opencontainers.image.title="iceberg-schema-evolution" \
       org.opencontainers.image.description="Declarative schema evolution CLI for Apache Iceberg" \

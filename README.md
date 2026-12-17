@@ -294,7 +294,7 @@ default on a pip install) checks no hash; see [docs/security.md](docs/security.m
 ### Building your own image
 
 ```bash
-docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI + Maven Central
+docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI, Maven Central, deb.debian.org
 docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
 ```
 
@@ -310,6 +310,10 @@ docker build \
   --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
   -t schema-evolution:local .
 ```
+
+The build also runs `apt-get upgrade` to pick up Debian security fixes newer than the base image. It uses the base
+image's own apt sources, so a `PYTHON_IMAGE` from your registry whose sources name your Debian mirror needs no
+access to deb.debian.org.
 
 To use a published wheel or jars your security team has vetted instead of building them, pass them as named contexts:
 

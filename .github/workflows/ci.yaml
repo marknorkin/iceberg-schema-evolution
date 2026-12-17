@@ -297,7 +297,8 @@ jobs:
     # the image builds don't each download them. The Dockerfile's own jar fetch (its fallback for a plain
     # `docker build .`, which release.yaml overrides too) is built once, for the default line, in the last step.
     # Each image is then scanned with Trivy (docs/security.md "Image vulnerability scanning"): fixable CRITICAL/HIGH
-    # findings in Debian or Python packages fail the job, jar findings are reported only.
+    # findings in Python packages fail the job; Debian findings (the build already ran `apt-get upgrade`) and jar
+    # findings are reported only.
     name: docker (Spark ${{ matrix.spark }})
     needs: [matrix, jars]
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
@@ -381,11 +382,11 @@ jobs:
           cat report.txt
           {
             echo "### Image scan: Spark ${SPARK}"
-            echo "Fixable CRITICAL/HIGH findings not triaged in .github/trivyignore (jar findings are reported, not gated)."
+            echo "Fixable CRITICAL/HIGH findings not triaged in .github/trivyignore. Only Python packages fail the job."
             if [ -s report.txt ]; then echo '```'; cat report.txt; echo '```'; else echo "None."; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Fails on Debian and Python packages only; .github/trivy-gate.rego says why jars are left out.
+      # Fails on Python packages only; .github/trivy-gate.rego says why Debian packages and jars are left out.
       - name: Vulnerability gate
         env:
           TRIVY: ${{ steps.trivy.outputs.path }}
