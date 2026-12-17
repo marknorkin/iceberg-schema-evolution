@@ -21,18 +21,24 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     ICEBERG_PARTITION_TRANSFORMS,
     DisallowedDDLError,
 )
-from iceberg_schema_evolution.jars import resolve_local_jars
+from iceberg_schema_evolution.jars import cached_jars, resolve_local_jars
 
 logger = logging.getLogger(__name__)
 
 
-def _get_spark_jars_config(run_dir: LocalRunDir) -> dict[str, str]:
+# A --spark-conf that sets this opts in to Ivy: Spark resolves those coordinates itself and nothing checks a hash.
+IVY_PACKAGES_CONF = "spark.jars.packages"
+
+
+def _get_spark_jars_config(run_dir: LocalRunDir, overrides: dict[str, str] | None = None) -> dict[str, str]:
     """
     Which jars: the Iceberg runtime built for the installed pyspark's Spark line (an unsupported pyspark fails
     here, before any JVM starts). Where Spark gets them from:
-    - SCHEMA_EVOLUTION_JARS_DIR set: the pre-downloaded jars in that dir (no Ivy, no network).
-    - otherwise: Ivy resolution of the Maven coordinates (repository configurable via
-      spark.jars.repositories / spark.jars.ivySettings through --spark-conf).
+    - SCHEMA_EVOLUTION_JARS_DIR set: the pre-downloaded jars in that dir (no download).
+    - spark.jars.packages set through --spark-conf (opt-in): Spark's Ivy resolves those coordinates from Maven Central
+      or the repository set with spark.jars.repositories / spark.jars.ivySettings. No sha256 is checked.
+    - otherwise: the per-user cache (jars.cached_jars), sha256-checked on every run and filled on first use. The
+      download runs here, in Python, before the JVM starts (so a termination signal stops it at once).
     """
     line = select_spark_line()
     logger.debug(f"Spark line {line.spark}: {line.runtime_jar.coordinate}")
@@ -40,16 +46,19 @@ def _get_spark_jars_config(run_dir: LocalRunDir) -> dict[str, str]:
     if jars_dir:
         paths = resolve_local_jars(Path(jars_dir), line.jars)
         logger.info(f"📦 Using pre-downloaded Spark jars from {jars_dir}")
-        return {
-            "spark.jars": ",".join(str(p.resolve()) for p in paths),
-            # spark-submit initialises Ivy settings even with no packages to resolve. It defaults to
-            # $user.home/.ivy2, which is "?" for a UID without a passwd entry (e.g. OpenShift). Nothing is
-            # downloaded, so the run's private dir serves, instead of a shared, predictable path under /tmp.
-            "spark.jars.ivy": str(run_dir.ivy_dir),
-        }
-    # Resolved through Ivy: the cache stays where Ivy keeps it (~/.ivy2, the user's own), so that a warm cache saves
-    # the download on every later run.
-    return {"spark.jars.packages": line.packages}
+    elif overrides and IVY_PACKAGES_CONF in overrides:
+        logger.info(f"📦 Resolving Spark jars through Ivy ({IVY_PACKAGES_CONF} set): their sha256 is not checked")
+        # The cache stays where Ivy keeps it (~/.ivy2, the user's own), so that a warm cache saves the download.
+        return {}
+    else:
+        paths = cached_jars(line)
+    return {
+        "spark.jars": ",".join(str(p.resolve()) for p in paths),
+        # spark-submit initialises Ivy settings even with no packages to resolve. It defaults to
+        # $user.home/.ivy2, which is "?" for a UID without a passwd entry (e.g. OpenShift). Nothing is
+        # downloaded, so the run's private dir serves, instead of a shared, predictable path under /tmp.
+        "spark.jars.ivy": str(run_dir.ivy_dir),
+    }
 
 
 def _get_spark_proxy_config() -> dict[str, str]:
@@ -120,7 +129,7 @@ def create_spark_session(
     catalog_name: str, run_dir: LocalRunDir, spark_config_overrides: dict[str, str] | None = None
 ) -> SparkSession:
     base_conf = {
-        **_get_spark_jars_config(run_dir),
+        **_get_spark_jars_config(run_dir, spark_config_overrides),
         "spark.sql.extensions": "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         f"spark.sql.catalog.{catalog_name}": "org.apache.iceberg.spark.SparkCatalog",
         f"spark.sql.catalog.{catalog_name}.catalog-impl": "org.apache.iceberg.jdbc.JdbcCatalog",
@@ -159,7 +168,8 @@ def create_spark_session(
     try:
         # A termination signal during the launch is acted on once it is done (see termination.deferred): cut short,
         # PySpark's launch would leave a half-started JVM running after the CLI has exited. Ctrl-C is not deferred (it
-        # would wait out a cold Ivy download): if it cuts the launch short, the half-started JVM is stopped.
+        # would wait out an Ivy download with the spark.jars.packages opt-in): if it cuts the launch short, the
+        # half-started JVM is stopped.
         with _env_hidden_from_jvm(), termination.deferred(), _gateway_stopped_if_launch_interrupted():
             session = builder.getOrCreate()
     except BaseException:
@@ -282,10 +292,11 @@ def _forget_previous_local_dirs() -> None:
 
 
 # Credentials the tool reads but doesn't manage: PyArrow reads AWS_* (default credential chain) and libpq reads PG*
-# (PGPASSWORD, PGPASSFILE, ...) lazily, so they stay in os.environ. The local Spark run needs none of them (SQLite and a
-# local warehouse), so the JVM, which runs next to untrusted schema input, is started without them. The tool's own
-# credential variables are already gone by then (cmd_arg_parse.scrub_secret_env).
-_ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG")
+# (PGPASSWORD, PGPASSFILE, ...) lazily, so they stay in os.environ. MAVEN_REPO_URL may embed a mirror's login; the jars
+# are downloaded in Python before the launch. The local Spark run needs none of them (SQLite and a local warehouse), so
+# the JVM, which runs next to untrusted schema input, is started without them. The tool's own credential variables are
+# already gone by then (cmd_arg_parse.scrub_secret_env).
+_ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG", "MAVEN_REPO_URL")
 
 
 @contextmanager

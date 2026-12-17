@@ -17,7 +17,7 @@ target, and Spark never connects to it. See [architecture.md](architecture.md) f
 | Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
 | CLI arguments and environment | the operator / the CI job definition | Trusted |
 | Target catalog (DB and object store) | the platform team | Trusted for integrity; its names and values are shown as data |
-| Spark jars | Maven Central or your mirror | sha256 verified when fetched with `jars fetch` (Docker builds do this); not on the Ivy path (below) |
+| Spark jars | Maven Central or your mirror | sha256 verified on download, and on every run from the pip install's cache; not on the Ivy opt-in (below) |
 | Local working directory | the OS user running the tool | Private to that user, removed after the run |
 
 ### Schema files are code-like input
@@ -76,12 +76,23 @@ depends on how the jars arrive:
 | Mode | Where the jars come from | sha256 checked |
 |---|---|---|
 | Docker image | fetched with `python -m iceberg_schema_evolution.jars fetch` when the image is built | yes, at build time |
+| pip / uv install (default) | downloaded on first use from Maven Central, or `MAVEN_REPO_URL` (a mirror), into a per-user cache: `$XDG_CACHE_HOME/iceberg-schema-evolution/jars/<line>` (default `~/.cache/...`) | **yes**: each download before it enters the cache, and every cached jar again at the start of every run |
 | `SCHEMA_EVOLUTION_JARS_DIR` | a directory you filled with `jars fetch` or the release's `spark-jars-*.tar.gz` | by `jars fetch` only; check a release tarball yourself (below). At run time the tool only checks that the expected files are present |
-| pip / uv install, no jars dir | Spark's Ivy resolution from Maven Central or the repository set with `--spark-conf`, on first use | **no** |
+| Ivy opt-in: `--spark-conf spark.jars.packages=...` | Spark's Ivy resolution from Maven Central or the repository set with `--spark-conf spark.jars.repositories` / `spark.jars.ivySettings` | **no** |
 
-On the pip path, the jars are as trustworthy as the repository Ivy downloads from and the user's Ivy cache
-(`~/.ivy2`). To get verified jars on a pip install, fetch them once with `python -m iceberg_schema_evolution.jars fetch
---dest DIR` (which checks every hash) and set `SCHEMA_EVOLUTION_JARS_DIR=DIR`. If you use the release's
+**The pip default.** The tool downloads the jars itself (Python's `urllib`, which honors `HTTP(S)_PROXY`/`NO_PROXY`
+and `SSL_CERT_FILE`), checks each one against the pinned sha256 and only then renames it into the cache, so a partial
+or wrong download never lands there. Each cache directory, from `iceberg-schema-evolution/` down, must be a real
+directory (not a symlink) owned by the user running the tool, and is set to mode 0700. A jar that is a symlink, or
+whose hash no longer matches, is downloaded again. Concurrent runs take a lock in the cache directory, so a cold
+cache is downloaded once. After the first run, the tool works offline. Offline before the first run, it fails before
+starting Spark, once its retries run out (one to two minutes), and says how to fill a directory on a connected host instead (next paragraph). The mirror URL may embed
+a login (`https://user:token@host/path`); it is never printed, and the local Spark JVM is started without
+`MAVEN_REPO_URL` in its environment. The hash is checked when the run starts, and Spark reads the jars a moment later.
+In between, only the user running the tool (or root) can change the cache directory: that is the same trust as for
+the tool's own installation.
+
+**`SCHEMA_EVOLUTION_JARS_DIR`.** `jars fetch --dest DIR` checks every hash as it downloads. If you use the release's
 `spark-jars-*.tar.gz` instead, nothing checks it for you. Check the unpacked jars against the hashes pinned in the
 installed package: inside the jars directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y |
 sha256sum -c` (without `--spark-line`, `jars list` prints every line's jars, and the check fails on the ones a
@@ -90,6 +101,15 @@ single-line directory doesn't hold; on macOS, use `shasum -a 256 -c`). You can a
 `SHA256SUMS` ([Verifying a release](#verifying-a-release)). Keep the jars directory writable only by you, because the
 hashes are not checked again at run time. In the image, the jars directory belongs to root and the
 tool runs as an unprivileged user.
+
+**The Ivy opt-in is unverified.** Setting `spark.jars.packages` with `--spark-conf` hands jar resolution to Spark's
+Ivy, as earlier releases did by default. The tool then downloads nothing and loads nothing of its own: Spark loads
+whatever those coordinates resolve to, from whichever repository Ivy is configured with, through the user's Ivy
+cache (`~/.ivy2`), and no hash is checked. The jars run inside the local JVM, next to the schema files and the
+desired state. Use it only for a repository and an Ivy cache you trust as much as the tool itself, for example when
+an `ivysettings.xml` is the only way to reach your mirror. `python -m iceberg_schema_evolution.jars packages` prints
+the pinned coordinates for the installed pyspark's line:
+`--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`.
 
 When you build your own image with `--build-context jars=...`, the jars you supply are used as they are. Verify them
 first: inside the directory, run `python -m iceberg_schema_evolution.jars list --spark-line X.Y | sha256sum -c`.
@@ -101,7 +121,8 @@ created with `tempfile.mkdtemp` (an unpredictable name under `$TMPDIR`, mode 070
 and removed when the run ends, whether it succeeded, failed, or was stopped with Ctrl-C or SIGTERM. Only a SIGKILL
 leaves it behind (`$TMPDIR/iceberg-schema-evolution-*`), and it can then be deleted.
 
-The Ivy download cache (`~/.ivy2`, pip installs only) is kept between runs on purpose.
+The jar cache (`~/.cache/iceberg-schema-evolution/jars`, pip installs only; see above) and, with the Ivy opt-in,
+Ivy's cache (`~/.ivy2`) are kept between runs on purpose.
 
 ## Least privilege
 
@@ -125,7 +146,7 @@ Notes:
 - The local Spark session needs no access to the target at all. It uses SQLite and a local directory.
 - The Docker image needs no network at run time except the catalog DB and the object store (plus the instance
   metadata service or STS, if you use the default AWS credential chain). A pip install also reaches
-  Maven Central (or your mirror) on first use, unless `SCHEMA_EVOLUTION_JARS_DIR` is set.
+  Maven Central (or your mirror) on first use, to fill its jar cache, unless `SCHEMA_EVOLUTION_JARS_DIR` is set.
 
 ## Credentials
 

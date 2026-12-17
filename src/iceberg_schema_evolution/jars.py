@@ -1,20 +1,25 @@
 """
 Download the Spark jars this tool needs, verified against the sha256 pins in the manifest.
 
-Used to pre-bake jars into the Docker image and to prepare a jars directory for air-gapped
-installs. Point SCHEMA_EVOLUTION_JARS_DIR at the result and Spark won't resolve anything over
-the network.
+Used three ways:
+- by the CLI on a pip install (cached_jars): downloaded on first use into a private per-user cache
+  ($XDG_CACHE_HOME or ~/.cache, then iceberg-schema-evolution/jars/<line>) and re-checked on every run;
+- to pre-bake jars into the Docker image, and to prepare a jars directory for air-gapped installs. Point
+  SCHEMA_EVOLUTION_JARS_DIR at the result and the CLI downloads nothing.
 
     python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]
     python -m iceberg_schema_evolution.jars list [--spark-line 3.5]
+    python -m iceberg_schema_evolution.jars packages [--spark-line 3.5]
 
-Each supported Spark line has its own Iceberg runtime jar. `fetch` defaults to the line of the installed
-pyspark; `list` defaults to every line.
+Each supported Spark line has its own Iceberg runtime jar. `fetch` and `packages` default to the line of the
+installed pyspark; `list` defaults to every line. `packages` prints the line's Maven coordinates for the
+unverified Ivy opt-in (--spark-conf spark.jars.packages=...).
 
 The repository defaults to $MAVEN_REPO_URL, then Maven Central. Any mirror that serves the
 standard Maven layout works (Nexus, Artifactory, CodeArtifact, ...). Credentials may be
 embedded in the URL (https://user:token@host/path); they are never printed.
 
+Proxies come from http_proxy/https_proxy/no_proxy (urllib reads them), a custom CA from SSL_CERT_FILE.
 Transient failures (rate limiting, 5xx, dropped connections) are retried for a few minutes (see _ATTEMPTS).
 Keep this module (and config.py, which it imports) standard-library only.
 """
@@ -24,22 +29,31 @@ import base64
 import email.utils
 import hashlib
 import http.client
+import logging
 import os
 import random
+import stat
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locks; concurrent fetches still never expose a partial jar (see fetch_jars)
+    fcntl = None
 
 from iceberg_schema_evolution.catalogs.local.config import (
     CONFIG,
     SPARK_LINES,
     MavenJar,
+    SparkLine,
     UnsupportedSparkError,
     find_spark_line,
     select_spark_line,
@@ -47,6 +61,7 @@ from iceberg_schema_evolution.catalogs.local.config import (
 
 MAVEN_CENTRAL_URL = "https://repo1.maven.org/maven2"
 MAVEN_REPO_URL_ENV = "MAVEN_REPO_URL"
+CACHE_DIR_NAME = "iceberg-schema-evolution"
 _CHUNK = 1024 * 1024
 # Retry policy for transient failures (429, 5xx, dropped connections). Many CI jobs fetch from Maven Central at
 # once and it answers 429 for a while, so: up to 6 attempts, with exponential backoff and "equal" jitter between
@@ -55,12 +70,22 @@ _CHUNK = 1024 * 1024
 # with a valid Retry-After header (seconds or HTTP-date) waits what the server asks when that is longer, capped at
 # 60s too, so at most 5 minutes of waiting in all. The backoff stays the floor: "Retry-After: 0" or a past date must
 # not turn the retries into a burst.
+# A 404 is retried once (see _is_transient): Maven Central's CDN has answered 404 for a jar that exists and that other
+# jobs of the same run downloaded (release run 49404555150). A 404 that is real (a missing artifact, a wrong mirror
+# URL, or a mirror that answers 404 to a refused login) costs one short wait before the same error.
 _ATTEMPTS = 6
 _BACKOFF_BASE_SECONDS = 4.0
 _MAX_DELAY_SECONDS = 60.0
 _RETRY_AFTER_CODES = (429, 503)
+_NOT_FOUND_ATTEMPTS = 2
+# Not following a symlink when opening a jar; O_NONBLOCK so that opening a FIFO in its place fails the regular-file
+# check instead of blocking. Both 0 where the platform lacks them.
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _sleep = time.sleep  # patched in tests
 _uniform = random.uniform  # patched in tests
+
+
+logger = logging.getLogger(__name__)
 
 
 class JarError(RuntimeError):
@@ -83,8 +108,15 @@ def redact_url(url: str) -> str:
 
 
 def _sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
+    """sha256 of a regular file. A symlink (not followed), a directory or a FIFO in its place raises JarError."""
+    try:
+        fd = os.open(path, _OPEN_FLAGS)
+    except OSError as e:  # ELOOP for a symlink
+        raise JarError(f"{path} could not be opened as a regular file: {e}") from e
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise JarError(f"{path} is not a regular file")
+        digest = hashlib.sha256()
         for chunk in iter(lambda: f.read(_CHUNK), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -112,9 +144,15 @@ def _open_url(url: str):
     return urllib.request.urlopen(_build_request(url), timeout=120)  # noqa: S310 - scheme checked in fetch_jars
 
 
-def _is_transient(error: BaseException) -> bool:
-    """Errors worth retrying. 404/401/403 and other 4xx won't change on retry, so they fail at once."""
+def _is_transient(error: BaseException, attempt: int = 1) -> bool:
+    """
+    Errors worth retrying after failed attempt number `attempt`: 429, 5xx, network errors, and a 404 once (a CDN edge
+    can briefly answer 404 for a jar that exists; policy above _ATTEMPTS). 401/403 and other 4xx won't change on
+    retry, so they fail at once.
+    """
     if isinstance(error, urllib.error.HTTPError):
+        if error.code == 404:
+            return attempt < _NOT_FOUND_ATTEMPTS
         return error.code == 429 or error.code >= 500
     # URLError: DNS/connect failures; HTTPException: e.g. IncompleteRead on a truncated body.
     return isinstance(error, (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError))
@@ -167,7 +205,7 @@ def _download(url: str, target: Path, label: str) -> None:
                     out.write(chunk)
             return
         except Exception as e:
-            if attempt == attempts or not _is_transient(e):
+            if attempt == attempts or not _is_transient(e, attempt):
                 raise JarError(f"Failed to download {label} from {redact_url(url)}: {e}") from e
             delay, source = _retry_delay(e, attempt)
             print(f"  attempt {attempt}/{attempts} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
@@ -200,10 +238,18 @@ def jars_for_line(spark_line: str | None) -> tuple[MavenJar, ...]:
     return line.jars
 
 
-def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar] | None = None) -> list[Path]:
+def fetch_jars(
+    dest: Path,
+    repo_url: str | None = None,
+    jars: Iterable[MavenJar] | None = None,
+    report: Callable[[str], None] = print,
+) -> list[Path]:
     """
     Download each jar into dest and verify its sha256. Jars already present with the right
     checksum are skipped, so the call is idempotent. jars defaults to the installed pyspark's line.
+    Anything else under a jar's name (wrong content, a symlink) is replaced by the verified download. Each jar is
+    downloaded to a temp file and renamed into place once verified, so a jar file is never partial or unverified,
+    even with concurrent fetches into the same dest. report receives the progress lines.
     """
     if jars is None:
         jars = jars_for_line(None)
@@ -215,17 +261,20 @@ def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar]
     fetched = []
     for jar in jars:
         target = dest / jar.file_name
-        if target.exists():
+        if target.is_symlink() or target.exists():
             try:
                 verify_jar(target, jar)
-                print(f"✓ {jar.file_name} (already present)")
+                report(f"✓ {jar.file_name} (already present)")
                 fetched.append(target)
                 continue
             except JarError:
-                target.unlink()
+                try:
+                    target.unlink()
+                except OSError as e:  # e.g. a directory of that name
+                    raise JarError(f"Cannot replace {target}: {e}") from e
 
         url = f"{base}/{jar.repo_path()}"
-        print(f"↓ {jar.coordinate} from {redact_url(base)}")
+        report(f"↓ {jar.coordinate} from {redact_url(base)}")
         fd, tmp_name = tempfile.mkstemp(dir=dest, prefix=f".{jar.file_name}.")
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -239,9 +288,94 @@ def fetch_jars(dest: Path, repo_url: str | None = None, jars: Iterable[MavenJar]
             # BaseException too: Ctrl-C or SystemExit mid-download must not leave a partial file behind.
             tmp_path.unlink(missing_ok=True)
             raise
-        print(f"✓ {jar.file_name} (sha256 verified)")
+        report(f"✓ {jar.file_name} (sha256 verified)")
         fetched.append(target)
     return fetched
+
+
+def cache_root() -> Path:
+    """
+    Where cached_jars keeps the jars: $XDG_CACHE_HOME/iceberg-schema-evolution/jars, or ~/.cache/... when the variable
+    is unset or not an absolute path (the XDG spec says to ignore a relative one).
+    """
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    return base / CACHE_DIR_NAME / "jars"
+
+
+def _private_dir(path: Path) -> None:
+    """
+    Create path (mode 0700) or accept an existing one only if it is a real directory (not a symlink) owned by this
+    user; tighten it to 0700 when it is group- or world-accessible.
+    """
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise JarError(f"{path} must be a directory, not a symlink or a file: remove it and run again")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise JarError(f"{path} belongs to another user (uid {st.st_uid}): remove it or set XDG_CACHE_HOME")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+
+
+def _private_cache_dir(spark_line: str) -> Path:
+    """The line's cache dir, every level from iceberg-schema-evolution/ down private to this user (_private_dir)."""
+    root = cache_root()
+    base = root.parent.parent  # $XDG_CACHE_HOME or ~/.cache: the user's own, left as it is if it exists
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = base
+    for part in (*root.relative_to(base).parts, spark_line):
+        path = path / part
+        _private_dir(path)
+    return path
+
+
+@contextmanager
+def _locked(directory: Path) -> Generator[None, None, None]:
+    """Exclusive advisory lock on directory/.lock (flock, released on close; a no-op without fcntl)."""
+    fd = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _verified(path: Path, jar: MavenJar) -> bool:
+    try:
+        verify_jar(path, jar)
+    except JarError:
+        return False
+    return True
+
+
+def cached_jars(line: SparkLine, repo_url: str | None = None) -> list[Path]:
+    """
+    The line's jars from the per-user cache (cache_root()/<line>), each one's sha256 checked on every call. A missing
+    or wrong jar is downloaded (from repo_url, $MAVEN_REPO_URL or Maven Central) and verified, under a lock so that
+    concurrent runs download it once. Raises JarError when that fails (e.g. offline before the first download).
+    """
+    dest = _private_cache_dir(line.spark)
+    paths = [dest / jar.file_name for jar in line.jars]
+    # Without the lock: a jar file only ever appears by an atomic rename of a verified download.
+    if all(_verified(path, jar) for path, jar in zip(paths, line.jars, strict=True)):
+        logger.debug(f"Spark jars for Spark {line.spark}: sha256 verified in {dest}")
+        return paths
+    with _locked(dest):
+        try:
+            return fetch_jars(dest, repo_url, line.jars, report=logger.info)
+        except JarError as e:
+            raise JarError(
+                f"{e}\nThe Spark jars for Spark {line.spark} could not be put into the cache {dest}. A pip install "
+                f"downloads them on its first run, from ${MAVEN_REPO_URL_ENV} (a mirror) or Maven Central, and runs "
+                "offline after that. Without network access, fetch them on a connected host "
+                f"(`python -m iceberg_schema_evolution.jars fetch --dest DIR --spark-line {line.spark}`), copy DIR "
+                f"over and set {CONFIG.spark.JARS_DIR_ENV}=DIR."
+            ) from e
 
 
 def resolve_local_jars(jars_dir: Path, jars: Iterable[MavenJar]) -> list[Path]:
@@ -277,6 +411,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     fetch.add_argument("--spark-line", default=None, help=f"Spark line ({lines}). Default: the installed pyspark's")
     list_cmd = sub.add_parser("list", help="Print the pinned jars as '<sha256>  <file name>' (SHA256SUMS format)")
     list_cmd.add_argument("--spark-line", default=None, help=f"Spark line ({lines}). Default: every line")
+    packages = sub.add_parser(
+        "packages",
+        help="Print the line's Maven coordinates, for the unverified Ivy opt-in --spark-conf spark.jars.packages=...",
+    )
+    packages.add_argument("--spark-line", default=None, help=f"Spark line ({lines}). Default: the installed pyspark's")
     return parser.parse_args(argv)
 
 
@@ -286,6 +425,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list":
             for jar in all_jars() if args.spark_line is None else jars_for_line(args.spark_line):
                 print(f"{jar.sha256}  {jar.file_name}")
+            return 0
+        if args.command == "packages":
+            print(",".join(jar.coordinate for jar in jars_for_line(args.spark_line)))
             return 0
         fetch_jars(args.dest, args.repo, jars_for_line(args.spark_line))
     except JarError as e:

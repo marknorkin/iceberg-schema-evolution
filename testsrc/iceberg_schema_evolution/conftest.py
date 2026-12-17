@@ -90,8 +90,8 @@ def _create_spark_session_helper(env_config_entry):
         "spark.sql.defaultCatalog": catalog_name,
     }
 
-    # Serialized across xdist workers: with a cold Ivy cache, two sessions resolving spark.jars.packages at once
-    # write the same ~/.ivy2 files and corrupt each other's downloads ("Downloaded file size (0)").
+    # Serialized across xdist workers, so that sessions start one at a time. (The jar cache takes its own lock; this
+    # one dates from the Ivy default, where two cold resolutions at once corrupted each other's ~/.ivy2 downloads.)
     with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:

@@ -178,9 +178,9 @@ jobs:
           path: ${{ runner.temp }}/spark-jars
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
-      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
-      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
-      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does, from the Actions cache the jars job fills.
+      # The pip default (the per-user cache, filled through the same fetch on first use) is unit-tested, and the weekly
+      # upstream canary runs the suite through it.
       - name: Fetch Spark jars
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
@@ -280,9 +280,9 @@ jobs:
           path: ${{ runner.temp }}/spark-jars
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
-      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
-      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
-      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does, from the Actions cache the jars job fills.
+      # The pip default (the per-user cache, filled through the same fetch on first use) is unit-tested, and the weekly
+      # upstream canary runs the suite through it.
       - name: Fetch Spark jars
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"

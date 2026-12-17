@@ -101,7 +101,8 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
         metavar="KEY=VALUE",
         help=(
             "Extra config for the local Spark session; repeatable. "
-            "E.g. spark.jars.repositories=https://nexus.example.com/maven to resolve jars through a mirror."
+            "E.g. spark.driver.memory=2g. Setting spark.jars.packages opts in to resolving the Spark jars "
+            "through Ivy, which checks no sha256 (default: verified jars, mirror via MAVEN_REPO_URL)."
         ),
     )
 

@@ -61,11 +61,10 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
 **Stopping a run:** on SIGTERM (`docker stop`, Kubernetes, `timeout`, a cancelled CI job) the tool prints
 `Terminated by SIGTERM.`, stops its local Spark session, removes its private working directory and exits with code
 143. Tables already committed keep their changes (see Atomicity below). A SIGTERM that arrives while Spark is starting
-takes effect once it has started: about a second with the Docker image or `SCHEMA_EVOLUTION_JARS_DIR`, but on a pip
-install with an empty Ivy cache, starting includes downloading the Spark jars. If a short grace period runs out first
-and the tool is killed (SIGKILL), its working directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you)
-is left behind and can be deleted. Pre-fetching the jars (see
-[Corporate & air-gapped networks](#-corporate--air-gapped-networks)) avoids the wait.
+takes effect once it has started, about a second later. (On a pip install's first run, the jar download comes before
+that and stops at once.) With the `spark.jars.packages` Ivy opt-in and an empty Ivy cache, though, starting includes
+downloading the Spark jars. If a short grace period runs out first and the tool is killed (SIGKILL), its working
+directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you) is left behind and can be deleted.
 
 **Security:** schema files are processed next to the target credentials, so treat them like code. For the trust
 boundaries, the read-only and read-write access each mode needs, credential handling and safe CI setup, see
@@ -92,7 +91,9 @@ iceberg-schema-evolution --version   # the installed Python/PySpark/PyIceberg st
 ```
 
 On first use, the pip install downloads two pinned Spark jars from Maven Central (the Iceberg runtime for the
-installed pyspark's line and SQLite JDBC). The Docker image already contains them. For offline setups and mirrors, see
+installed pyspark's line and SQLite JDBC), checks their SHA-256 and keeps them in
+`~/.cache/iceberg-schema-evolution/jars/` (or under `$XDG_CACHE_HOME`); every later run checks them again and needs no
+network for them. The Docker image already contains them. For offline setups and mirrors, see
 [Corporate & air-gapped networks](#-corporate--air-gapped-networks).
 
 **Which version should I use?** Image tags, pip extras, the support matrix of each release, table format
@@ -278,7 +279,7 @@ Every external dependency can be redirected to a mirror or removed:
 | What | Default | Mirror / offline option |
 |---|---|---|
 | HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are passed through to Spark's JVM automatically |
-| Spark jars (pip install) | Maven Central via Ivy, at first run | `--spark-conf spark.jars.repositories=https://nexus.example.com/maven`, or `--spark-conf spark.jars.ivySettings=/path/ivysettings.xml` |
+| Spark jars (pip install) | Maven Central, at first run, SHA-256-verified into `~/.cache/iceberg-schema-evolution/jars/` | `export MAVEN_REPO_URL=https://nexus.example.com/maven` (a login can go in the URL: `https://user:token@host/path`) |
 | Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]` on a connected host (or download `spark-jars-<tag>-spark<line>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars`. The jars depend on the Spark line: fetch again after switching pyspark lines |
 | Python packages | PyPI | the usual `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` |
 | Docker image | `ghcr.io` | mirror it into your registry, or build your own (next section) |
@@ -286,9 +287,13 @@ Every external dependency can be redirected to a mirror or removed:
 
 The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
 [`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). The fetch helper
-checks each download against its SHA-256. With `SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error,
-but the hashes are not checked again at run time, so keep that directory writable only by you. Ivy resolution (the
-default on a pip install) checks no hash; see [docs/security.md](docs/security.md#spark-jars-maven--ivy).
+checks each download against its SHA-256, and a pip install checks its cached jars again on every run. A 404 is retried
+once (Maven Central's CDN has briefly answered 404 for a jar that exists), other client errors are not. With
+`SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error, but the hashes are not checked again at run
+time, so keep that directory writable only by you. Resolving the jars through Spark's Ivy instead is an explicit
+opt-in that checks no hash: `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`,
+plus `spark.jars.repositories` or `spark.jars.ivySettings` for a mirror; see
+[docs/security.md](docs/security.md#spark-jars-maven--ivy).
 `python -m iceberg_schema_evolution.jars list` prints them in `SHA256SUMS` format.
 
 ### Building your own image
