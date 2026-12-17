@@ -99,7 +99,8 @@ if [[ -n "${MAX_FORMAT_VERSION:-}" ]]; then
 fi
 
 # Extra local Spark config: one KEY=VALUE per line (values may contain spaces), e.g.
-#   SPARK_CONF=$'spark.jars.repositories=https://nexus.example.com/maven\nspark.driver.memory=2g'
+#   SPARK_CONF=$'spark.driver.memory=2g\nspark.sql.shuffle.partitions=4'
+# The image's jars are pre-baked (SCHEMA_EVOLUTION_JARS_DIR), so jar settings such as spark.jars.repositories do nothing.
 if [[ -n "${SPARK_CONF:-}" ]]; then
     while IFS= read -r conf || [[ -n "$conf" ]]; do
         [[ -n "${conf// /}" ]] && CMD+=(--spark-conf "$conf")
