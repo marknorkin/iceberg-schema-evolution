@@ -192,6 +192,10 @@ Push the change to a `beta/<topic>` branch (or `alpha/<topic>`). The release wor
 `X.Y.Z-beta.N[-sparkA.B]`. No floating tag moves. The person who asked for the version can try it on their platform
 before it reaches `main`.
 
+A push that changes nothing outside `.github/` (only workflows, or an empty commit) doesn't start the release
+workflow (`paths-ignore`). Start it by hand: `gh workflow run release.yaml --ref beta/<topic>`. Like every release, a
+prerelease waits for approval in the `pypi` and `release` environments.
+
 ### How a release is published
 
 [`release.yaml`](../.github/workflows/release.yaml) runs the tests, then:
