@@ -30,6 +30,7 @@ jobs:
       contents: read # checkout
     outputs:
       images: ${{ steps.matrix.outputs.images }}
+      archs: ${{ steps.matrix.outputs.archs }}
       scans: ${{ steps.matrix.outputs.scans }}
     steps:
       - name: Checkout
@@ -42,15 +43,20 @@ jobs:
         with:
           python-version-file: .python-version
 
-      # compat images is standard library only: no install needed. Two platforms per image (release.yaml pushes both).
+      # compat images is standard library only: no install needed. ARCHS: the platforms release.yaml pushes. `scans`
+      # (images x platforms) is derived from both, so the issue job never expects fewer reports than there are scans.
       - name: Image matrix
         id: matrix
         env:
           PYTHONPATH: src
+          ARCHS: '["amd64", "arm64"]'
         run: |
           images=$(python -m iceberg_schema_evolution.compat images | python -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["include"]))')
-          echo "images=${images}" >> "$GITHUB_OUTPUT"
-          echo "scans=$(echo "$images" | python -c 'import json,sys; print(2 * len(json.load(sys.stdin)))')" >> "$GITHUB_OUTPUT"
+          {
+            echo "images=${images}"
+            echo "archs=$(python -c 'import json,os; print(json.dumps(json.loads(os.environ["ARCHS"])))')"
+            echo "scans=$(echo "$images" | python -c 'import json,os,sys; print(len(json.load(sys.stdin)) * len(json.loads(os.environ["ARCHS"])))')"
+          } >> "$GITHUB_OUTPUT"
 
   scan:
     name: scan (Spark ${{ matrix.image.spark }}, ${{ matrix.arch }})
@@ -63,7 +69,7 @@ jobs:
       fail-fast: false
       matrix:
         image: ${{ fromJSON(needs.matrix.outputs.images) }}
-        arch: [amd64, arm64]
+        arch: ${{ fromJSON(needs.matrix.outputs.archs) }}
     env:
       IMAGE: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}/${{ vars.IMAGE_NAME || github.repository }}:spark${{ matrix.image.spark }}
       PLATFORM: linux/${{ matrix.arch }}
@@ -90,18 +96,19 @@ jobs:
           "$TRIVY" convert --format sarif --output trivy.sarif trivy.json
           "$TRIVY" convert --format table trivy.json
 
+      # Read by the issue job. Before the SARIF upload, so a code-scanning outage doesn't keep it from the issue.
+      - name: Keep the scan report
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-spark${{ matrix.image.spark }}-${{ matrix.arch }}
+          path: trivy.json
+
       - name: Upload to code scanning
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy.sarif
           category: trivy-image-spark${{ matrix.image.spark }}-${{ matrix.arch }}
-
-      # Read by the issue job.
-      - name: Keep the scan report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trivy-spark${{ matrix.image.spark }}-${{ matrix.arch }}
-          path: trivy.json
 
       - name: Vulnerability gate
         env:
@@ -132,8 +139,9 @@ jobs:
           pattern: trivy-spark*
           path: reports
 
-      # found: open the issue or comment on it. clean: close it. incomplete (a scan failed, nothing found in the
-      # others): leave it as it is, so a failed pull never closes it.
+      # found: open the issue, or comment on it. unchanged: same findings as its last post, so no new comment (the scan
+      # runs daily). clean: close it. incomplete (a scan failed, nothing found in the others): leave it as it is, so a
+      # failed pull never closes it.
       - name: Open, update or close the image-cves issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -142,10 +150,16 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           shopt -s nullglob
-          status=$(python3 .github/scripts/image_cves.py --expected "$EXPECTED" --body body.md --run-url "$RUN_URL" reports/*/trivy.json)
+          number=$(gh issue list --label image-cves --state open --json number --jq '.[0].number')
+          previous=()
+          if [ -n "$number" ]; then
+            gh issue view "$number" --json body,comments --jq '.comments[-1].body // .body' > previous.md
+            previous=(--previous previous.md)
+          fi
+          status=$(python3 .github/scripts/image_cves.py --expected "$EXPECTED" --body body.md --run-url "$RUN_URL" \
+            "${previous[@]}" reports/*/trivy.json)
           echo "Debian findings in the published images: ${status}"
           cat body.md >> "$GITHUB_STEP_SUMMARY"
-          number=$(gh issue list --label image-cves --state open --json number --jq '.[0].number')
           case "$status" in
             found)
               gh label create image-cves --color D93F0B --description "Published images need a rebuild" 2>/dev/null || true

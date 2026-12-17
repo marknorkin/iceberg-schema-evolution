@@ -76,3 +76,18 @@ def test_main_prints_the_status_and_writes_the_body(image_cves, tmp_path, monkey
     image_cves.main()
     assert capsys.readouterr().out.strip() == "found"
     assert "| CVE-1 | HIGH | openssl |" in body.read_text()
+
+
+def test_same_findings_as_the_last_post_are_unchanged(image_cves, tmp_path, monkeypatch, capsys):
+    report = _report(tmp_path, "spark4.0", _vuln("CVE-1", "pkg:deb/debian/openssl@3.5"))
+    previous = tmp_path / "previous.md"
+    _, body = image_cves.summarize([report], expected=1, run_url="https://run/1")
+    previous.write_text(body.replace("https://run/1", "https://run/0") + "\n")  # yesterday's run
+    argv = ["image_cves.py", "--expected", "1", "--body", str(tmp_path / "body.md"), "--run-url", "https://run/1"]
+    monkeypatch.setattr("sys.argv", [*argv, "--previous", str(previous), str(report)])
+    image_cves.main()
+    assert capsys.readouterr().out.strip() == "unchanged"
+
+    previous.write_text("an older table\n\nRun: https://run/0\n")
+    image_cves.main()
+    assert capsys.readouterr().out.strip() == "found"

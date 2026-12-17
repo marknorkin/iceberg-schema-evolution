@@ -4,10 +4,12 @@ The images run `apt-get upgrade`, so a fixable Debian finding in a *published* i
 that image was built: a patch release rebuilds the images and picks it up. Debian findings never fail a build
 (.github/trivy-gate.rego); this report is how they reach the maintainers.
 
-    python .github/scripts/image_cves.py --expected N --body body.md report.json...
+    python .github/scripts/image_cves.py --expected N --body body.md [--previous last.md] report.json...
 
-Prints one of `found` (Debian findings: open or update the issue), `clean` (every expected report present and no
-finding: close the issue) or `incomplete` (no finding, but a scan is missing: leave the issue alone).
+Prints one of `found` (Debian findings: open the issue, or comment on it), `unchanged` (the same findings as
+--previous, the issue's last post: no new comment, so a daily run doesn't repeat itself), `clean` (every expected
+report present and no finding: close the issue) or `incomplete` (no finding, but a scan is missing: leave the issue
+alone).
 Standard library only.
 """
 
@@ -69,15 +71,27 @@ def summarize(reports: list[Path], expected: int, run_url: str = "") -> tuple[st
     return status, body
 
 
+def _findings_text(body: str) -> str:
+    """The body without its `Run: <url>` line, which differs on every run."""
+    return "\n".join(line for line in body.strip().splitlines() if not line.startswith("Run: ")).strip()
+
+
+def is_unchanged(body: str, previous: str) -> bool:
+    return _findings_text(body) == _findings_text(previous)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--expected", type=int, required=True, help="number of scans (images x platforms)")
     parser.add_argument("--body", type=Path, required=True, help="where to write the issue body (markdown)")
     parser.add_argument("--run-url", default="")
+    parser.add_argument("--previous", type=Path, help="the issue's last post (comment or body), if it is open")
     parser.add_argument("reports", nargs="*", type=Path)
     args = parser.parse_args()
     status, body = summarize(args.reports, args.expected, args.run_url)
     args.body.write_text(body + "\n")
+    if status == "found" and args.previous and args.previous.exists() and is_unchanged(body, args.previous.read_text()):
+        status = "unchanged"
     print(status)
 
 
