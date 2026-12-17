@@ -142,13 +142,16 @@ applies only its own recomputed one.
   (PyIceberg adds no other requirement for them), and namespace property updates have no compare-and-swap, so a
   concurrent write to those in the seconds between the check and the commit is not detected. The catalog has no
   transaction across tables: a failure part way leaves the earlier tables changed, and the run lists what was
-  applied, what failed and what was not attempted.
+  applied, what failed and what was not attempted (also when it is stopped by SIGTERM or Ctrl-C, e.g. a cancelled CI
+  job; the object being committed at that moment may or may not have been changed).
 - **No secrets, so no encryption.** The file holds the tool and format version, a digest of the schema files, the
   target's identity (catalog type and name; URI, warehouse and S3 endpoint reduced to scheme, host, port and path;
   region), the plan-relevant flags, and the plans (object names, schemas, properties, partition specs). It never holds
-  DB users or passwords, S3 keys, URI query strings (libpq accepts `password=` there) or `--spark-conf`. Like
-  Terraform's plan files it is plain text. (OpenTofu encrypts plans because its plans can contain secrets.) Treat it
-  like the schema files: it reveals your table layout and property values, not access to them.
+  DB users or passwords, S3 keys, URI query strings (libpq accepts `password=` there) or `--spark-conf`. The catalog
+  URI is parsed with SQLAlchemy, as the catalog parses it, so an unencoded `/`, `?` or `#` in a password can't pass
+  for the path; a reduced value that still contains `@` is written as `<unparseable>`. Like Terraform's plan files it
+  is plain text. (OpenTofu encrypts plans because its plans can contain secrets.) Treat it like the schema files: it
+  reveals your table layout and property values, not access to them.
 - **Valid only for the version that wrote it.** A file from another tool version or plan format is refused. Run the
   dry-run again; there is no migration.
 

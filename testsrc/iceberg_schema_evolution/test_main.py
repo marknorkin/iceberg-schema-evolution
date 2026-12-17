@@ -765,3 +765,28 @@ def test_a_failed_database_drop_says_its_tables_may_be_gone():
         _execute_plans(out, catalog, [_plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE)], allow_drops=True)
 
     assert "Failed: DROP db (tables inside it may already be dropped)" in out.export_text()
+
+
+@pytest.mark.parametrize("interrupt", [SystemExit(143), KeyboardInterrupt()])
+def test_an_interrupted_apply_still_reports_what_was_applied(interrupt):
+    """SIGTERM (SystemExit 143, from termination.sigterm_unwinds) or Ctrl-C part way: report, then re-raise as is."""
+    out = Console(record=True, width=300, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.create_table.side_effect = [None, interrupt]
+    plans = [
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="a"),
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="b"),
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="c"),
+    ]
+    for p in plans:
+        p.desired_metadata = MagicMock(format_version=None, properties={})
+
+    with pytest.raises(type(interrupt)) as raised:
+        _execute_plans(out, catalog, plans, allow_drops=False)
+
+    assert raised.value is interrupt
+    text = out.export_text()
+    assert "Applying CREATE on db.b... INTERRUPTED" in text
+    assert "Applied (1): CREATE db.a\n" in text
+    assert "Interrupted: CREATE db.b (its commit may or may not have completed)" in text
+    assert "Not attempted (1): CREATE db.c\n" in text

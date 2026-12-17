@@ -249,10 +249,11 @@ iceberg-schema-evolution ... --mode apply   --plan     plan.json jdbc ...   # sa
 ```
 
 `apply --plan` still recomputes the plan, and it applies the recomputed plan only if it equals the saved one. A plan
-file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses with
-`Saved plan is stale` and changes **nothing** if the target, the schema files, the target identity or the flags
-(`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`) differ from the dry-run's, and it
-refuses a file written by another tool version (no migration; run the dry-run again). After that check each table is
+file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses and
+changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
+stale`), if the plan was made for another target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
+other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
+version wrote it (no migration; run the dry-run again). After that check each table is
 committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
 meantime.
 

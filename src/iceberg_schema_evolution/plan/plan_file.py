@@ -20,7 +20,9 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
 from iceberg_schema_evolution.models import IcebergMetadata
@@ -36,6 +38,7 @@ MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
 _DIGEST_PREFIX = "sha256:"
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _FIELDS = frozenset({"format_version", "tool_version", "schemas_digest", "target", "options", "plans", "digest"})
+_MAX_NAME_SHOWN = 120
 _RERUN = "Re-run dry-run with --plan-out, review the new plan, then apply it."
 
 
@@ -89,23 +92,51 @@ def target_identity(args) -> dict[str, Any]:
     return {
         "catalog_type": args.target_catalog_type,
         "catalog_name": args.target_catalog_name,
-        "uri": _without_credentials(getattr(args, "uri", None)),
-        "warehouse": _without_credentials(getattr(args, "warehouse", None)),
-        "s3_endpoint": _without_credentials(getattr(args, "s3_endpoint", None)),
+        "uri": _catalog_uri_without_credentials(getattr(args, "uri", None)),
+        "warehouse": _url_without_credentials(getattr(args, "warehouse", None)),
+        "s3_endpoint": _url_without_credentials(getattr(args, "s3_endpoint", None)),
         "s3_region": getattr(args, "s3_region", None),
     }
 
 
-def _without_credentials(url: str | None) -> str | None:
-    if url is None:
+_UNPARSEABLE = "<unparseable>"
+
+
+def _catalog_uri_without_credentials(uri: str | None) -> str | None:
+    """
+    The catalog URI parsed the way the catalog itself parses it (SQLAlchemy: the password runs up to the next '@', so
+    it may hold an unencoded '/', '?' or '#' that a generic URL parser would take for the path), then rebuilt from
+    driver, host, port and database only. An unencoded '@' in the password leaves the rest of it in the host (the
+    catalog can't connect with such a URI either): the '@' check below refuses to write that.
+    """
+    if uri is None:
         return None
     try:
-        parts = urlsplit(url)
-    except ValueError:
-        # Unparseable (e.g. a bad IPv6 host): never write something that could hold credentials.
-        return "<unparseable>"
-    host = parts.netloc.rpartition("@")[2]
-    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+        url = make_url(uri)
+        reduced = URL.create(url.drivername, host=url.host, port=url.port, database=url.database)
+        return _checked(reduced.render_as_string(hide_password=False))
+    except (ArgumentError, ValueError, TypeError):
+        return _UNPARSEABLE
+
+
+def _url_without_credentials(url: str | None) -> str | None:
+    """
+    scheme://authority/path with everything up to the last '@' after the scheme dropped first (so an unencoded '/',
+    '?' or '#' in a password can't hide the user info), then the query and fragment.
+    """
+    if url is None:
+        return None
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return _checked(url)
+    rest = rest.rpartition("@")[2]
+    rest = rest.partition("?")[0].partition("#")[0]
+    return _checked(f"{scheme}://{rest}")
+
+
+def _checked(reduced: str) -> str:
+    """Belt and braces: a reduced value that still has an '@' might still hold user info, so it is not written."""
+    return _UNPARSEABLE if "@" in reduced else reduced
 
 
 def plan_options(args) -> dict[str, Any]:
@@ -256,7 +287,11 @@ def read_plan_file(path: str, tool_version: str) -> dict[str, Any]:
     if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
         raise PlanFileError(f"The plan file is not a valid plan: malformed digest. {_RERUN}")
     body = {k: v for k, v in document.items() if k != "digest"}
-    if _digest(body) != digest:
+    try:
+        expected = _digest(body)
+    except RecursionError:  # nesting the parser accepted (Python 3.14 parses deeper) but rendering doesn't
+        raise PlanFileError(f"The plan file is not a valid plan: nested too deeply. {_RERUN}") from None
+    if expected != digest:
         raise PlanFileError(
             f"The plan file's content does not match its digest: it was modified or corrupted. {_RERUN}"
         )
@@ -365,4 +400,6 @@ def _object_name(entry: Any) -> str:
     db, table = obj.get("database"), obj.get("table")
     if not isinstance(db, str) or not (table is None or isinstance(table, str)):
         return "<unreadable entry>"
-    return f"{db}.{table}" if table is not None else db
+    name = f"{db}.{table}" if table is not None else db
+    # Names from a forged file can be arbitrarily long: shown shortened, like every value from the file.
+    return name if len(name) <= _MAX_NAME_SHOWN else name[: _MAX_NAME_SHOWN - 3] + "..."

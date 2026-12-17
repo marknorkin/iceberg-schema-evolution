@@ -224,25 +224,36 @@ def _execute_plans(
                 console.print("[green]DONE[/green]")
                 done.append(plan)
 
-        except Exception:
-            console.print("[bold red]FAILED[/bold red]")
-            _report_partial_apply(console, done, plan, pending_plans[index + 1 :])
+        except BaseException as e:
+            # BaseException: a SIGTERM (SystemExit 143) or Ctrl-C (KeyboardInterrupt) part way, e.g. a cancelled CI
+            # job, is exactly when the report matters. It is re-raised unchanged.
+            interrupted = not isinstance(e, Exception)
+            console.print("[bold red]INTERRUPTED[/bold red]" if interrupted else "[bold red]FAILED[/bold red]")
+            _report_partial_apply(console, done, plan, pending_plans[index + 1 :], interrupted)
             raise
 
 
 def _report_partial_apply(
-    console: Console, done: list[EvolutionPlan], failed: EvolutionPlan, pending: list[EvolutionPlan]
+    console: Console,
+    done: list[EvolutionPlan],
+    failed: EvolutionPlan,
+    pending: list[EvolutionPlan],
+    interrupted: bool = False,
 ) -> None:
     def names(plans: list[EvolutionPlan]) -> str:
         return ", ".join(f"{p.action.value} {as_markup_text(p.identifier.fully_qualified_name)}" for p in plans)
 
     console.print("\n[bold red]Apply stopped part way.[/bold red] The catalog has no transaction across tables:")
     console.print(f"  Applied ({len(done)}): {names(done) or '-'}")
-    if failed.action == PlanAction.DROP and failed.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-        detail = "tables inside it may already be dropped"
+    if interrupted:
+        # The signal may have arrived after the catalog accepted the commit, before the call returned.
+        console.print(f"  Interrupted: {names([failed])} (its commit may or may not have completed)")
     else:
-        detail = "a single commit: none of it was applied"
-    console.print(f"  Failed: {names([failed])} ({detail})")
+        if failed.action == PlanAction.DROP and failed.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+            detail = "tables inside it may already be dropped"
+        else:
+            detail = "a single commit: none of it was applied"
+        console.print(f"  Failed: {names([failed])} ({detail})")
     console.print(f"  Not attempted ({len(pending)}): {names(pending) or '-'}")
     console.print("  Fix the cause, then run dry-run and apply again: the next plan holds only what is still missing.")
 

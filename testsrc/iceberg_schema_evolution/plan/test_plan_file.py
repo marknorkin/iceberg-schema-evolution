@@ -194,7 +194,7 @@ def test_write_is_atomic_and_leaves_no_temp_file(tmp_path):
 
 def test_the_file_holds_no_credentials(tmp_path):
     args = _args(
-        uri=f"postgresql://admin:{SECRET}@db.internal:5432/catalog?sslmode=require&password={SECRET}",
+        uri=f"postgresql://admin:{SECRET.replace('@', '/')}@db.internal:5432/catalog?sslmode=require&password={SECRET}",
         warehouse=f"s3://key:{SECRET}@warehouse/path",
         s3_endpoint=f"https://user:{SECRET}@s3.example.com",
     )
@@ -218,8 +218,49 @@ def test_the_file_holds_no_credentials(tmp_path):
     }
 
 
-def test_an_unparseable_url_is_not_copied():
-    assert plan_file._without_credentials(f"http://u:{SECRET}@[::1") == "<unparseable>"
+@pytest.mark.parametrize(
+    "uri, reduced",
+    [
+        # Passwords with an unencoded '/', '?' or '#': SQLAlchemy (the catalog's parser) reads up to the last '@'.
+        ("postgresql+psycopg2://user:pa/ss@db.example:5432/cat", "postgresql+psycopg2://db.example:5432/cat"),
+        ("postgresql://user:p?w#x@db/cat", "postgresql://db/cat"),
+        ("postgresql://user:Zm9v/YmFy+@db/cat?sslmode=require", "postgresql://db/cat"),
+        # An unencoded '@' splits the password (the catalog can't connect either): the host would hold the rest.
+        ("postgresql://user:a@b@db/cat", "<unparseable>"),
+        ("postgresql://[::1]:5432/cat", "postgresql://[::1]:5432/cat"),
+        ("sqlite:////tmp/catalog.db", "sqlite:////tmp/catalog.db"),
+        ("not a url", "<unparseable>"),
+    ],
+)
+def test_the_catalog_uri_is_reduced_as_the_catalog_parses_it(uri, reduced):
+    assert plan_file._catalog_uri_without_credentials(uri) == reduced
+
+
+@pytest.mark.parametrize(
+    "url, reduced",
+    [
+        ("s3://key:pa/ss@warehouse/path", "s3://warehouse/path"),
+        ("https://user:p?w#x@s3.example.com", "https://s3.example.com"),
+        ("https://user:Zm9v/YmFy+@s3.example.com:9000/?x=1", "https://s3.example.com:9000/"),
+        ("https://s3.example.com/a#frag", "https://s3.example.com/a"),
+        ("/local/warehouse", "/local/warehouse"),
+        ("user:secret@host", "<unparseable>"),
+    ],
+)
+def test_other_urls_lose_everything_up_to_the_last_at_sign(url, reduced):
+    assert plan_file._url_without_credentials(url) == reduced
+
+
+def test_unencoded_password_characters_never_reach_the_file(tmp_path):
+    for secret in ("pa/ss-Zm9v", "p?w#x-Zm9v", "Zm9v/YmFy+"):
+        args = _args(
+            uri=f"postgresql+psycopg2://admin:{secret}@db:5432/cat",
+            warehouse=f"s3://k:{secret}@wh/p",
+            s3_endpoint=f"https://k:{secret}@s3",
+        )
+        context = plan_file.PlanContext(TOOL, "sha256:" + "0" * 64, plan_file.target_identity(args), {})
+        text = _write(tmp_path, plan_file.build_plan_document(context, [])).read_text()
+        assert "Zm9v" not in text and "admin" not in text and "@" not in text
 
 
 def test_the_db_user_is_not_part_of_the_target_identity():
@@ -278,7 +319,8 @@ def test_an_edited_plan_with_a_recomputed_digest_is_still_refused(tmp_path):
         (b"[1, 2]", "top level is not a JSON object"),
         (b'{"format_version": 1, "format_version": 1}', "not valid JSON"),
         (b'{"format_version": NaN}', "not valid JSON"),
-        (b"[" * 100_000 + b"]" * 100_000, "not valid JSON"),
+        # Python <= 3.13 stops parsing; 3.14 parses it, and the top level is then not an object: refused either way.
+        (b"[" * 100_000 + b"]" * 100_000, "not valid JSON|top level is not a JSON object"),
         (b'{"format_version": 1, "tool_version": "1.2.3"}', "unexpected fields"),
     ],
 )
@@ -404,3 +446,27 @@ def test_schemas_digest_covers_content_and_relative_paths(tmp_path):
 
     (tmp_path / "b" / "nested" / "t.sql").write_text("CREATE TABLE db.t (id BIGINT) USING iceberg;")
     assert digest_a != plan_file.schemas_digest(_loaded(tmp_path / "b"), str(tmp_path / "b"))
+
+
+def test_deep_nesting_inside_a_plan_is_refused(tmp_path):
+    """Nesting the parser accepts but rendering can't (3.14 parses deeper than json.dumps recurses) is refused too."""
+    document = plan_file.build_plan_document(_context(), [])
+    text = plan_file.render(document)
+    nested = "[" * 100_000 + "]" * 100_000
+    path = tmp_path / "plan.json"
+    path.write_text(text.replace('"plans": []', f'"plans": {nested}'))
+
+    # Refused cleanly on every Python: by the parser, by rendering (<= 3.13), or by the digest (3.14 renders it).
+    with pytest.raises(PlanFileError, match="not valid JSON|nested too deeply|does not match its digest"):
+        plan_file.read_plan_file(str(path), TOOL)
+
+
+def test_long_names_from_a_forged_file_are_shortened():
+    saved = plan_file.build_plan_document(_context(), [])
+    saved["plans"] = [{"object": {"database": "x" * 5000, "table": None}, "action": "DROP"}]
+    saved["digest"] = plan_file._digest({k: v for k, v in saved.items() if k != "digest"})
+
+    with pytest.raises(StalePlanError) as error:
+        plan_file.check_plans(saved, plan_file.build_plan_document(_context(), []))
+    assert "x" * 121 not in str(error.value)
+    assert len(str(error.value)) < 400
