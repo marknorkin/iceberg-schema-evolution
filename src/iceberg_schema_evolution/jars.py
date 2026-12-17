@@ -78,6 +78,10 @@ _BACKOFF_BASE_SECONDS = 4.0
 _MAX_DELAY_SECONDS = 60.0
 _RETRY_AFTER_CODES = (429, 503)
 _NOT_FOUND_ATTEMPTS = 2
+# Attempts when the server can't be reached at all (DNS, connection refused, unreachable) on the CLI's first run:
+# that is usually a host without network access, and the user should hear so in seconds, not after the whole budget
+# above, which is tuned for CI jobs that Maven Central rate-limits. `jars fetch` keeps the full budget.
+INTERACTIVE_UNREACHABLE_ATTEMPTS = 2
 # Not following a symlink when opening a jar; O_NONBLOCK so that opening a FIFO in its place fails the regular-file
 # check instead of blocking. Both 0 where the platform lacks them.
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -192,12 +196,19 @@ def _retry_delay(error: BaseException, attempt: int) -> tuple[float, str]:
     return backoff, "backoff"
 
 
-def _download(url: str, target: Path, label: str) -> None:
+def _unreachable(error: BaseException) -> bool:
+    """The request never got an HTTP answer: urlopen wraps DNS and connect failures in a URLError (not HTTPError)."""
+    return isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError)
+
+
+def _download(url: str, target: Path, label: str, unreachable_attempts: int | None = None) -> None:
     """
-    Stream url into target, retrying transient errors on http(s) (policy above _ATTEMPTS).
+    Stream url into target, retrying transient errors on http(s) (policy above _ATTEMPTS). unreachable_attempts, when
+    given, caps the attempts while every failure so far is a server that can't be reached (_unreachable).
     Each attempt rewrites target from scratch.
     """
     attempts = _ATTEMPTS if urllib.parse.urlsplit(url).scheme in ("http", "https") else 1
+    only_unreachable = True
     for attempt in range(1, attempts + 1):
         try:
             with target.open("wb") as out, _open_url(url) as response:
@@ -205,10 +216,13 @@ def _download(url: str, target: Path, label: str) -> None:
                     out.write(chunk)
             return
         except Exception as e:
-            if attempt == attempts or not _is_transient(e, attempt):
+            only_unreachable = only_unreachable and _unreachable(e)
+            gave_up = unreachable_attempts is not None and only_unreachable and attempt >= unreachable_attempts
+            if attempt == attempts or gave_up or not _is_transient(e, attempt):
                 raise JarError(f"Failed to download {label} from {redact_url(url)}: {e}") from e
             delay, source = _retry_delay(e, attempt)
-            print(f"  attempt {attempt}/{attempts} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
+            limit = min(attempts, unreachable_attempts) if unreachable_attempts and only_unreachable else attempts
+            print(f"  attempt {attempt}/{limit} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
             _sleep(delay)
 
 
@@ -243,13 +257,15 @@ def fetch_jars(
     repo_url: str | None = None,
     jars: Iterable[MavenJar] | None = None,
     report: Callable[[str], None] = print,
+    unreachable_attempts: int | None = None,
 ) -> list[Path]:
     """
     Download each jar into dest and verify its sha256. Jars already present with the right
     checksum are skipped, so the call is idempotent. jars defaults to the installed pyspark's line.
     Anything else under a jar's name (wrong content, a symlink) is replaced by the verified download. Each jar is
     downloaded to a temp file and renamed into place once verified, so a jar file is never partial or unverified,
-    even with concurrent fetches into the same dest. report receives the progress lines.
+    even with concurrent fetches into the same dest. report receives the progress lines. unreachable_attempts caps the
+    attempts against a server that can't be reached at all (default: the full retry budget).
     """
     if jars is None:
         jars = jars_for_line(None)
@@ -279,7 +295,7 @@ def fetch_jars(
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            _download(url, tmp_path, jar.coordinate)
+            _download(url, tmp_path, jar.coordinate, unreachable_attempts)
             verify_jar(tmp_path, jar)
             # mkstemp creates 0600 files; jars must be readable by whichever user runs Spark.
             tmp_path.chmod(0o644)
@@ -357,7 +373,8 @@ def cached_jars(line: SparkLine, repo_url: str | None = None) -> list[Path]:
     """
     The line's jars from the per-user cache (cache_root()/<line>), each one's sha256 checked on every call. A missing
     or wrong jar is downloaded (from repo_url, $MAVEN_REPO_URL or Maven Central) and verified, under a lock so that
-    concurrent runs download it once. Raises JarError when that fails (e.g. offline before the first download).
+    concurrent runs download it once. Raises JarError when that fails (e.g. offline before the first download, after
+    one retry: INTERACTIVE_UNREACHABLE_ATTEMPTS).
     """
     dest = _private_cache_dir(line.spark)
     paths = [dest / jar.file_name for jar in line.jars]
@@ -367,7 +384,9 @@ def cached_jars(line: SparkLine, repo_url: str | None = None) -> list[Path]:
         return paths
     with _locked(dest):
         try:
-            return fetch_jars(dest, repo_url, line.jars, report=logger.info)
+            return fetch_jars(
+                dest, repo_url, line.jars, report=logger.info, unreachable_attempts=INTERACTIVE_UNREACHABLE_ATTEMPTS
+            )
         except JarError as e:
             raise JarError(
                 f"{e}\nThe Spark jars for Spark {line.spark} could not be put into the cache {dest}. A pip install "

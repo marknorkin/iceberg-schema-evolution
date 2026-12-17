@@ -278,12 +278,12 @@ Every external dependency can be redirected to a mirror or removed:
 
 | What | Default | Mirror / offline option |
 |---|---|---|
-| HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are passed through to Spark's JVM automatically |
+| HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are used for the jar download on a pip install's first run, and passed through to Spark's JVM |
 | Spark jars (pip install) | Maven Central, at first run, SHA-256-verified into `~/.cache/iceberg-schema-evolution/jars/` | `export MAVEN_REPO_URL=https://nexus.example.com/maven` (a login can go in the URL: `https://user:token@host/path`) |
 | Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]` on a connected host (or download `spark-jars-<tag>-spark<line>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars`. The jars depend on the Spark line: fetch again after switching pyspark lines |
 | Python packages | PyPI | the usual `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` |
 | Docker image | `ghcr.io` | mirror it into your registry, or build your own (next section) |
-| Custom CA | system trust store | Python: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
+| Custom CA | system trust store | Python (including the jar download): `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
 
 The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
 [`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). The fetch helper
@@ -291,8 +291,10 @@ checks each download against its SHA-256, and a pip install checks its cached ja
 once (Maven Central's CDN has briefly answered 404 for a jar that exists), other client errors are not. With
 `SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error, but the hashes are not checked again at run
 time, so keep that directory writable only by you. Resolving the jars through Spark's Ivy instead is an explicit
-opt-in that checks no hash: `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`,
-plus `spark.jars.repositories` or `spark.jars.ivySettings` for a mirror; see
+opt-in that checks no hash: `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`
+(the value must include those two jars), plus `spark.jars.repositories` or `spark.jars.ivySettings` for a mirror.
+Upgrading from a release that used Ivy by default: replace a `spark.jars.repositories` mirror with `MAVEN_REPO_URL`
+(the run fails at once with a message if you don't); see
 [docs/security.md](docs/security.md#spark-jars-maven--ivy).
 `python -m iceberg_schema_evolution.jars list` prints them in `SHA256SUMS` format.
 

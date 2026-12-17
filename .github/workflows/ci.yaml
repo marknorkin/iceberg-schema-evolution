@@ -177,14 +177,29 @@ jobs:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
 
-      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
-      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does, from the Actions cache the jars job fills.
-      # The pip default (the per-user cache, filled through the same fetch on first use) is unit-tested, and the weekly
-      # upstream canary runs the suite through it.
+      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), from
+      # the Actions cache the jars job fills. Each line runs the suite both ways a user can:
+      # - locked rows: through SCHEMA_EVOLUTION_JARS_DIR, like the Docker image;
+      # - lowest rows: through the pip default, the per-user cache (jars.cached_jars), seeded here so the real Spark
+      #   sessions load the jars from it. MAVEN_REPO_URL points at a closed port, so a cache miss fails the job
+      #   instead of quietly downloading from Maven Central.
       - name: Fetch Spark jars
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+          SPARK_LINE: ${{ matrix.spark }}
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
-          echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
+          if [ "$RESOLUTION" = lowest ]; then
+            cache="$RUNNER_TEMP/xdg/iceberg-schema-evolution/jars/$SPARK_LINE"
+            mkdir -p "$cache"
+            cp "$RUNNER_TEMP"/spark-jars/*.jar "$cache"/
+            {
+              echo "XDG_CACHE_HOME=$RUNNER_TEMP/xdg"
+              echo "MAVEN_REPO_URL=http://127.0.0.1:9"
+            } >> "$GITHUB_ENV"
+          else
+            echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
+          fi
 
       - name: Unit and integration tests
         run: uv run --no-sync task test
@@ -281,8 +296,7 @@ jobs:
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
       # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does, from the Actions cache the jars job fills.
-      # The pip default (the per-user cache, filled through the same fetch on first use) is unit-tested, and the weekly
-      # upstream canary runs the suite through it.
+      # The pip default (the per-user cache) runs in the tests job's lowest rows.
       - name: Fetch Spark jars
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"

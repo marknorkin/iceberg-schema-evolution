@@ -551,11 +551,18 @@ def test_a_loose_cache_dir_is_tightened_to_0700(cache):
     assert stat.S_IMODE(cache["dir"].stat().st_mode) == 0o700
 
 
-def test_offline_before_the_first_fetch_says_how_to_run_offline(cache):
+def test_offline_before_the_first_fetch_says_how_to_run_offline(cache, capsys):
     cache["http"]["outcomes"] = [urllib.error.URLError("[Errno 8] nodename nor servname provided")] * jars._ATTEMPTS
 
     with pytest.raises(jars.JarError) as raised:
         jars.cached_jars(cache["line"])
+
+    # One retry, not the whole CI-tuned budget: the user hears about it in seconds.
+    assert cache["http"]["calls"] == jars.INTERACTIVE_UNREACHABLE_ATTEMPTS == 2
+    assert cache["http"]["sleeps"] == [4.0]
+    assert capsys.readouterr().err.splitlines() == [
+        "  attempt 1/2 failed (<urlopen error [Errno 8] nodename nor servname provided>); retrying in 4.0s (backoff)"
+    ]
 
     message = str(raised.value)
     assert "nodename nor servname provided" in message
@@ -610,3 +617,21 @@ def test_concurrent_runs_download_each_jar_once(cache, monkeypatch):
     assert all(r == results[0] for r in results) and len(results) == 8
     assert [p.read_bytes() for p in results[0]] == [b"jar a", b"jar b"]
     assert sorted(p.name for p in cache["dir"].iterdir()) == [".lock", "a-1.jar", "b-1.jar"]
+
+
+def test_the_cache_keeps_the_full_budget_once_the_server_answered(cache):
+    """Rate limiting first, then a dropped connection: the server is there, so it is retried like in CI."""
+    refused = urllib.error.URLError("connection refused")
+    cache["http"]["outcomes"] = [_http_error(429), refused, refused, b"jar a", b"jar b"]
+
+    jars.cached_jars(cache["line"])
+
+    assert cache["http"]["calls"] == 5
+
+
+def test_jars_fetch_keeps_the_full_budget_when_unreachable(tmp_path, fake_http):
+    fake_http["outcomes"] = [urllib.error.URLError("connection refused")] * jars._ATTEMPTS
+
+    with pytest.raises(jars.JarError, match="connection refused"):
+        jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+    assert fake_http["calls"] == jars._ATTEMPTS

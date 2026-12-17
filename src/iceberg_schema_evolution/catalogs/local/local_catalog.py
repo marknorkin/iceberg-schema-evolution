@@ -21,13 +21,17 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     ICEBERG_PARTITION_TRANSFORMS,
     DisallowedDDLError,
 )
-from iceberg_schema_evolution.jars import cached_jars, resolve_local_jars
+from iceberg_schema_evolution.jars import JarError, cached_jars, resolve_local_jars
 
 logger = logging.getLogger(__name__)
 
 
 # A --spark-conf that sets this opts in to Ivy: Spark resolves those coordinates itself and nothing checks a hash.
 IVY_PACKAGES_CONF = "spark.jars.packages"
+# Ivy's repository settings: the documented mirror setup before the verified cache. Without the opt-in they would
+# do nothing, so they are rejected rather than ignored.
+IVY_REPOSITORY_CONFS = ("spark.jars.repositories", "spark.jars.ivySettings")
+_PACKAGES_HINT = "python -m iceberg_schema_evolution.jars packages"
 
 
 def _get_spark_jars_config(run_dir: LocalRunDir, overrides: dict[str, str] | None = None) -> dict[str, str]:
@@ -47,10 +51,19 @@ def _get_spark_jars_config(run_dir: LocalRunDir, overrides: dict[str, str] | Non
         paths = resolve_local_jars(Path(jars_dir), line.jars)
         logger.info(f"📦 Using pre-downloaded Spark jars from {jars_dir}")
     elif overrides and IVY_PACKAGES_CONF in overrides:
+        _check_ivy_packages(overrides[IVY_PACKAGES_CONF], line)
         logger.info(f"📦 Resolving Spark jars through Ivy ({IVY_PACKAGES_CONF} set): their sha256 is not checked")
         # The cache stays where Ivy keeps it (~/.ivy2, the user's own), so that a warm cache saves the download.
         return {}
     else:
+        ivy_only = sorted(key for key in IVY_REPOSITORY_CONFS if key in (overrides or {}))
+        if ivy_only:
+            raise JarError(
+                f"--spark-conf {', '.join(ivy_only)} only applies when Spark's Ivy resolves the jars, and the tool "
+                "now downloads them itself, sha256-verified. For a mirror, set MAVEN_REPO_URL (a login can go in the "
+                "URL: https://user:token@host/path) and drop that setting. To keep Ivy (no hash is checked), also "
+                f"pass --spark-conf {IVY_PACKAGES_CONF}=$({_PACKAGES_HINT})."
+            )
         paths = cached_jars(line)
     return {
         "spark.jars": ",".join(str(p.resolve()) for p in paths),
@@ -59,6 +72,21 @@ def _get_spark_jars_config(run_dir: LocalRunDir, overrides: dict[str, str] | Non
         # downloaded, so the run's private dir serves, instead of a shared, predictable path under /tmp.
         "spark.jars.ivy": str(run_dir.ivy_dir),
     }
+
+
+def _check_ivy_packages(packages: str, line) -> None:
+    """
+    The Ivy opt-in replaces the tool's jars, so it must name them: the Iceberg runtime of the installed line and
+    SQLite JDBC, by group:artifact (any version: the opt-in is unverified anyway). Without them Spark would fail later
+    with a ClassNotFoundException that doesn't say why.
+    """
+    named = {":".join(c.strip().split(":")[:2]) for c in packages.split(",") if c.strip()}
+    missing = [jar.coordinate for jar in line.jars if f"{jar.group}:{jar.artifact}" not in named]
+    if missing:
+        raise JarError(
+            f"--spark-conf {IVY_PACKAGES_CONF} replaces the tool's own jars, so it must include {', '.join(missing)}. "
+            f"`{_PACKAGES_HINT}` prints them for Spark {line.spark}; add other packages after a comma."
+        )
 
 
 def _get_spark_proxy_config() -> dict[str, str]:

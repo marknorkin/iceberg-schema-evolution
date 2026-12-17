@@ -86,11 +86,14 @@ or wrong download never lands there. Each cache directory, from `iceberg-schema-
 directory (not a symlink) owned by the user running the tool, and is set to mode 0700. A jar that is a symlink, or
 whose hash no longer matches, is downloaded again. Concurrent runs take a lock in the cache directory, so a cold
 cache is downloaded once. After the first run, the tool works offline. Offline before the first run, it fails before
-starting Spark, once its retries run out (one to two minutes), and says how to fill a directory on a connected host instead (next paragraph). The mirror URL may embed
-a login (`https://user:token@host/path`); it is never printed, and the local Spark JVM is started without
-`MAVEN_REPO_URL` in its environment. The hash is checked when the run starts, and Spark reads the jars a moment later.
-In between, only the user running the tool (or root) can change the cache directory: that is the same trust as for
-the tool's own installation.
+starting Spark, after one retry when the repository can't be reached at all (a few seconds; rate limiting and server
+errors get the full retry budget), and says how to fill a directory on a connected host instead (next paragraph).
+The mirror URL may embed a login (`https://user:token@host/path`); it is never printed, and the local Spark JVM is
+started without `MAVEN_REPO_URL` in its environment. Ivy's repository settings (`spark.jars.repositories`,
+`spark.jars.ivySettings`) don't apply to this download: passing one without the Ivy opt-in below fails at once, so a
+mirror setup from an earlier release can't silently send requests to Maven Central. The hash is checked when the
+run starts, and Spark reads the jars a moment later. In between, only the user running the tool (or root) can change
+the cache directory: that is the same trust as for the tool's own installation.
 
 **`SCHEMA_EVOLUTION_JARS_DIR`.** `jars fetch --dest DIR` checks every hash as it downloads. If you use the release's
 `spark-jars-*.tar.gz` instead, nothing checks it for you. Check the unpacked jars against the hashes pinned in the
@@ -107,8 +110,10 @@ Ivy, as earlier releases did by default. The tool then downloads nothing and loa
 whatever those coordinates resolve to, from whichever repository Ivy is configured with, through the user's Ivy
 cache (`~/.ivy2`), and no hash is checked. The jars run inside the local JVM, next to the schema files and the
 desired state. Use it only for a repository and an Ivy cache you trust as much as the tool itself, for example when
-an `ivysettings.xml` is the only way to reach your mirror. `python -m iceberg_schema_evolution.jars packages` prints
-the pinned coordinates for the installed pyspark's line:
+an `ivysettings.xml` is the only way to reach your mirror. The value replaces the tool's own jars, so it must name the
+Iceberg Spark runtime of the installed line and SQLite JDBC (any version; the run fails at once otherwise).
+`python -m iceberg_schema_evolution.jars packages` prints the pinned coordinates for the installed pyspark's line;
+add other packages after a comma:
 `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`.
 
 When you build your own image with `--build-context jars=...`, the jars you supply are used as they are. Verify them

@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -239,6 +240,49 @@ def test_create_spark_session_resolves_through_ivy_only_when_asked(cached_jars):
     assert applied["spark.jars.packages"] == packages
     assert "spark.jars" not in applied
     assert "spark.jars.ivy" not in applied  # Ivy keeps its own cache (~/.ivy2)
+
+
+@pytest.mark.parametrize("key", ["spark.jars.repositories", "spark.jars.ivySettings"])
+def test_ivy_repository_settings_without_the_opt_in_fail_at_once(key, cached_jars):
+    """The pre-cache mirror setup would be ignored and the run would reach Maven Central: say so instead."""
+    with pytest.raises(JarError, match=rf"{key} only applies when Spark's Ivy resolves.*MAVEN_REPO_URL.*jars packages"):
+        _applied_with_overrides({key: "https://nexus.example.com/maven"})
+    assert cached_jars == []
+
+
+def test_ivy_repository_settings_are_fine_with_the_opt_in_or_a_jars_dir(tmp_path, monkeypatch):
+    mirror = {"spark.jars.repositories": "https://nexus.example.com/maven"}
+    applied = _applied_with_overrides({**mirror, "spark.jars.packages": select_spark_line().packages})
+    assert applied["spark.jars.repositories"] == mirror["spark.jars.repositories"]
+
+    for jar in select_spark_line().jars:
+        (tmp_path / jar.file_name).write_bytes(b"jar")
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    with (
+        mock.patch.dict(os.environ, {CONFIG.spark.JARS_DIR_ENV: str(tmp_path)}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR, spark_config_overrides=mirror)  # nothing to resolve: harmless
+
+
+def test_ivy_packages_without_the_tools_jars_fail_at_once(cached_jars):
+    line = select_spark_line()
+    runtime, sqlite = (jar.coordinate for jar in line.jars)
+    with pytest.raises(JarError, match=re.escape(f"must include {runtime}, {sqlite}.")):
+        _applied_with_overrides({"spark.jars.packages": "org.slf4j:slf4j-api:2.0.16"})
+    with pytest.raises(JarError, match=re.escape(f"must include {sqlite}. ") + ".*jars packages"):
+        _applied_with_overrides({"spark.jars.packages": runtime})
+    assert cached_jars == []
+
+
+def test_ivy_packages_may_add_packages_and_choose_versions():
+    line = select_spark_line()
+    runtime, sqlite = line.jars
+    packages = f"org.slf4j:slf4j-api:2.0.16, {runtime.group}:{runtime.artifact}:9.9.9 ,{sqlite.coordinate}"
+    assert _applied_with_overrides({"spark.jars.packages": packages})["spark.jars.packages"] == packages
 
 
 def test_create_spark_session_fails_before_the_launch_when_the_cache_cannot_be_filled(monkeypatch):
