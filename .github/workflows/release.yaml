@@ -92,19 +92,37 @@ jobs:
         id: semver
         # No `|| echo ""`: if semantic-release fails (config, lock, regression), the job fails instead of reporting
         # "No release needed". Nothing to release is exit 0 with the last tag (or nothing) on stdout.
+        # Resume: if an earlier attempt pushed the tag of this very commit but never published its GitHub Release
+        # (a draft or none), this run finishes that release instead of reporting "No release needed". Nothing was
+        # public yet: PyPI and the images come after the release is published.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           LAST_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-last-released-tag)
           NEXT_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-tag)
 
-          if [ -z "$NEXT_TAG" ] || [ "$NEXT_TAG" = "$LAST_TAG" ]; then
+          RESUME=false
+          if [ -n "$NEXT_TAG" ] && [ "$NEXT_TAG" != "$LAST_TAG" ]; then
+            TAG=$NEXT_TAG
+          elif [ -n "$LAST_TAG" ] && [ "$(git rev-list -n 1 "$LAST_TAG")" = "$(git rev-parse HEAD)" ]; then
+            if STATE=$(gh release view "$LAST_TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/gh-err.txt"); then :
+            elif grep -q "release not found" "$RUNNER_TEMP/gh-err.txt"; then STATE=missing
+            else cat "$RUNNER_TEMP/gh-err.txt" >&2; exit 1
+            fi
+            [ "$STATE" = false ] || { TAG=$LAST_TAG; RESUME=true; }
+          fi
+
+          if [ -z "${TAG:-}" ]; then
             echo "release_needed=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No release needed (last: ${LAST_TAG:-none})."
           else
-            echo "release_needed=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
-            case "$NEXT_TAG" in *-*) PRE=true ;; *) PRE=false ;; esac
-            echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
-            echo "::notice::Releasing $NEXT_TAG (last: ${LAST_TAG:-none})."
+            case "$TAG" in *-*) PRE=true ;; *) PRE=false ;; esac
+            { echo "release_needed=true"; echo "resume=$RESUME"; echo "tag=$TAG"; echo "prerelease=$PRE"; } >> "$GITHUB_OUTPUT"
+            if [ "$RESUME" = true ]; then
+              echo "::notice::Resuming $TAG: tagged by an earlier attempt, GitHub Release not published."
+            else
+              echo "::notice::Releasing $TAG (last: ${LAST_TAG:-none})."
+            fi
           fi
 
       # Tag-only: tags the merge commit and pushes only the tag. Nothing is committed to main, so CI needs no ruleset
@@ -113,7 +131,7 @@ jobs:
       # (persist-credentials: false): this step is the only one that pushes, and semantic-release authenticates the
       # push with GH_TOKEN itself ([tool.semantic_release.remote] in pyproject.toml).
       - name: Create tag
-        if: steps.semver.outputs.release_needed == 'true'
+        if: steps.semver.outputs.release_needed == 'true' && steps.semver.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
@@ -181,14 +199,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/*
+            dist/*.whl
+            dist/*.tar.gz
             bundles/*
             SHA256SUMS
 
       # The notes are semantic-release's (the changelog) plus the compatibility table. Draft first, upload, then
       # publish: once published, an immutable release can't take more assets, and the upload never overwrites an
-      # existing asset. A re-run after a failure here finds the tag already released and stops at "No release
-      # needed" (docs/versioning.md, "How a release is published").
+      # existing asset. A draft left by an earlier attempt (resume) was never public: it is deleted and made again.
       - name: Create the GitHub Release (draft, upload, publish)
         if: steps.semver.outputs.release_needed == 'true'
         env:
@@ -198,6 +216,10 @@ jobs:
         run: |
           uv run --project .github/release-tools --frozen python .github/scripts/release_notes.py "$TAG" notes.md
           { echo; echo; cat compatibility.md; } >> notes.md
+          if STATE=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "$STATE" = true ] || { echo "::error::$TAG is already published."; exit 1; }
+            gh release delete "$TAG" --yes # the draft only; the tag stays
+          fi
           flags=(--draft --verify-tag --title "$TAG" --notes-file notes.md)
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$TAG" "${flags[@]}"

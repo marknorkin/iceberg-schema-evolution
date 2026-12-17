@@ -75,4 +75,5 @@ def test_release_assets_are_never_replaced():
     release = (REPO / ".github" / "workflows" / "release.yaml").read_text()
     assert "--clobber" not in release
     assert "--no-vcs-release" in release, "semantic-release must not create (and publish) the GitHub Release"
-    assert "gh release create" in release and "--draft" in release
+    assert re.search(r"flags=\(--draft ", release), "gh release create must make a draft"
+    assert 'gh release edit "$TAG" --draft=false' in release

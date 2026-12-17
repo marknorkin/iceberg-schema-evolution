@@ -207,9 +207,11 @@ before it reaches `main`.
 
 How to check all of this: [security.md](security.md#verifying-a-release).
 
-If steps 2–3 fail, the tag exists but nothing reached PyPI or GHCR, and a re-run doesn't resume: it finds the tag
-already released and stops at "No release needed". Delete the draft release (if any) and ship the fix in the next
-release; that version stays unpublished.
+If steps 2–3 fail, the tag exists but nothing is public yet. Re-run the workflow on the same commit
+(`gh run rerun <run-id> --failed`): it sees that the commit's tag has no published GitHub Release (a draft or none),
+deletes the leftover draft and finishes that release. If step 4 fails, the release is already published; re-run only
+the failed publish jobs. A later commit never resumes an older tag: if the fix needs a new commit, it ships as the
+next version, and the unfinished one stays unpublished (delete its draft).
 
 ### Upstream canary
 
