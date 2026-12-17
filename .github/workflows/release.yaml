@@ -91,37 +91,41 @@ jobs:
       - name: Determine next version
         id: semver
         # No `|| echo ""`: if semantic-release fails (config, lock, regression), the job fails instead of reporting
-        # "No release needed". Nothing to release is exit 0 with the last tag (or nothing) on stdout.
+        # "No release needed". With nothing new to release, --print-tag prints the branch's current version, whose
+        # tag already exists. The decision depends only on that tag, not on --print-last-released-tag: that is the
+        # highest tag in the whole repo, prereleases from other branches included.
         # Resume: if an earlier attempt pushed the tag of this very commit but never published its GitHub Release
         # (a draft or none), this run finishes that release instead of reporting "No release needed". Nothing was
         # public yet: PyPI and the images come after the release is published.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          LAST_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-last-released-tag)
           NEXT_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-tag)
 
+          TAG=
           RESUME=false
-          if [ -n "$NEXT_TAG" ] && [ "$NEXT_TAG" != "$LAST_TAG" ]; then
+          if [ -z "$NEXT_TAG" ]; then
+            : # no version for this branch
+          elif ! git rev-parse -q --verify "refs/tags/$NEXT_TAG" > /dev/null; then
             TAG=$NEXT_TAG
-          elif [ -n "$LAST_TAG" ] && [ "$(git rev-list -n 1 "$LAST_TAG")" = "$(git rev-parse HEAD)" ]; then
-            if STATE=$(gh release view "$LAST_TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/gh-err.txt"); then :
+          elif [ "$(git rev-list -n 1 "$NEXT_TAG")" = "$(git rev-parse HEAD)" ]; then
+            if STATE=$(gh release view "$NEXT_TAG" --json isDraft --jq .isDraft 2> "$RUNNER_TEMP/gh-err.txt"); then :
             elif grep -q "release not found" "$RUNNER_TEMP/gh-err.txt"; then STATE=missing
             else cat "$RUNNER_TEMP/gh-err.txt" >&2; exit 1
             fi
-            [ "$STATE" = false ] || { TAG=$LAST_TAG; RESUME=true; }
+            [ "$STATE" = false ] || { TAG=$NEXT_TAG; RESUME=true; }
           fi
 
-          if [ -z "${TAG:-}" ]; then
+          if [ -z "$TAG" ]; then
             echo "release_needed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No release needed (last: ${LAST_TAG:-none})."
+            echo "::notice::No release needed (${NEXT_TAG:-no version} already released)."
           else
             case "$TAG" in *-*) PRE=true ;; *) PRE=false ;; esac
             { echo "release_needed=true"; echo "resume=$RESUME"; echo "tag=$TAG"; echo "prerelease=$PRE"; } >> "$GITHUB_OUTPUT"
             if [ "$RESUME" = true ]; then
               echo "::notice::Resuming $TAG: tagged by an earlier attempt, GitHub Release not published."
             else
-              echo "::notice::Releasing $TAG (last: ${LAST_TAG:-none})."
+              echo "::notice::Releasing $TAG."
             fi
           fi
 
@@ -204,6 +208,28 @@ jobs:
             bundles/*
             SHA256SUMS
 
+      # Before the release is published, so publishing it is this job's last step: any failure before it leaves
+      # the release unpublished, and a re-run resumes it.
+      # overwrite: a resumed run replaces what an earlier attempt of this run uploaded, so the publish jobs get the
+      # files that were attested and released.
+      - name: Upload dist
+        if: steps.semver.outputs.release_needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload jars
+        if: steps.semver.outputs.release_needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jars
+          path: jars/
+          if-no-files-found: error
+          overwrite: true
+
       # The notes are semantic-release's (the changelog) plus the compatibility table. Draft first, upload, then
       # publish: once published, an immutable release can't take more assets, and the upload never overwrites an
       # existing asset. A draft left by an earlier attempt (resume) was never public: it is deleted and made again.
@@ -225,22 +251,6 @@ jobs:
           gh release create "$TAG" "${flags[@]}"
           gh release upload "$TAG" dist/* bundles/* compatibility.json SHA256SUMS
           gh release edit "$TAG" --draft=false
-
-      - name: Upload dist
-        if: steps.semver.outputs.release_needed == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
-
-      - name: Upload jars
-        if: steps.semver.outputs.release_needed == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: jars
-          path: jars/
-          if-no-files-found: error
 
   publish-pypi:
     needs: release

@@ -196,12 +196,14 @@ before it reaches `main`.
 
 [`release.yaml`](../.github/workflows/release.yaml) runs the tests, then:
 
-1. semantic-release pushes the tag `vX.Y.Z` (nothing else).
-2. The wheel, sdist and jar bundles are built from the tag, `SHA256SUMS` is written, and a signed build provenance
-   attestation is created for all of them.
+1. semantic-release pushes the tag `vX.Y.Z` (nothing else). There is a release when the branch's next version
+   (`semantic-release version --print-tag`) has no tag yet; tags of other branches, such as a `beta/*` prerelease, don't
+   count.
+2. The wheel, sdist and jar bundles are built from the tag, `SHA256SUMS` is written, a signed build provenance
+   attestation is created for all of them, and the files are handed to the publish jobs (workflow artifacts).
 3. The GitHub Release is created as a draft with semantic-release's notes plus the compatibility table, the assets are
-   uploaded, and only then is it published. Assets are never replaced, and with Immutable Releases on, nothing about a
-   published release can change.
+   uploaded, and only then is it published, as the release job's last step. Assets are never replaced, and with
+   Immutable Releases on, nothing about a published release can change.
 4. After approval in the `pypi` environment: PEP 740 attestations, then `uv publish`. After approval in the `release`
    environment: one image per Spark line, each with a signed provenance attestation pushed next to it.
 
@@ -209,8 +211,8 @@ How to check all of this: [security.md](security.md#verifying-a-release).
 
 If steps 2–3 fail, the tag exists but nothing is public yet. Re-run the workflow on the same commit
 (`gh run rerun <run-id> --failed`): it sees that the commit's tag has no published GitHub Release (a draft or none),
-deletes the leftover draft and finishes that release. If step 4 fails, the release is already published; re-run only
-the failed publish jobs. A later commit never resumes an older tag: if the fix needs a new commit, it ships as the
+deletes the leftover draft and finishes that release. Step 4 starts only once the release job has succeeded, so if it
+fails, re-run only the failed publish jobs. A later commit never resumes an older tag: if the fix needs a new commit, it ships as the
 next version, and the unfinished one stays unpublished (delete its draft).
 
 ### Upstream canary
