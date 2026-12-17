@@ -58,7 +58,7 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
         # 3. Apply Partition Spec Changes
         if diff.partition_spec_changed:
             logger.info("  - Updating partition spec...")
-            _apply_partition_changes(table, diff, txn)
+            _apply_partition_changes(diff, txn)
 
         # 4. Apply Sort Order Changes
         if diff.sort_order_changed:
@@ -122,16 +122,19 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
                 schema_txn.update_column(col_name, required=mismatch["required"])
 
 
-def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) -> None:
+def _apply_partition_changes(diff: TableDiff, txn: Transaction) -> None:
     """
-    Changes only the partition fields that differ. Fields are matched by (source column name, transform, name), as in
-    table_diff._partition_fields: the longest prefix of the desired spec found in the current spec, in order, is kept as
-    it is (field ids too); every other current field is removed and the rest of the desired spec is added.
+    Changes only the partition fields that differ. The spec and schema are read from the transaction, so a column
+    added earlier in it can be partitioned by. Fields are matched by source column name and transform (unique within a
+    spec), as in table_diff._partition_fields: the longest prefix of the desired spec found in the current spec, in
+    order, is kept (field ids too), a kept field whose name differs is renamed, every other current field is removed
+    and the rest of the desired spec is added. A rename onto a name the spec already holds (a void field's, or a
+    swap) is applied as remove + add instead.
 
     Removing everything and re-adding it fails on format v1, where a removed field stays in the spec as a 'void'
-    transform under its old name, and on any version when an added field reuses a removed field's name. Such a plan
-    is applied as two spec updates in the same transaction (one commit): the removals, then the additions. PyIceberg
-    then renames a v1 void field out of the way ('<name>_<field id>') when its name is added again.
+    transform under its old name, and on any version when an added field reuses a removed or renamed field's name.
+    Such a plan is applied as two spec updates in the same transaction (one commit): removals and renames, then the
+    additions. PyIceberg then renames a v1 void field out of the way ('<name>_<field id>') when its name is added again.
     """
     if not diff.desired_partition_spec or not diff.desired_schema:
         logger.info("  ! Warning: Partition changed but missing desired spec/schema info. Skipping.")
@@ -139,29 +142,49 @@ def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) ->
 
     desired = [_desired_partition_field(diff, field) for field in diff.desired_partition_spec.fields]
     current_schema = txn.table_metadata.schema()
+    current_spec_fields = txn.table_metadata.spec().fields
+    names_in_spec = {field.name for field in current_spec_fields}  # void fields included
     current = [
         (current_schema.find_column_name(field.source_id), str(field.transform), field.name)
-        for field in txn.table_metadata.spec().fields
+        for field in current_spec_fields
         if not isinstance(field.transform, VoidTransform)
     ]
 
     kept: list[int] = []
+    renames: dict[str, str] = {}
     for column_name, transform, name in desired:
         start = kept[-1] + 1 if kept else 0
-        match = next((i for i in range(start, len(current)) if current[i] == (column_name, str(transform), name)), None)
+        match = next((i for i in range(start, len(current)) if current[i][:2] == (column_name, str(transform))), None)
         if match is None:
             break
+        current_name = current[match][2]
+        if current_name != name:
+            if name in names_in_spec:
+                break
+            renames[current_name] = name
         kept.append(match)
     to_remove = [name for i, (_, _, name) in enumerate(current) if i not in kept]
     to_add = desired[len(kept) :]
 
-    logger.info(f"  - Partition fields: keeping {len(kept)}, removing {to_remove}, adding {[f[2] for f in to_add]}")
-    if {name for _, _, name in to_add} & set(to_remove):
-        with txn.update_spec() as spec_txn:
-            for name in to_remove:
-                spec_txn.remove_field(name)
-        to_remove = []
+    logger.info(
+        f"  - Partition fields: keeping {len(kept)}, renaming {renames}, removing {to_remove}, "
+        f"adding {[name for _, _, name in to_add]}"
+    )
+    if {name for _, _, name in to_add} & (set(to_remove) | set(renames)):
+        _update_spec(txn, to_remove, renames, [])
+        to_remove, renames = [], {}
+    _update_spec(txn, to_remove, renames, to_add)
+
+
+def _update_spec(
+    txn: Transaction,
+    to_remove: list[str],
+    renames: dict[str, str],
+    to_add: list[tuple[str, Transform[Any, Any], str]],
+) -> None:
     with txn.update_spec() as spec_txn:
+        for old_name, new_name in renames.items():
+            spec_txn.rename_field(old_name, new_name)
         for name in to_remove:
             spec_txn.remove_field(name)
         for column_name, transform, name in to_add:

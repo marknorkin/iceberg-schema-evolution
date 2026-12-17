@@ -465,19 +465,21 @@ def test_apply_partition_field_added_keeps_the_existing_one(target_ice_catalog, 
 
 @pytest.mark.parametrize("format_version", [1, 2])
 @pytest.mark.parametrize(
-    "current, desired",
+    "current, desired, v1_voids",
     [
         # same name, another source column
-        ([("a", "identity", "p")], [("b", "identity", "p")]),
+        ([("a", "identity", "p")], [("b", "identity", "p")], 1),
         # same name and column, another transform
-        ([("ts", "day", "p")], [("a", "identity", "a"), ("ts", "bucket[4]", "p")]),
+        ([("ts", "day", "p")], [("a", "identity", "a"), ("ts", "bucket[4]", "p")], 1),
         # same fields, another order: the order is part of the spec
-        ([("a", "identity", "a"), ("b", "identity", "b")], [("b", "identity", "b"), ("a", "identity", "a")]),
+        ([("a", "identity", "a"), ("b", "identity", "b")], [("b", "identity", "b"), ("a", "identity", "a")], 1),
+        # names swapped: renaming either one onto the other's name would collide
+        ([("a", "identity", "p"), ("b", "identity", "q")], [("a", "identity", "q"), ("b", "identity", "p")], 2),
     ],
-    ids=["other-column", "other-transform", "reordered"],
+    ids=["other-column", "other-transform", "reordered", "names-swapped"],
 )
 def test_apply_partition_change_reusing_a_removed_name(
-    target_ice_catalog, unique_db_name, format_version, current, desired
+    target_ice_catalog, unique_db_name, format_version, current, desired, v1_voids
 ):
     """Result: The removed field's name is free for the new field (on v1, the void field left behind is renamed)."""
     # given
@@ -488,7 +490,7 @@ def test_apply_partition_change_reusing_a_removed_name(
 
     # then
     voids = [f for f in _spec_fields(updated, include_void=True) if f[1] == "void"]
-    assert len(voids) == (1 if format_version == 1 else 0)
+    assert len(voids) == (v1_voids if format_version == 1 else 0)
     assert all(name not in {n for _, _, n in desired} for _, _, name in voids)
 
 
@@ -523,3 +525,58 @@ def test_apply_partition_field_on_unknown_desired_column_fails(target_ice_catalo
     with pytest.raises(ValueError, match="Partition field 'x': no column with field id 999"):
         apply_diff_to_table(table, diff, allow_drops=False)
     assert _spec_fields(target_ice_catalog.load_table(table.name())) == [("a", "identity", "a")]
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_apply_partition_rename_keeps_the_field(target_ice_catalog, unique_db_name, format_version):
+    """
+    Scenario: identity(a) 'p' -> identity(a) 'q', plus a new identity(b) that takes the old name 'p'.
+    Result: The field is renamed (same field id, no void field left on v1); 'p' is free for the new field.
+    """
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, format_version, ("a", "identity", "p"))
+    field_id = table.spec().fields[0].field_id
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, ("a", "identity", "q"), ("b", "identity", "p"))
+
+    # then
+    assert _spec_fields(updated, include_void=True) == [("a", "identity", "q"), ("b", "identity", "p")]
+    assert updated.spec().fields[0].field_id == field_id
+
+
+def test_apply_v1_partition_rename_onto_a_void_name_falls_back_to_remove_and_add(target_ice_catalog, unique_db_name):
+    """
+    Scenario: v1 table holding a void field 'q' (identity(b) 'q' was replaced by identity(a) 'p'); then 'p' -> 'q'.
+    Result: No rename onto the void name (PyIceberg would rename the field to 'p_<id>' instead): 'p' is removed and
+            'q' added, the old void 'q' moved out of the way, and no diff is left.
+    """
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, 1, ("b", "identity", "q"))
+    table = _evolve_partitioning(target_ice_catalog, table, ("a", "identity", "p"))
+
+    # when
+    updated = _evolve_partitioning(target_ice_catalog, table, ("a", "identity", "q"))
+
+    # then
+    fields = _spec_fields(updated, include_void=True)
+    assert ("a", "void", "p") in fields
+    assert [f for f in fields if f[2] == "q"] == [("a", "identity", "q")]
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_apply_partition_on_a_column_added_in_the_same_transaction(target_ice_catalog, unique_db_name, format_version):
+    """Result: The new column is found: the spec change reads the schema from the transaction, not the loaded table."""
+    # given
+    table = _create_partitioned_table(target_ice_catalog, unique_db_name, format_version, ("a", "identity", "a"))
+    desired_schema = Schema(*_partition_schema(101).fields, NestedField(104, "c", StringType()))
+    desired = create_table_meta(desired_schema, _spec(desired_schema, ("a", "identity", "a"), ("c", "identity", "c")))
+    diff = calculate_table_diff(create_table_meta(table.schema(), table.spec()), desired)
+
+    # when
+    apply_diff_to_table(table, diff, allow_drops=False)
+
+    # then
+    updated = target_ice_catalog.load_table(table.name())
+    assert _spec_fields(updated, include_void=True) == [("a", "identity", "a"), ("c", "identity", "c")]
+    assert calculate_table_diff(create_table_meta(updated.schema(), updated.spec()), desired).has_changes is False
