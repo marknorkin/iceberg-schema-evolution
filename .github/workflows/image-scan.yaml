@@ -139,8 +139,8 @@ jobs:
           pattern: trivy-spark*
           path: reports
 
-      # found: open the issue, or comment on it. unchanged: same findings as its last post, so no new comment (the scan
-      # runs daily). clean: close it. incomplete (a scan failed, nothing found in the others): leave it as it is, so a
+      # found: open the issue, or comment on it. unchanged: same findings as the job's last post, so no new comment (the
+      # scan runs daily). clean: close it. incomplete (a scan failed, nothing found in the others): leave it as it is, so a
       # failed pull never closes it.
       - name: Open, update or close the image-cves issue
         env:
@@ -153,7 +153,10 @@ jobs:
           number=$(gh issue list --label image-cves --state open --json number --jq '.[0].number')
           previous=()
           if [ -n "$number" ]; then
-            gh issue view "$number" --json body,comments --jq '.comments[-1].body // .body' > previous.md
+            # The bot's own last post (comments made with GITHUB_TOKEN are by github-actions), else the issue body:
+            # a human comment on the issue must not make the next run repost the same table.
+            gh issue view "$number" --json body,comments \
+              --jq '([.comments[] | select(.author.login == "github-actions")] | last | .body) // .body' > previous.md
             previous=(--previous previous.md)
           fi
           status=$(python3 .github/scripts/image_cves.py --expected "$EXPECTED" --body body.md --run-url "$RUN_URL" \
