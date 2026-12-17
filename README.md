@@ -31,7 +31,7 @@ The tool calculates the difference between your local definitions and the target
 | Feature | Create | Update | Drop | Notes                                                                                         |
 | :--- | :---: | :---: | :---: |:----------------------------------------------------------------------------------------------|
 | **Table** | ✅ | — | ✅ | Drops require `--allow-drops` flag.                                                           |
-| **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. |
+| **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. Fields inside `STRUCT`s (also in `ARRAY` elements and `MAP` values) are compared by name and evolved the same way, by path (e.g. `device.browser`). Changing a column's kind (`STRUCT` to `STRING`, `ARRAY` to `MAP`) or a map's key fails. |
 | **Partitioning**| ✅ | ✅ | — | Partition specs can be evolved (e.g., changing from `days` to `months`).                      |
 | **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. |
 | **Format version** | ✅ | ✅ | — | Diffed **only when declared** (`'format-version'` in `TBLPROPERTIES` / YAML `properties`). Upgrades require `--allow-format-upgrade`; downgrades fail. Max v2 (PyIceberg). |

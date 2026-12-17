@@ -2,10 +2,10 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.types import IntegerType, LongType, NestedField, StringType
+from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
 
 from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
-from iceberg_schema_evolution.plan.diff.table_diff import calculate_table_diff
+from iceberg_schema_evolution.plan.diff.table_diff import calculate_table_diff, describe_type
 
 
 def create_table_meta(
@@ -411,3 +411,170 @@ def test_engine_default_property_declared_is_set():
 
     # then
     assert diff.properties_to_set == {"write.parquet.compression-codec": "snappy"}
+
+
+def _user_events_schema(device_ids: tuple[int, int], *extra: NestedField) -> Schema:
+    return Schema(
+        NestedField(1, "event_id", StringType(), required=True),
+        NestedField(
+            2,
+            "device",
+            StructType(
+                NestedField(device_ids[0], "os", StringType()), NestedField(device_ids[1], "version", StringType())
+            ),
+        ),
+        *extra,
+    )
+
+
+def test_struct_column_with_renumbered_nested_ids_is_unchanged():
+    """
+    Scenario: The same struct column on both sides, but Spark numbered its nested fields differently (6,7 vs 7,8),
+              and a top-level column was added. Nested types are compared by name, not field id.
+    """
+    # given
+    current = create_table_meta(schema=_user_events_schema((6, 7)))
+    desired = create_table_meta(schema=_user_events_schema((7, 8), NestedField(3, "country", StringType())))
+
+    # when
+    diff = calculate_table_diff(current, desired)
+
+    # then: only the top-level ADD
+    assert [c.name for c in diff.schema_diff.columns_to_add] == ["country"]
+    assert diff.schema_diff.columns_to_alter == []
+    assert diff.schema_diff.nested_columns_to_add == []
+    assert diff.schema_diff.columns_to_drop == []
+    assert diff.schema_diff.unsupported_changes == []
+
+
+def test_list_and_map_with_renumbered_ids_are_unchanged():
+    # given
+    current = create_table_meta(
+        schema=Schema(
+            NestedField(1, "tags", ListType(10, StringType(), element_required=False)),
+            NestedField(2, "attrs", MapType(11, StringType(), 12, IntegerType(), value_required=False)),
+        )
+    )
+    desired = create_table_meta(
+        schema=Schema(
+            NestedField(1, "tags", ListType(20, StringType(), element_required=False)),
+            NestedField(2, "attrs", MapType(21, StringType(), 22, IntegerType(), value_required=False)),
+        )
+    )
+
+    # then
+    assert calculate_table_diff(current, desired).has_changes is False
+
+
+def test_nested_field_changes_are_planned_by_path():
+    """
+    Scenario: Inside struct columns (top-level, list element, map value): one field added, one dropped,
+              one promoted int -> long with a new doc, one made optional.
+    """
+    # given
+    current = create_table_meta(
+        schema=Schema(
+            NestedField(
+                1,
+                "device",
+                StructType(NestedField(10, "os", StringType()), NestedField(11, "legacy", StringType())),
+            ),
+            NestedField(
+                2,
+                "items",
+                ListType(12, StructType(NestedField(13, "qty", IntegerType(), doc="old")), element_required=False),
+            ),
+            NestedField(
+                3,
+                "geo",
+                MapType(
+                    14,
+                    StringType(),
+                    15,
+                    StructType(NestedField(16, "lat", StringType(), required=True)),
+                    value_required=False,
+                ),
+            ),
+        )
+    )
+    desired = create_table_meta(
+        schema=Schema(
+            NestedField(
+                1, "device", StructType(NestedField(20, "os", StringType()), NestedField(21, "browser", StringType()))
+            ),
+            NestedField(
+                2,
+                "items",
+                ListType(22, StructType(NestedField(23, "qty", LongType(), doc="new")), element_required=False),
+            ),
+            NestedField(
+                3,
+                "geo",
+                MapType(
+                    24,
+                    StringType(),
+                    25,
+                    StructType(NestedField(26, "lat", StringType()), NestedField(27, "lon", StringType())),
+                    value_required=False,
+                ),
+            ),
+        )
+    )
+
+    # when
+    schema_diff = calculate_table_diff(current, desired).schema_diff
+
+    # then
+    assert schema_diff.columns_to_add == []
+    assert [(path, f.name) for path, f in schema_diff.nested_columns_to_add] == [
+        (("device", "browser"), "browser"),
+        (("geo", "value", "lon"), "lon"),
+    ]
+    assert schema_diff.columns_to_drop == ["device.legacy"]
+    assert schema_diff.columns_to_alter == [
+        {"column": "items.element.qty", "desired": LongType(), "doc": "new"},
+        {"column": "geo.value.lat", "required": False},
+    ]
+    assert schema_diff.unsupported_changes == []
+
+
+def test_changing_the_kind_of_a_nested_type_is_unsupported():
+    """
+    Scenario: A struct becomes a string, a list becomes a map, and a map's key type changes.
+    Result: Each is an unsupported change (apply fails), never a type ALTER that PyIceberg rejects later.
+    """
+    # given
+    current = create_table_meta(
+        schema=Schema(
+            NestedField(1, "device", StructType(NestedField(10, "os", StringType()))),
+            NestedField(2, "tags", ListType(11, StringType())),
+            NestedField(3, "attrs", MapType(12, IntegerType(), 13, StringType())),
+        )
+    )
+    desired = create_table_meta(
+        schema=Schema(
+            NestedField(1, "device", StringType()),
+            NestedField(2, "tags", MapType(20, StringType(), 21, StringType())),
+            NestedField(3, "attrs", MapType(22, LongType(), 23, StringType())),
+        )
+    )
+
+    # when
+    diff = calculate_table_diff(current, desired)
+
+    # then
+    assert diff.has_changes is True
+    assert diff.schema_diff.columns_to_alter == []
+    assert diff.schema_diff.unsupported_changes == [
+        "device: cannot change type struct<os: string> -> string",
+        "tags: cannot change type list<string> -> map<string, string>",
+        "attrs: cannot change map key int -> long",
+    ]
+
+
+def test_describe_type_omits_field_ids():
+    nested = StructType(
+        NestedField(7, "os", StringType()),
+        NestedField(8, "tags", ListType(9, MapType(10, StringType(), 11, IntegerType()))),
+    )
+    assert describe_type(nested) == "struct<os: string, tags: list<map<string, int>>>"

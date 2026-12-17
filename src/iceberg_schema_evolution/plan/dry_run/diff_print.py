@@ -4,7 +4,7 @@ from rich.table import Table
 
 from iceberg_schema_evolution.display import as_markup_text
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
-from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
+from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, describe_type
 
 
 def print_visual_diff(console: Console, resource_name: str, diff):
@@ -75,7 +75,9 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
 
         # Add
         for col in diff.schema_diff.columns_to_add:
-            schema_table.add_row(_data(col.name), "[green]ADD[/green]", _data(col.field_type))
+            schema_table.add_row(_data(col.name), "[green]ADD[/green]", _data(describe_type(col.field_type)))
+        for path, col in diff.schema_diff.nested_columns_to_add:
+            schema_table.add_row(_data(".".join(path)), "[green]ADD[/green]", _data(describe_type(col.field_type)))
 
         # Drop
         for col in diff.schema_diff.columns_to_drop:
@@ -85,7 +87,7 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
         for alter in diff.schema_diff.columns_to_alter:
             details = []
             if "desired" in alter:
-                details.append(f"Type -> {alter['desired']}")
+                details.append(f"Type -> {describe_type(alter['desired'])}")
             if "required" in alter:
                 req_str = "Required" if alter["required"] else "Optional"
                 details.append(f"Nullability -> {req_str}")
@@ -95,6 +97,8 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
             schema_table.add_row(_data(alter["column"]), "[yellow]ALTER[/yellow]", _data(", ".join(details)))
 
         console.print(schema_table)
+        for change in diff.schema_diff.unsupported_changes:
+            console.print(f"[bold red]✗ {_data(change)} (not supported in place: apply fails)[/bold red]")
 
     # 2. Partition Changes
     if diff.partition_spec_changed:

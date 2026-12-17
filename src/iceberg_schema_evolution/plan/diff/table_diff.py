@@ -4,7 +4,7 @@ from typing import Any
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import SortOrder
-from pyiceberg.types import NestedField
+from pyiceberg.types import IcebergType, ListType, MapType, NestedField, StructType
 
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_TABLE_PROPERTIES,
@@ -19,11 +19,26 @@ class SchemaDiff:
     columns_to_add: list[NestedField] = field(default_factory=list)
     columns_to_drop: list[str] = field(default_factory=list)
 
-    # Structure: {'column': 'name', 'desired': IcebergType, 'doc': 'comment', 'required': bool}
+    # Fields added inside an existing struct (also a list element's or a map value's struct): full path, new field.
+    # The path's last part is the field's name; "element" and "value" step into a list or a map.
+    nested_columns_to_add: list[tuple[tuple[str, ...], NestedField]] = field(default_factory=list)
+
+    # Structure: {'column': 'name', 'desired': IcebergType, 'doc': 'comment', 'required': bool}.
+    # Dropped and altered fields of nested types are named by their dotted path (e.g. 'device.os'), which is how
+    # PyIceberg's update_schema looks them up.
     columns_to_alter: list[dict[str, Any]] = field(default_factory=list)
 
+    # Changes Iceberg cannot make in place (e.g. a struct turned into a string, a changed map key): apply fails.
+    unsupported_changes: list[str] = field(default_factory=list)
+
     def has_changes(self) -> bool:
-        return bool(self.columns_to_add or self.columns_to_drop or self.columns_to_alter)
+        return bool(
+            self.columns_to_add
+            or self.nested_columns_to_add
+            or self.columns_to_drop
+            or self.columns_to_alter
+            or self.unsupported_changes
+        )
 
 
 @dataclass
@@ -97,34 +112,53 @@ def calculate_table_diff(current: IcebergMetadata, desired: IcebergMetadata) -> 
 
 
 def _calculate_schema_diff(current_schema: Schema, desired_schema: Schema) -> SchemaDiff:
-    """Identifies columns to add, drop, or alter."""
+    """
+    Identifies columns to add, drop, or alter. Fields are matched by name at every level, never by field id: the
+    desired side is materialized by Spark, which numbers nested fields afresh, so ids of the same struct field differ
+    between the two sides.
+    """
     diff = SchemaDiff()
-    current_cols = {f.name: f for f in current_schema.fields}
-    desired_cols = {f.name: f for f in desired_schema.fields}
+    _diff_struct_fields((), current_schema.fields, desired_schema.fields, diff)
+    return diff
+
+
+def _diff_struct_fields(
+    parent: tuple[str, ...],
+    current_fields: tuple[NestedField, ...],
+    desired_fields: tuple[NestedField, ...],
+    diff: SchemaDiff,
+) -> None:
+    current_cols = {f.name: f for f in current_fields}
+    desired_cols = {f.name: f for f in desired_fields}
 
     # A. ADD and ALTER
     for name, desired_col in desired_cols.items():
         if name not in current_cols:
-            diff.columns_to_add.append(desired_col)
+            if parent:
+                diff.nested_columns_to_add.append(((*parent, name), desired_col))
+            else:
+                diff.columns_to_add.append(desired_col)
         else:
-            changes = _detect_column_changes(current_cols[name], desired_col)
-            if changes:
-                diff.columns_to_alter.append(changes)
+            _diff_field((*parent, name), current_cols[name], desired_col, diff)
 
     # B. DROP
     for name in current_cols:
         if name not in desired_cols:
-            diff.columns_to_drop.append(name)
-
-    return diff
+            diff.columns_to_drop.append(_dotted((*parent, name)))
 
 
-def _detect_column_changes(current_col: NestedField, desired_col: NestedField) -> dict[str, Any]:
-    """Helper to compare individual column attributes."""
-    changes = {}
+def _diff_field(path: tuple[str, ...], current_col: NestedField, desired_col: NestedField, diff: SchemaDiff) -> None:
+    """Compares one field present on both sides: its own attributes, then (for nested types) its children."""
+    changes: dict[str, Any] = {}
+    current_type, desired_type = current_col.field_type, desired_col.field_type
 
-    if current_col.field_type != desired_col.field_type:
-        changes["desired"] = desired_col.field_type
+    if current_type.is_primitive and desired_type.is_primitive:
+        if current_type != desired_type:
+            changes["desired"] = desired_type
+    elif type(current_type) is not type(desired_type):
+        diff.unsupported_changes.append(
+            f"{_dotted(path)}: cannot change type {describe_type(current_type)} -> {describe_type(desired_type)}"
+        )
 
     if current_col.required != desired_col.required:
         changes["required"] = desired_col.required
@@ -134,9 +168,42 @@ def _detect_column_changes(current_col: NestedField, desired_col: NestedField) -
         changes["doc"] = desired_col.doc
 
     if changes:
-        changes["column"] = current_col.name
+        changes["column"] = _dotted(path)
+        diff.columns_to_alter.append(changes)
 
-    return changes
+    if isinstance(current_type, StructType) and isinstance(desired_type, StructType):
+        _diff_struct_fields(path, current_type.fields, desired_type.fields, diff)
+    elif isinstance(current_type, ListType) and isinstance(desired_type, ListType):
+        _diff_field((*path, "element"), current_type.element_field, desired_type.element_field, diff)
+    elif isinstance(current_type, MapType) and isinstance(desired_type, MapType):
+        if not _same_structure(current_type.key_field, desired_type.key_field):
+            diff.unsupported_changes.append(
+                f"{_dotted(path)}: cannot change map key {describe_type(current_type.key_type)} -> "
+                f"{describe_type(desired_type.key_type)}"
+            )
+        _diff_field((*path, "value"), current_type.value_field, desired_type.value_field, diff)
+
+
+def _same_structure(current: NestedField, desired: NestedField) -> bool:
+    """Whether two fields match by name, type, nullability and doc at every level, field ids ignored."""
+    probe = SchemaDiff()
+    _diff_field((current.name,), current, desired, probe)
+    return not probe.has_changes()
+
+
+def describe_type(field_type: IcebergType) -> str:
+    """A type as Spark-like text without field ids, e.g. struct<os: string, version: string>."""
+    if isinstance(field_type, StructType):
+        return "struct<" + ", ".join(f"{f.name}: {describe_type(f.field_type)}" for f in field_type.fields) + ">"
+    if isinstance(field_type, ListType):
+        return f"list<{describe_type(field_type.element_type)}>"
+    if isinstance(field_type, MapType):
+        return f"map<{describe_type(field_type.key_type)}, {describe_type(field_type.value_type)}>"
+    return str(field_type)
+
+
+def _dotted(path: tuple[str, ...]) -> str:
+    return ".".join(path)
 
 
 def _calculate_property_diff(
