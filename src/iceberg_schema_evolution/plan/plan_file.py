@@ -106,13 +106,16 @@ def _catalog_uri_without_credentials(uri: str | None) -> str | None:
     """
     The catalog URI parsed the way the catalog itself parses it (SQLAlchemy: the password runs up to the next '@', so
     it may hold an unencoded '/', '?' or '#' that a generic URL parser would take for the path), then rebuilt from
-    driver, host, port and database only. An unencoded '@' in the password leaves the rest of it in the host (the
-    catalog can't connect with such a URI either): the '@' check below refuses to write that.
+    driver, host, port and database only. An unencoded '@' in the password leaves the rest of it in the host, and an
+    unencoded '/' in the user name moves the credentials into the database name (the catalog can't connect with
+    either): those are refused before rendering, which would percent-encode the '@' out of sight of _checked.
     """
     if uri is None:
         return None
     try:
         url = make_url(uri)
+        if any("@" in (part or "") for part in (url.host, url.database)):
+            return _UNPARSEABLE
         reduced = URL.create(url.drivername, host=url.host, port=url.port, database=url.database)
         return _checked(reduced.render_as_string(hide_password=False))
     except (ArgumentError, ValueError, TypeError):
@@ -123,6 +126,11 @@ def _url_without_credentials(url: str | None) -> str | None:
     """
     scheme://authority/path with everything up to the last '@' after the scheme dropped first (so an unencoded '/',
     '?' or '#' in a password can't hide the user info), then the query and fragment.
+
+    Known limitation, accepted: an '@' in the path also cuts the bucket and the path before it, so
+    s3://bucket-a/team@corp/wh and s3://bucket-b/team@corp/wh both reduce to s3://corp/wh and the target check can't
+    tell them apart. Syntax can't separate that case from s3://key:pa/ss@wh/p (a password with an unencoded '/'),
+    and keeping the bucket in the first would write the password in the second: never leaking wins.
     """
     if url is None:
         return None

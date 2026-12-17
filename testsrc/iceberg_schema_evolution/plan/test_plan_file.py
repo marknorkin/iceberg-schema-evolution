@@ -227,6 +227,9 @@ def test_the_file_holds_no_credentials(tmp_path):
         ("postgresql://user:Zm9v/YmFy+@db/cat?sslmode=require", "postgresql://db/cat"),
         # An unencoded '@' splits the password (the catalog can't connect either): the host would hold the rest.
         ("postgresql://user:a@b@db/cat", "<unparseable>"),
+        # An unencoded '/' in the user name: the credentials land in the database name, where rendering would
+        # percent-encode the '@' (er%3Apw%40h): refused on the parsed parts.
+        ("postgresql+psycopg2://us/er:pw@h/db", "<unparseable>"),
         ("postgresql://[::1]:5432/cat", "postgresql://[::1]:5432/cat"),
         ("sqlite:////tmp/catalog.db", "sqlite:////tmp/catalog.db"),
         ("not a url", "<unparseable>"),
@@ -245,6 +248,9 @@ def test_the_catalog_uri_is_reduced_as_the_catalog_parses_it(uri, reduced):
         ("https://s3.example.com/a#frag", "https://s3.example.com/a"),
         ("/local/warehouse", "/local/warehouse"),
         ("user:secret@host", "<unparseable>"),
+        # Accepted limitation: an '@' in the path cuts the bucket too (never leaking wins over precision).
+        ("s3://bucket-a/team@corp/wh", "s3://corp/wh"),
+        ("s3://key:pa/ss@corp/wh", "s3://corp/wh"),
     ],
 )
 def test_other_urls_lose_everything_up_to_the_last_at_sign(url, reduced):

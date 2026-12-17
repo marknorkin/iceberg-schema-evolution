@@ -149,7 +149,10 @@ applies only its own recomputed one.
   region), the plan-relevant flags, and the plans (object names, schemas, properties, partition specs). It never holds
   DB users or passwords, S3 keys, URI query strings (libpq accepts `password=` there) or `--spark-conf`. The catalog
   URI is parsed with SQLAlchemy, as the catalog parses it, so an unencoded `/`, `?` or `#` in a password can't pass
-  for the path; a reduced value that still contains `@` is written as `<unparseable>`. Like Terraform's plan files it
+  for the path; a reduced value that still contains `@` is written as `<unparseable>`. For the warehouse and S3
+  endpoint everything up to the last `@` is dropped, so an `@` in their path also drops the bucket before it: two
+  warehouses that differ only there look the same to the target check. That is accepted, because the syntax can't
+  tell such a path from a password with an unencoded `/`. Like Terraform's plan files it
   is plain text. (OpenTofu encrypts plans because its plans can contain secrets.) Treat it like the schema files: it
   reveals your table layout and property values, not access to them.
 - **Valid only for the version that wrote it.** A file from another tool version or plan format is refused. Run the
