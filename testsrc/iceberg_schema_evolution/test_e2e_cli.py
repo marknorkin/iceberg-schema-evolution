@@ -516,3 +516,41 @@ def test_plan_file_is_refused_once_the_target_changed(
     assert_no_secrets(output.out + output.err)
     fields = [f.name for f in catalog_client.load_table(f"{unique_db_name}.orders").schema().fields]
     assert fields == ["id", "added_elsewhere"]
+
+
+@pytest.mark.e2e
+def test_struct_column_table_evolves_and_stays_in_sync(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    """
+    A table with a STRUCT column gains a top-level column, then a nested field, then a partition on the column
+    added in step 2. Spark numbers the local ids differently from the target's after each step (top-level first),
+    so only a by-name diff keeps every apply working and every dry-run after it in sync.
+    """
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    create_database_file(schemas_dir, unique_db_name)
+    schema_file = schemas_dir / "user_events.yaml"
+    event_id = {"name": "event_id", "type": "string"}
+    country = {"name": "country", "type": "string"}
+    device_v1 = {"name": "device", "type": "struct<os: string, version: string>"}
+    device_v2 = {"name": "device", "type": "struct<os: string, version: string, browser: string>"}
+
+    steps = [
+        ([event_id, device_v1], None),
+        ([event_id, device_v1, country], None),
+        ([event_id, device_v2, country], None),
+        ([event_id, device_v2, country], ["country"]),
+    ]
+    for columns, partitioning in steps:
+        create_schema_file(schema_file, unique_db_name, "user_events", columns, partitioning)
+        assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure)) == 0, columns
+        capsys.readouterr()
+        assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")) == 0
+        assert "already in sync" in capsys.readouterr().out, (columns, partitioning)
+
+    table = catalog_client.load_table(f"{unique_db_name}.user_events")
+    schema = table.schema()
+    assert [f.name for f in schema.fields] == ["event_id", "device", "country"]
+    assert schema.find_field("device.browser").field_type == StringType()
+    assert [schema.find_column_name(f.source_id) for f in table.spec().fields] == ["country"]

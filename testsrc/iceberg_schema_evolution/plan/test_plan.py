@@ -10,6 +10,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedTable,
 )
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
 from iceberg_schema_evolution.plan.models import PlanAction
 from iceberg_schema_evolution.plan.plan import _as_declared, build_evolution_plans
 
@@ -95,7 +96,7 @@ def test_plan_update_database_no_op_table(
     mock_db_diff.return_value.has_changes = True
 
     # Table Diff says NO changes
-    mock_tbl_diff.return_value.has_changes = False
+    mock_tbl_diff.return_value = TableDiff()
 
     # when
     plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
@@ -151,7 +152,7 @@ def test_sync_tables_drops_unknown_remote_tables(
     mock_extract.return_value = empty_metadata
     # Ensure explicit matching says NO changes
     mock_db_diff.return_value.has_changes = False
-    mock_tbl_diff.return_value.has_changes = False
+    mock_tbl_diff.return_value = TableDiff()
 
     # when
     plans = build_evolution_plans(loaded_ddls, mock_local_catalog, mock_target_catalog)
@@ -266,7 +267,7 @@ def test_max_format_version_checks_only_declared_versions_of_existing_tables(
         return _table_meta(2 if catalog is mock_local_catalog else 1, {})
 
     mock_extract.side_effect = extract
-    mock_table_diff.return_value.has_changes = False
+    mock_table_diff.return_value = TableDiff()
 
     plans = build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog, max_format_version=1)
     assert plans[1].action == PlanAction.NO_OP
@@ -276,3 +277,24 @@ def test_max_format_version_checks_only_declared_versions_of_existing_tables(
         build_evolution_plans(
             _format_guard_ddls({"format-version": "2"}), mock_local_catalog, mock_target_catalog, max_format_version=1
         )
+
+
+@patch("iceberg_schema_evolution.plan.plan.calculate_table_diff")
+@patch("iceberg_schema_evolution.plan.plan.extract_full_metadata")
+def test_unsupported_schema_change_fails_the_plan(
+    mock_extract, mock_table_diff, mock_local_catalog, mock_target_catalog
+):
+    """
+    Scenario: The diff of an existing table holds a change Iceberg cannot make (a struct column turned into a string).
+    Expected: Planning fails, so dry-run exits 1 too and apply touches no table.
+    """
+    mock_target_catalog.list_namespaces.return_value = [("db1",)]
+    mock_target_catalog.list_tables.return_value = [("db1", "t1")]
+    mock_extract.return_value = _table_meta(None, {})
+    mock_table_diff.return_value = TableDiff(
+        has_changes=True,
+        schema_diff=SchemaDiff(unsupported_changes=["device: cannot change type struct<os: string> -> string"]),
+    )
+
+    with pytest.raises(ValueError, match=r"db1\.t1: schema changes Iceberg cannot make in place: device: cannot"):
+        build_evolution_plans(create_loaded_ddls(), mock_local_catalog, mock_target_catalog)

@@ -18,7 +18,7 @@ from iceberg_schema_evolution.models import (
     IcebergSupportedObjectType,
 )
 from iceberg_schema_evolution.plan.diff.db_diff import calculate_database_diff
-from iceberg_schema_evolution.plan.diff.table_diff import calculate_table_diff
+from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, calculate_table_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 
@@ -167,6 +167,7 @@ def _create_table_plan(
         # An existing table only changes version when its file declares one.
         _check_readers_support_format_version(table_ident, declared.format_version, max_format_version)
         diff = calculate_table_diff(current_meta, declared)
+        _check_schema_changes_supported(table_ident, diff)
 
         return EvolutionPlan(
             identifier=table_ident,
@@ -181,6 +182,17 @@ def _create_table_plan(
         # A new table is created with whatever version the local run produced (declared or the engine default).
         _check_readers_support_format_version(table_ident, desired_meta.format_version, max_format_version)
         return EvolutionPlan(identifier=table_ident, action=PlanAction.CREATE, desired_metadata=desired_meta)
+
+
+def _check_schema_changes_supported(table_ident: IcebergIdentifier, diff: TableDiff) -> None:
+    """Fails the plan (dry-run and apply alike, before any table is touched) on a change Iceberg cannot make."""
+    unsupported = diff.schema_diff.unsupported_changes
+    if unsupported:
+        raise ValueError(
+            f"Table {table_ident.fully_qualified_name}: schema changes Iceberg cannot make in place: "
+            f"{'; '.join(unsupported)}. Keep the target's type for these columns, or add a new column with the new "
+            "type instead."
+        )
 
 
 def _check_target_can_write_format_version(table_ident: IcebergIdentifier, format_version: int | None) -> None:

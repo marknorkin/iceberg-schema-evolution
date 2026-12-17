@@ -85,6 +85,7 @@ def _plans() -> list[EvolutionPlan]:
         has_changes=True,
         schema_diff=SchemaDiff(
             columns_to_add=[NestedField(3, "note", StringType(), doc="free text")],
+            nested_columns_to_add=[(("payment", "card"), NestedField(9, "card", StringType()))],
             columns_to_drop=["legacy"],
             columns_to_alter=[{"column": "amount", "desired": DecimalType(12, 2), "doc": "in EUR", "required": False}],
         ),
@@ -169,6 +170,10 @@ def test_entries_record_what_each_action_depends_on():
     update = entries[("ops", "events", "UPDATE")]
     assert update["current"]["schema"]["fields"][1]["type"] == "decimal(10, 2)"
     assert update["changes"]["add_columns"][0]["name"] == "note"
+    nested = update["changes"]["add_nested_columns"]
+    assert [(n["path"], n["field"]["name"], n["field"]["type"]) for n in nested] == [
+        (["payment", "card"], "card", "string")
+    ]
     assert update["changes"]["alter_columns"] == [
         {"column": "amount", "type": "decimal(12, 2)", "doc": "in EUR", "required": False}
     ]

@@ -578,3 +578,69 @@ def test_describe_type_omits_field_ids():
         NestedField(8, "tags", ListType(9, MapType(10, StringType(), 11, IntegerType()))),
     )
     assert describe_type(nested) == "struct<os: string, tags: list<map<string, int>>>"
+
+
+def _reordered_ids_metas(partition: str, sort: str):
+    """
+    The target got 'country' later (id 4, after device's nested 'os' 3); Spark numbers top-level columns first
+    (country 3, os 4). Partition/sort on the given column on both sides, with different spec and order ids.
+    """
+    current_schema = Schema(
+        NestedField(1, "id", IntegerType()),
+        NestedField(2, "device", StructType(NestedField(3, "os", StringType()))),
+        NestedField(4, "country", StringType()),
+    )
+    desired_schema = Schema(
+        NestedField(1, "id", IntegerType()),
+        NestedField(2, "device", StructType(NestedField(4, "os", StringType()))),
+        NestedField(3, "country", StringType()),
+    )
+
+    def meta(schema: Schema, spec_id: int, field_id: int, order_id: int) -> IcebergMetadata:
+        source = schema.find_field(partition).field_id
+        sort_source = schema.find_field(sort).field_id
+        return create_table_meta(
+            schema=schema,
+            partition_spec=PartitionSpec(
+                PartitionField(source_id=source, field_id=field_id, transform=IdentityTransform(), name="p"),
+                spec_id=spec_id,
+            ),
+            sort_order=SortOrder(
+                SortField(sort_source, IdentityTransform(), SortDirection.ASC, NullOrder.NULLS_FIRST),
+                order_id=order_id,
+            ),
+        )
+
+    return meta(current_schema, 1, 1001, 2), meta(desired_schema, 0, 1000, 1), desired_schema
+
+
+def test_partition_and_sort_on_renumbered_columns_are_unchanged():
+    """
+    Scenario: Same partition and sort columns on both sides, but source, partition field, spec and order ids differ.
+    Result: No change: specs and orders are compared by source column name.
+    """
+    # given
+    for column in ("country", "device.os"):
+        current, desired, _ = _reordered_ids_metas(partition=column, sort=column)
+
+        # when
+        diff = calculate_table_diff(current, desired)
+
+        # then
+        assert diff.partition_spec_changed is False, column
+        assert diff.sort_order_changed is False, column
+        assert diff.has_changes is False, column
+
+
+def test_partition_and_sort_on_another_column_are_changes():
+    # given
+    current, _, _ = _reordered_ids_metas(partition="country", sort="country")
+    _, desired, _ = _reordered_ids_metas(partition="device.os", sort="device.os")
+
+    # when
+    diff = calculate_table_diff(current, desired)
+
+    # then
+    assert diff.partition_spec_changed is True
+    assert diff.desired_partition_spec == desired.partition_spec
+    assert diff.sort_order_changed is True

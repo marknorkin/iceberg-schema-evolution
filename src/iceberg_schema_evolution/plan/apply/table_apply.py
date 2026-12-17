@@ -69,6 +69,7 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
 
 
 def _check_schema_changes_supported(table: Table, diff: TableDiff) -> None:
+    # Planning already fails on these (plan._check_schema_changes_supported); kept for diffs built elsewhere.
     unsupported = diff.schema_diff.unsupported_changes
     if unsupported:
         details = "\n".join(f"  - {change}" for change in unsupported)

@@ -115,7 +115,7 @@ def _calculate_schema_diff(current_schema: Schema, desired_schema: Schema) -> Sc
     """
     Identifies columns to add, drop, or alter. Fields are matched by name at every level, never by field id: the
     desired side is materialized by Spark, which numbers nested fields afresh, so ids of the same struct field differ
-    between the two sides.
+    between the two sides. (Partition specs and sort orders are compared by name too: _source_name.)
     """
     diff = SchemaDiff()
     _diff_struct_fields((), current_schema.fields, desired_schema.fields, diff)
@@ -233,8 +233,8 @@ def _calculate_property_diff(
 
 
 def _check_partition_changes(diff: TableDiff, current: IcebergMetadata, desired: IcebergMetadata) -> bool:
-    """Updates the diff object if partition specs differ."""
-    if current.partition_spec != desired.partition_spec:
+    """Updates the diff object if partition specs differ, compared by source column name (see _source_name)."""
+    if _partition_fields(current) != _partition_fields(desired):
         diff.partition_spec_changed = True
         diff.desired_partition_spec = desired.partition_spec
         return True
@@ -242,12 +242,33 @@ def _check_partition_changes(diff: TableDiff, current: IcebergMetadata, desired:
 
 
 def _check_sort_order_changes(diff: TableDiff, current: IcebergMetadata, desired: IcebergMetadata) -> bool:
-    """Updates the diff object if sort orders differ."""
-    if current.sort_order != desired.sort_order:
+    """Updates the diff object if sort orders differ, compared by source column name (see _source_name)."""
+    if _sort_fields(current) != _sort_fields(desired):
         diff.sort_order_changed = True
         diff.desired_sort_order = desired.sort_order
         return True
     return False
+
+
+def _partition_fields(meta: IcebergMetadata) -> list[tuple[str, str, str]]:
+    return [(_source_name(meta, f.source_id), str(f.transform), f.name) for f in meta.partition_spec.fields]
+
+
+def _sort_fields(meta: IcebergMetadata) -> list[tuple[str, str, str, str]]:
+    return [
+        (_source_name(meta, f.source_id), str(f.transform), str(f.direction), str(f.null_order))
+        for f in meta.sort_order.fields
+    ]
+
+
+def _source_name(meta: IcebergMetadata, source_id: int) -> str:
+    """
+    The dotted name of a partition or sort source column. Specs and orders are compared through these names, not
+    source/field/spec/order ids: the ids of the same column differ between the target and the local run (Spark numbers
+    top-level columns first, a column the target gained later comes after its nested ones; an evolved spec has a new
+    spec id), and apply resolves sources by name anyway.
+    """
+    return meta.schema.find_column_name(source_id) or f"<unknown field id {source_id}>"
 
 
 def _check_format_version_changes(diff: TableDiff, current: IcebergMetadata, desired: IcebergMetadata) -> bool:

@@ -232,6 +232,9 @@ def _table_diff(diff: TableDiff) -> dict[str, Any]:
         alter.append(rendered)
     return {
         "add_columns": [_model(c) for c in diff.schema_diff.columns_to_add],
+        "add_nested_columns": [
+            {"path": list(path), "field": _model(c)} for path, c in diff.schema_diff.nested_columns_to_add
+        ],
         "drop_columns": list(diff.schema_diff.columns_to_drop),
         "alter_columns": alter,
         "set_properties": dict(diff.properties_to_set),
