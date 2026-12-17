@@ -288,7 +288,8 @@ Every external dependency can be redirected to a mirror or removed:
 The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
 [`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). The fetch helper
 checks each download against its SHA-256, and a pip install checks its cached jars again on every run. A 404 is retried
-once (Maven Central's CDN has briefly answered 404 for a jar that exists), other client errors are not. With
+twice with a random query parameter that gets past a CDN's cached answer (Maven Central's CDN has answered 404 for a
+jar that exists); other client errors are not retried. With
 `SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error, but the hashes are not checked again at run
 time, so keep that directory writable only by you. Resolving the jars through Spark's Ivy instead is an explicit
 opt-in that checks no hash: `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`
