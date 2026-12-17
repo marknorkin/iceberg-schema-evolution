@@ -320,7 +320,10 @@ def test_each_404_retry_uses_a_fresh_cache_buster(tmp_path, fake_http, capsys):
     jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
 
     assert fake_http["urls"] == [JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t2"]
-    assert "retrying in 4.0s (backoff, next request bypasses caches)" in capsys.readouterr().err
+    assert capsys.readouterr().err.splitlines() == [
+        "  attempt 1/3 failed (HTTP Error 404: Not Found); retrying in 4.0s (backoff, next request bypasses caches)",
+        "  attempt 2/3 failed (HTTP Error 404: Not Found); retrying in 8.0s (backoff, next request bypasses caches)",
+    ]
 
 
 def test_fetch_gives_up_after_the_third_404(tmp_path, fake_http):
@@ -335,11 +338,18 @@ def test_fetch_gives_up_after_the_third_404(tmp_path, fake_http):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_404s_are_counted_apart_from_other_errors(tmp_path, fake_http):
+def test_404s_are_counted_apart_from_other_errors(tmp_path, fake_http, capsys):
     """Errors before a CDN 404 don't use up the 404 retries. Busting starts after a 404; a 429 then keeps that URL."""
     fake_http["outcomes"] = [_http_error(503), _http_error(404), _http_error(429), CONTENT]
 
     jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    # Not only 404s: the full budget applies, and the counter says so.
+    assert [line.split(" failed")[0] for line in capsys.readouterr().err.splitlines()] == [
+        "  attempt 1/6",
+        "  attempt 2/6",
+        "  attempt 3/6",
+    ]
 
     assert fake_http["urls"] == [JAR_URL, JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t1"]
 

@@ -243,6 +243,8 @@ def _download(url: str, target: Path, label: str, unreachable_attempts: int | No
                 request_url = _cache_busted(url)
                 source += ", next request bypasses caches"
             limit = min(attempts, unreachable_attempts) if unreachable_attempts and only_unreachable else attempts
+            if not_found == attempt:  # only 404s so far: the run gives up after _NOT_FOUND_ATTEMPTS of them
+                limit = min(limit, _NOT_FOUND_ATTEMPTS)
             print(f"  attempt {attempt}/{limit} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
             _sleep(delay)
 
