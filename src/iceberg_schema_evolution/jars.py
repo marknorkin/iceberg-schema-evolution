@@ -32,6 +32,7 @@ import http.client
 import logging
 import os
 import random
+import secrets
 import stat
 import sys
 import tempfile
@@ -70,14 +71,18 @@ _CHUNK = 1024 * 1024
 # with a valid Retry-After header (seconds or HTTP-date) waits what the server asks when that is longer, capped at
 # 60s too, so at most 5 minutes of waiting in all. The backoff stays the floor: "Retry-After: 0" or a past date must
 # not turn the retries into a burst.
-# A 404 is retried once (see _is_transient): Maven Central's CDN has answered 404 for a jar that exists and that other
-# jobs of the same run downloaded (release run 49404555150). A 404 that is real (a missing artifact, a wrong mirror
-# URL, or a mirror that answers 404 to a refused login) costs one short wait before the same error.
+# A 404 is retried up to twice (_NOT_FOUND_ATTEMPTS), each retry with a random query parameter (_cache_busted):
+# Maven Central's CDN has answered 404 for a jar that exists and that other jobs of the same run downloaded (release
+# runs 49404555150 and 50147618521), and a plain retry 4 s later got the same cached 404. A URL the CDN hasn't seen
+# goes to the origin, which serves the jar, or a real 404. Maven Central and mirrors (Nexus, Artifactory) ignore the
+# parameter. A 404 that is real (a missing artifact, a wrong mirror URL, or a mirror that answers 404 to a refused
+# login) costs two short waits (6 to 12 s) before the same error.
 _ATTEMPTS = 6
 _BACKOFF_BASE_SECONDS = 4.0
 _MAX_DELAY_SECONDS = 60.0
 _RETRY_AFTER_CODES = (429, 503)
-_NOT_FOUND_ATTEMPTS = 2
+_NOT_FOUND_ATTEMPTS = 3
+_CACHE_BUSTER_PARAM = "cache-bust"
 # Attempts when the server can't be reached at all (DNS, connection refused, unreachable) on the CLI's first run:
 # that is usually a host without network access, and the user should hear so in seconds, not after the whole budget
 # above, which is tuned for CI jobs that Maven Central rate-limits. `jars fetch` keeps the full budget.
@@ -87,6 +92,7 @@ INTERACTIVE_UNREACHABLE_ATTEMPTS = 2
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _sleep = time.sleep  # patched in tests
 _uniform = random.uniform  # patched in tests
+_token = lambda: secrets.token_hex(8)  # noqa: E731 - patched in tests
 
 
 logger = logging.getLogger(__name__)
@@ -148,15 +154,15 @@ def _open_url(url: str):
     return urllib.request.urlopen(_build_request(url), timeout=120)  # noqa: S310 - scheme checked in fetch_jars
 
 
-def _is_transient(error: BaseException, attempt: int = 1) -> bool:
+def _is_transient(error: BaseException, not_found: int = 1) -> bool:
     """
-    Errors worth retrying after failed attempt number `attempt`: 429, 5xx, network errors, and a 404 once (a CDN edge
-    can briefly answer 404 for a jar that exists; policy above _ATTEMPTS). 401/403 and other 4xx won't change on
-    retry, so they fail at once.
+    Errors worth retrying: 429, 5xx, network errors, and a 404 while fewer than _NOT_FOUND_ATTEMPTS have been seen
+    (not_found counts the 404s so far, this one included; a CDN edge can answer 404 for a jar that exists; policy above
+    _ATTEMPTS). 401/403 and other 4xx won't change on retry, so they fail at once.
     """
     if isinstance(error, urllib.error.HTTPError):
         if error.code == 404:
-            return attempt < _NOT_FOUND_ATTEMPTS
+            return not_found < _NOT_FOUND_ATTEMPTS
         return error.code == 429 or error.code >= 500
     # URLError: DNS/connect failures; HTTPException: e.g. IncompleteRead on a truncated body.
     return isinstance(error, (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError))
@@ -201,6 +207,14 @@ def _unreachable(error: BaseException) -> bool:
     return isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError)
 
 
+def _cache_busted(url: str) -> str:
+    """url with a random query parameter, so that a CDN can't answer from a cached response (e.g. a stale 404)."""
+    parts = urllib.parse.urlsplit(url)
+    param = f"{_CACHE_BUSTER_PARAM}={_token()}"
+    query = f"{parts.query}&{param}" if parts.query else param
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
 def _download(url: str, target: Path, label: str, unreachable_attempts: int | None = None) -> None:
     """
     Stream url into target, retrying transient errors on http(s) (policy above _ATTEMPTS). unreachable_attempts, when
@@ -209,19 +223,28 @@ def _download(url: str, target: Path, label: str, unreachable_attempts: int | No
     """
     attempts = _ATTEMPTS if urllib.parse.urlsplit(url).scheme in ("http", "https") else 1
     only_unreachable = True
+    not_found = 0
+    request_url = url
     for attempt in range(1, attempts + 1):
         try:
-            with target.open("wb") as out, _open_url(url) as response:
+            with target.open("wb") as out, _open_url(request_url) as response:
                 for chunk in iter(lambda: response.read(_CHUNK), b""):
                     out.write(chunk)
             return
         except Exception as e:
             only_unreachable = only_unreachable and _unreachable(e)
             gave_up = unreachable_attempts is not None and only_unreachable and attempt >= unreachable_attempts
-            if attempt == attempts or gave_up or not _is_transient(e, attempt):
+            is_404 = isinstance(e, urllib.error.HTTPError) and e.code == 404
+            not_found += is_404
+            if attempt == attempts or gave_up or not _is_transient(e, not_found):
                 raise JarError(f"Failed to download {label} from {redact_url(url)}: {e}") from e
             delay, source = _retry_delay(e, attempt)
+            if is_404:  # the next request (and any after it) bypasses the CDN's cached response
+                request_url = _cache_busted(url)
+                source += ", next request bypasses caches"
             limit = min(attempts, unreachable_attempts) if unreachable_attempts and only_unreachable else attempts
+            if not_found == attempt:  # only 404s so far: the run gives up after _NOT_FOUND_ATTEMPTS of them
+                limit = min(limit, _NOT_FOUND_ATTEMPTS)
             print(f"  attempt {attempt}/{limit} failed ({e}); retrying in {delay:.1f}s ({source})", file=sys.stderr)
             _sleep(delay)
 

@@ -152,10 +152,19 @@ def fake_http(monkeypatch):
     Sleeps are recorded, not slept; the jitter picks the top of its range (state["jitter"] can change that);
     the clock is frozen at NOW.
     """
-    state = {"outcomes": [], "calls": 0, "sleeps": [], "jitter_ranges": [], "jitter": lambda low, high: high}
+    state = {
+        "outcomes": [],
+        "calls": 0,
+        "urls": [],
+        "sleeps": [],
+        "jitter_ranges": [],
+        "jitter": lambda low, high: high,
+    }
+    tokens = iter(f"t{n}" for n in range(1, 100))
 
     def open_url(url):
         state["calls"] += 1
+        state["urls"].append(url)
         outcome = state["outcomes"].pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -169,6 +178,7 @@ def fake_http(monkeypatch):
     monkeypatch.setattr(jars, "_sleep", state["sleeps"].append)
     monkeypatch.setattr(jars, "_uniform", uniform)
     monkeypatch.setattr(jars, "_now", lambda: NOW)
+    monkeypatch.setattr(jars, "_token", lambda: next(tokens))
     return state
 
 
@@ -286,34 +296,69 @@ def test_fetch_does_not_retry_client_errors(tmp_path, fake_http, code):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_fetch_retries_a_404_once(tmp_path, fake_http):
-    """Maven Central's CDN has answered 404 for a jar that exists (release run 49404555150): one more try."""
+JAR_URL = f"{HTTPS_REPO}/org/example/tools/thing/1.2.3/thing-1.2.3.jar"
+
+
+def test_fetch_retries_a_404_past_the_cdn_cache(tmp_path, fake_http):
+    """
+    Maven Central's CDN has answered 404 for a jar that exists, and a plain retry got the same cached 404 (release
+    runs 49404555150, 50147618521). The retry asks for a URL the CDN hasn't cached.
+    """
     fake_http["outcomes"] = [_http_error(404, msg="Not Found"), CONTENT]
 
     jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
 
-    assert fake_http["calls"] == 2
+    assert fake_http["urls"] == [JAR_URL, f"{JAR_URL}?cache-bust=t1"]
     assert fake_http["sleeps"] == [4.0]
     assert (tmp_path / _jar().file_name).read_bytes() == CONTENT
 
 
-def test_fetch_gives_up_after_a_second_404(tmp_path, fake_http):
-    """A real 404 (missing artifact, wrong mirror URL, a mirror's refused login) costs one short wait, no more."""
-    fake_http["outcomes"] = [_http_error(404, msg="Not Found")] * 2
+def test_each_404_retry_uses_a_fresh_cache_buster(tmp_path, fake_http, capsys):
+    """A fixed buster could be cached too (another job may have asked for it during the bad window)."""
+    fake_http["outcomes"] = [_http_error(404, msg="Not Found")] * 2 + [CONTENT]
 
-    with pytest.raises(jars.JarError, match="HTTP Error 404"):
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["urls"] == [JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t2"]
+    assert capsys.readouterr().err.splitlines() == [
+        "  attempt 1/3 failed (HTTP Error 404: Not Found); retrying in 4.0s (backoff, next request bypasses caches)",
+        "  attempt 2/3 failed (HTTP Error 404: Not Found); retrying in 8.0s (backoff, next request bypasses caches)",
+    ]
+
+
+def test_fetch_gives_up_after_the_third_404(tmp_path, fake_http):
+    """A real 404 (missing artifact, wrong mirror URL, a mirror's refused login) costs two short waits, no more."""
+    fake_http["outcomes"] = [_http_error(404, msg="Not Found")] * 3
+
+    with pytest.raises(jars.JarError, match="HTTP Error 404") as raised:
         jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
-    assert fake_http["calls"] == 2
-    assert fake_http["sleeps"] == [4.0]
+    assert fake_http["calls"] == jars._NOT_FOUND_ATTEMPTS == 3
+    assert fake_http["sleeps"] == [4.0, 8.0]
+    assert "cache-bust" not in str(raised.value)  # the error names the jar's URL, not the last busted one
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_404_after_other_errors_is_not_retried(tmp_path, fake_http):
-    fake_http["outcomes"] = [_http_error(503), _http_error(404)]
+def test_404s_are_counted_apart_from_other_errors(tmp_path, fake_http, capsys):
+    """Errors before a CDN 404 don't use up the 404 retries. Busting starts after a 404; a 429 then keeps that URL."""
+    fake_http["outcomes"] = [_http_error(503), _http_error(404), _http_error(429), CONTENT]
 
-    with pytest.raises(jars.JarError, match="HTTP Error 404"):
-        jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
-    assert fake_http["calls"] == 2
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    # Not only 404s: the full budget applies, and the counter says so.
+    assert [line.split(" failed")[0] for line in capsys.readouterr().err.splitlines()] == [
+        "  attempt 1/6",
+        "  attempt 2/6",
+        "  attempt 3/6",
+    ]
+
+    assert fake_http["urls"] == [JAR_URL, JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t1"]
+
+
+def test_cache_buster_keeps_an_existing_query_and_the_credentials():
+    url = jars._cache_busted("https://u:p@mirror.example.com/m2/a.jar?token=x")
+    parts = jars.urllib.parse.urlsplit(url)
+    assert (parts.username, parts.password, parts.path) == ("u", "p", "/m2/a.jar")
+    assert parts.query.startswith("token=x&cache-bust=") and len(parts.query) == len("token=x&cache-bust=") + 16
 
 
 def test_fetch_gives_up_after_max_attempts_and_cleans_up(tmp_path, fake_http):
