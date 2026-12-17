@@ -296,9 +296,14 @@ jobs:
     # come in through the `jars` build context, as in release.yaml: restored from the cache the jars job saved, so
     # the image builds don't each download them. The Dockerfile's own jar fetch (its fallback for a plain
     # `docker build .`, which release.yaml overrides too) is built once, for the default line, in the last step.
+    # Each image is then scanned with Trivy (docs/security.md "Image vulnerability scanning"): fixable CRITICAL/HIGH
+    # findings in Debian or Python packages fail the job, jar findings are reported only.
     name: docker (Spark ${{ matrix.spark }})
     needs: [matrix, jars]
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    env:
+      TRIVY_DISABLE_TELEMETRY: "true"
+      TRIVY_SKIP_VERSION_CHECK: "true"
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
@@ -338,7 +343,7 @@ jobs:
             jars=${{ runner.temp }}/spark-jars
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+            PYTHON_IMAGE=${{ matrix.python_image }}
           load: true
           push: false
           tags: schema-evolution:ci
@@ -353,6 +358,47 @@ jobs:
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
 
+      - name: Set up Trivy
+        id: trivy
+        uses: $/.github/actions/setup-trivy
+
+      # One scan of the image just built: fixable CRITICAL/HIGH vulnerabilities not triaged in .github/trivyignore.
+      # The next steps read its JSON report: the findings (job summary), then the gate.
+      - name: Scan image
+        id: scan
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --ignorefile .github/trivyignore --format json --output trivy.json schema-evolution:ci
+
+      - name: Vulnerability report
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+          SPARK: ${{ matrix.spark }}
+        run: |
+          "$TRIVY" convert --format table --table-mode detailed --output report.txt trivy.json
+          cat report.txt
+          {
+            echo "### Image scan: Spark ${SPARK}"
+            echo "Fixable CRITICAL/HIGH findings not triaged in .github/trivyignore (jar findings are reported, not gated)."
+            if [ -s report.txt ]; then echo '```'; cat report.txt; echo '```'; else echo "None."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Fails on Debian and Python packages only; .github/trivy-gate.rego says why jars are left out.
+      - name: Vulnerability gate
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" convert --format table --ignore-policy .github/trivy-gate.rego --exit-code 1 trivy.json
+
+      - name: Keep the scan report
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-spark${{ matrix.spark }}
+          path: trivy.json
+
       # The Dockerfile's fallback jar fetch (`jars-fetch` stage: builder venv, maven_repo_url secret mount,
       # --spark-line), which the build above skips because it supplies the `jars` context. One download per run, on
       # the default line; it reuses the builder layers of the build above.
@@ -364,7 +410,7 @@ jobs:
           target: jars-fetch
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+            PYTHON_IMAGE=${{ matrix.python_image }}
           push: false
 
   ci-ok:

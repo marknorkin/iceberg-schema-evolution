@@ -12,6 +12,9 @@
 #     (feat(deps): per docs/versioning.md; lockfile-only keeps Dependabot from moving them).
 #   - The uv version: UV_IMAGE in the Dockerfile and setup-uv `version:` in the workflows (test_workflows.py keeps
 #     them equal).
+#   - The images' base, PYTHON_IMAGE (compat.py and the Dockerfile default; test_compat.py keeps them equal). The
+#     floating python:<ver>-slim-trixie tag is re-pulled by every build, so Debian fixes ship with the next release.
+#   - Trivy: version and sha256 in .github/actions/setup-trivy (its description says how to verify a new release).
 version: 2
 updates:
   - package-ecosystem: github-actions

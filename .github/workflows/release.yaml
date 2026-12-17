@@ -380,7 +380,7 @@ jobs:
             jars=./jars/spark${{ matrix.spark }}
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+            PYTHON_IMAGE=${{ matrix.python_image }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

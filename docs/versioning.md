@@ -37,7 +37,7 @@ docker pull ghcr.io/OWNER/REPO:X.Y.Z            # the default (newest) Spark lin
 | `latest` | every stable release | never pin it |
 | `X.Y.Z-beta.N[-sparkA.B]` | never | prereleases (see [Testing a new version](#testing-a-new-version-before-it-is-released)) |
 
-Python, PyIceberg and Java aren't in the tag: inside the image they are internal. Renovate treats the `-sparkA.B`
+Python, PyIceberg, Java and the Debian release (trixie) aren't in the tag: inside the image they are internal. Renovate treats the `-sparkA.B`
 suffix as a compatibility axis (like `python:3.12-slim`), so it only proposes updates within your line.
 
 ### pip
@@ -141,7 +141,7 @@ Release notes, generated from the commits.
 
 | Change | Commit | Bump |
 |---|---|---|
-| Upstream patch: pyspark 3.5.7→3.5.8, pyiceberg x.y.1, Iceberg runtime patch | `fix(deps):` | patch |
+| Upstream patch: pyspark 3.5.7→3.5.8, pyiceberg x.y.1, Iceberg runtime patch; the images' base (`PYTHON_IMAGE` in `compat.py`, e.g. a new Debian release) | `fix(deps):` | patch |
 | New Spark line or Python; widened PyIceberg/sqlglot range; new Iceberg minor | `feat(deps):` | minor |
 | Dropped Spark line or Python, raised Java minimum, new default line, changes to CLI, env, YAML, exit codes or plan output | `feat(deps)!:` / `BREAKING CHANGE:` | minor on 0.x, major from 1.0 |
 | Dev/test dependencies, workflows | `chore(deps):` / `ci:` | none |
@@ -163,9 +163,10 @@ The release tools are a separate project with their own lock, so their dependenc
 The dev/test split relies on Dependabot classifying uv dependency groups as development. If it doesn't, those bumps
 also come as `fix(deps):` and cut a patch release: harmless, since nothing that should ship is left out.
 
-Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above) and the uv
+Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above), the uv
 version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by
-`test_workflows.py`).
+`test_workflows.py`), the images' base (`PYTHON_IMAGE` in `compat.py` and the Dockerfile default, kept equal by
+`test_compat.py`) and Trivy (version and sha256 in `.github/actions/setup-trivy`).
 
 ### Adding or changing a version
 

@@ -295,7 +295,7 @@ default on a pip install) checks no hash; see [docs/security.md](docs/security.m
 
 ```bash
 docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI + Maven Central
-docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
+docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
 ```
 
 Mirrors are passed as BuildKit **secrets**, so URLs and credentials never land in a layer or in the image history.
@@ -305,7 +305,7 @@ Base images can be pointed at your registry:
 docker build \
   --secret id=pypi_index_url,src=./pypi_index_url \
   --secret id=maven_repo_url,src=./maven_repo_url \
-  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-trixie \
   --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
   --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
   -t schema-evolution:local .

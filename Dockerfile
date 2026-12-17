@@ -22,7 +22,7 @@
 #   # From source (contributors, forks): needs PyPI + Maven Central or mirrors
 #   docker build -t schema-evolution:local .                          # default Spark line
 #   docker build --build-arg SPARK_LINE=3.5 \
-#     --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
+#     --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
 #
 #   # Release CI: reuse the exact wheel published to PyPI and the jars fetched once
 #   docker buildx build \
@@ -42,7 +42,7 @@
 #   docker build \
 #     --secret id=pypi_index_url,src=pypi_index_url \
 #     --secret id=maven_repo_url,src=maven_repo_url \
-#     --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+#     --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-trixie \
 #     --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
 #     --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
 #     -t schema-evolution:local .
@@ -68,8 +68,9 @@
 ###############################################################################
 
 # Base images are ARGs so that enterprises can point them at a registry mirror.
-# PYTHON_IMAGE: the newest Python tested for the Spark line (compat images): 3.5 -> 3.11, 4.0 -> 3.13, 4.1 -> 3.14.
-ARG PYTHON_IMAGE=python:3.14-slim-bookworm
+# PYTHON_IMAGE: python:<ver>-slim-trixie (Debian 13, current stable), on the newest Python tested for the Spark line
+# (`compat images`, python_image): 3.5 -> 3.11, 4.0 -> 3.13, 4.1 -> 3.14.
+ARG PYTHON_IMAGE=python:3.14-slim-trixie
 ARG JAVA_IMAGE=eclipse-temurin:17-jre
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
 # Spark line of the image: one of SPARK_LINES in catalogs/local/config.py. Default: the newest.
@@ -104,7 +105,8 @@ FROM ${PYTHON_IMAGE} AS builder
 ARG SPARK_LINE
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_NO_CACHE=1
-RUN python -m venv /opt/venv
+# --without-pip: uv installs into it, so the venv needs no pip (nor, on 3.11, the setuptools venv would add).
+RUN python -m venv --without-pip /opt/venv
 
 # Dependencies come from uv.lock (exact versions + hashes), not from re-resolving
 # the version ranges in the wheel metadata, so the image is reproducible. The extra (spark35, spark40, ...) selects
@@ -184,7 +186,15 @@ ENV MODE="dry-run" \
 # own Kubernetes entrypoint, and it's why /etc/passwd is group-0 writable. Nothing is written to
 # $HOME. With readOnlyRootFilesystem, mount a writable emptyDir at /tmp; arbitrary UIDs also
 # need /etc/passwd writable, so use UID 1000 in that case.
-RUN groupadd --gid 1000 app && \
+# No package installer at runtime: the base image's pip (and on python:3.11 its setuptools and wheel) is removed, so
+# its vendored copies of urllib3, msgpack, setuptools and the like don't ship (or show up in scans). Nothing at
+# runtime installs packages; to extend the image, install with uv into /opt/venv (`uv pip install --python
+# /opt/venv/bin/python ...`) in a derived build.
+# A PYTHON_IMAGE without pip skips the uninstall.
+RUN if /usr/local/bin/python -m pip --version >/dev/null 2>&1; then \
+        /usr/local/bin/python -m pip uninstall --yes --no-input --disable-pip-version-check setuptools wheel pip; \
+    fi && \
+    groupadd --gid 1000 app && \
     useradd --uid 1000 --gid app --shell /bin/bash --create-home app && \
     mkdir -p /schemas && chown app:app /schemas && \
     chgrp 0 /etc/passwd && chmod g+w /etc/passwd

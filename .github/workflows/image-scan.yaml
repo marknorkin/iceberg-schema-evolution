@@ -1,0 +1,92 @@
+name: Image scan
+
+# Daily Trivy scan of the published images, so a vulnerability disclosed after a release is seen without a new
+# build: one job per Spark line, on its floating `sparkA.B` tag (the default line's tag is the same image as
+# `latest`). Same policy as the docker job in ci.yaml (docs/security.md "Image vulnerability scanning"):
+#   - every fixable CRITICAL/HIGH finding not triaged in .github/trivyignore goes to code scanning
+#     (Security → Code scanning, category trivy-image-sparkA.B), jar findings included;
+#   - a finding in a Debian or Python package then fails the job (.github/trivy-gate.rego), which notifies the
+#     maintainers: a release (it rebuilds on the current base image and uv.lock) fixes it.
+# Images are pulled anonymously: this works for the public GHCR package. A private IMAGE_REGISTRY would need
+# TRIVY_USERNAME/TRIVY_PASSWORD on the scan step.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image-scan
+  cancel-in-progress: false
+
+jobs:
+  matrix:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read # checkout
+    outputs:
+      images: ${{ steps.matrix.outputs.images }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      # compat images is standard library only: no install needed.
+      - name: Image matrix
+        id: matrix
+        env:
+          PYTHONPATH: src
+        run: echo "images=$(python -m iceberg_schema_evolution.compat images)" >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: scan (Spark ${{ matrix.spark }})
+    needs: matrix
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read # checkout (.github/trivyignore, the gate policy, the setup-trivy action)
+      security-events: write # upload the SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
+    env:
+      IMAGE: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}/${{ vars.IMAGE_NAME || github.repository }}:spark${{ matrix.spark }}
+      TRIVY_DISABLE_TELEMETRY: "true"
+      TRIVY_SKIP_VERSION_CHECK: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Trivy
+        id: trivy
+        uses: $/.github/actions/setup-trivy
+
+      - name: Scan image
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --ignorefile .github/trivyignore --format json --output trivy.json "$IMAGE"
+          "$TRIVY" convert --format sarif --output trivy.sarif trivy.json
+          "$TRIVY" convert --format table trivy.json
+
+      - name: Upload to code scanning
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image-spark${{ matrix.spark }}
+
+      - name: Vulnerability gate
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" convert --format table --ignore-policy .github/trivy-gate.rego --exit-code 1 trivy.json

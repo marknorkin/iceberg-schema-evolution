@@ -226,3 +226,48 @@ changed, and GitHub adds its own release attestation, which `gh release verify v
 
 The images also carry BuildKit's own provenance and SBOM (`docker buildx imagetools inspect --format
 '{{json .Provenance}}' <image>`). Those are unsigned; the GitHub attestation above is the signed one.
+
+## Image vulnerability scanning
+
+The images are built on `python:<ver>-slim-trixie` (Debian 13, the current stable release) with a Temurin 17 JRE.
+They install no apt packages and ship no pip: Debian packages come only from the base image, Python packages only from
+`uv.lock`. Every image is scanned with [Trivy](https://trivy.dev) for vulnerabilities rated CRITICAL or HIGH that have
+a fixed version:
+
+| When | What | Where the results go |
+|---|---|---|
+| Every PR and release build (`docker` job in [`ci.yaml`](../.github/workflows/ci.yaml)) | each Spark line's image, as built | job summary and a `trivy-sparkA.B` artifact; the gate below fails the job |
+| Daily ([`image-scan.yaml`](../.github/workflows/image-scan.yaml)) | the published `sparkA.B` tags (the default line's is `latest`) | Security → Code scanning (category `trivy-image-sparkA.B`); the gate below fails the run |
+
+**What fails, and what is only reported.** A finding in a Debian or Python package fails
+([`.github/trivy-gate.rego`](../.github/trivy-gate.rego)): a base-image rebuild or a `uv.lock` bump fixes it. Findings
+in Java archives are reported and never fail. These are the jars bundled in pyspark (Hadoop, Jackson, Netty and
+others) and the shaded dependencies of the Iceberg runtime, and their versions come with the pyspark and Iceberg
+releases pinned in `SPARK_LINES`. Most of them are in code the tool never reaches. Spark runs in local mode on
+127.0.0.1 with the UI off, and it parses only the reviewed schema files and the files the same run wrote. It never
+talks to the target, and no cluster services (ZooKeeper, Hive metastore, Kerberos, Kubernetes) start. A fix there
+comes with a newer pyspark or Iceberg runtime.
+
+**Triage.** [`.github/trivyignore`](../.github/trivyignore) lists the findings that have been looked at. Each block has
+a `#` reason, and every ID has an `exp:` date, after which Trivy reports it again. When a scan reports something new:
+
+1. A Debian or Python package with a fix: release. A release rebuilds every image on the current base image and
+   `uv.lock` (bump the lock first if the fix is in a Python dependency). If the fix is newer than the upstream
+   `python:*-slim-trixie` image, add the ID with a short expiry (2–4 weeks) and a reason that names the Debian
+   advisory, then release once upstream has rebuilt.
+2. A jar: check whether the vulnerable code is reachable in a local Spark session, as described above. If it isn't,
+   add the ID under the matching reason, or under a new one if none fits. If it is, treat it as a vulnerability in
+   this tool ([SECURITY.md](../SECURITY.md)).
+
+**The scanner itself.** Trivy is installed by [`.github/actions/setup-trivy`](../.github/actions/setup-trivy/action.yaml):
+a release binary pinned by version and sha256 for each runner architecture, downloaded from GitHub and checked before
+it runs. The `aquasecurity/trivy-action` and `setup-trivy` actions aren't used (their tags were hijacked in March
+2026, [GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)). Before a
+bump, verify the release's signature, as the action's description explains.
+
+To scan an image you run yourself (pin it by digest):
+
+```bash
+trivy image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+  ghcr.io/marknorkin/iceberg-schema-evolution:X.Y.Z-spark4.1
+```

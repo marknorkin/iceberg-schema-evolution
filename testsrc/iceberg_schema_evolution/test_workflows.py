@@ -77,3 +77,31 @@ def test_release_assets_are_never_replaced():
     assert "--no-vcs-release" in release, "semantic-release must not create (and publish) the GitHub Release"
     assert re.search(r"flags=\(--draft ", release), "gh release create must make a draft"
     assert 'gh release edit "$TAG" --draft=false' in release
+
+
+def test_trivyignore_entries_have_a_reason_and_an_expiry():
+    """Each triaged finding sits under a `# reason` (one reason may cover a block of IDs, no blank line in between)
+    and expires: Trivy reports it again after `exp:`, so it gets triaged again."""
+    lines = (REPO / ".github" / "trivyignore").read_text().splitlines()
+    entries = 0
+    reason = False
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            reason = False
+        elif line.startswith("#"):
+            reason = True
+        else:
+            entries += 1
+            assert re.fullmatch(r"(CVE-\d{4}-\d+|GHSA(-[a-z0-9]{4}){3}) exp:\d{4}-\d{2}-\d{2}", line), f"line {number}"
+            assert reason, f"trivyignore line {number}: {line} has no `# reason` above it"
+    assert entries
+
+
+def test_trivy_is_installed_only_by_the_pinned_action():
+    """No third-party Trivy action (2026 tag hijack); the in-repo action pins the binary by sha256 per arch."""
+    action = (REPO / ".github" / "actions" / "setup-trivy" / "action.yaml").read_text()
+    assert re.search(r'TRIVY_VERSION: "\d+\.\d+\.\d+"', action)
+    assert len(re.findall(r"SHA256_LINUX_\w+: [0-9a-f]{64}$", action, re.MULTILINE)) == 2
+    assert "sha256sum --check" in action
+    for workflow, line in _uses_lines():
+        assert "aquasecurity/" not in line, f"{workflow}: {line}"

@@ -1,0 +1,43 @@
+name: Set up Trivy
+description: >
+  Installs a pinned Trivy release binary; the `path` output is the executable (call it as "$TRIVY" through env,
+  nothing is added to PATH). The tarball is checked against the sha256 recorded
+  below before it is unpacked, so a moved tag or a replaced release asset fails the job instead of running.
+  No third-party action: aquasecurity/trivy-action and setup-trivy had their tags hijacked in March 2026
+  (GHSA-69fq-xp46-6x23), and the repo's Actions policy allows neither. Linux runners only (X64 and ARM64).
+
+  Bumping (by hand; Dependabot does not see this): take a release at least a week old, check it with
+  `gh release verify vX.Y.Z -R aquasecurity/trivy` and the checksums file's Sigstore bundle
+  (`uvx sigstore verify github --bundle trivy_X.Y.Z_checksums.txt.sigstore.json --repository aquasecurity/trivy
+  --ref refs/tags/vX.Y.Z trivy_X.Y.Z_checksums.txt`), then copy the two Linux lines from that checksums file.
+
+outputs:
+  path:
+    description: Absolute path of the trivy executable
+    value: ${{ steps.install.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Trivy
+      id: install
+      shell: bash
+      env:
+        TRIVY_VERSION: "0.77.0"
+        SHA256_LINUX_X64: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        SHA256_LINUX_ARM64: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+      run: |
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          Linux/X64)   asset=Linux-64bit; sha256=$SHA256_LINUX_X64 ;;
+          Linux/ARM64) asset=Linux-ARM64; sha256=$SHA256_LINUX_ARM64 ;;
+          *) echo "::error::No pinned Trivy build for ${RUNNER_OS}/${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/trivy-bin"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$dir/trivy.tar.gz" \
+          "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${asset}.tar.gz"
+        echo "${sha256}  $dir/trivy.tar.gz" | sha256sum --check --strict -
+        tar -xzf "$dir/trivy.tar.gz" -C "$dir" trivy
+        rm "$dir/trivy.tar.gz"
+        echo "path=$dir/trivy" >> "$GITHUB_OUTPUT"
+        "$dir/trivy" --version
