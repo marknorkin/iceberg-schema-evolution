@@ -209,16 +209,95 @@ prerelease waits for approval in the `pypi` and `release` environments.
 3. The GitHub Release is created as a draft with semantic-release's notes plus the compatibility table, the assets are
    uploaded, and only then is it published, as the release job's last step. Assets are never replaced, and with
    Immutable Releases on, nothing about a published release can change.
-4. After approval in the `pypi` environment: PEP 740 attestations, then `uv publish`. After approval in the `release`
-   environment: one image per Spark line, each with a signed provenance attestation pushed next to it.
+4. The independent `pypi` approval gates PEP 740 attestations and `uv publish`. The first `release` review
+   authorizes `build-image` to push **untagged** platform indexes. Check the release commit, package path and
+   runner selection before approving. Each Spark line gets a Linux AMD64 and ARM64 job using the same wheel
+   and that line's verified jars. Rejecting this round prevents image pushes.
+5. Only after **every** platform succeeds, review the `release` deployments for `publish-image`. Match both
+   digests, repository and proposed tags in each line's summaries to the intended release. Approval allows
+   one job per line to create aliases and sign the final index. Rejection leaves the platform digests in place
+   without new tags or signed image attestations. Keep both approval gates on retries.
 
-How to check all of this: [security.md](security.md#verifying-a-release).
+The [image publisher](../.github/scripts/release_image.py) checks the release identity, platforms, labels,
+SBOM and provenance before writing tags. It verifies the complete descriptor set and digest behind every
+alias before signing. BuildKit's per-platform records are unsigned. Verify the signed **index** and release
+assets as described in [security.md](security.md#verifying-a-release).
 
-If steps 2–3 fail, the tag exists but nothing is public yet. Re-run the workflow on the same commit
-(`gh run rerun <run-id> --failed`): it sees that the commit's tag has no published GitHub Release (a draft or none),
-deletes the leftover draft and finishes that release. Step 4 starts only once the release job has succeeded, so if it
-fails, re-run only the failed publish jobs. A later commit never resumes an older tag: if the fix needs a new commit, it ships as the
-next version, and the unfinished one stays unpublished (delete its draft).
+### Image runners and registry
+
+Set runner labels as repository variables before queuing a job. A missing label cannot be fixed inside a step.
+Check hosted ARM64 availability, policy and billing before enabling releases in a fork or enterprise installation.
+
+| Variables set | AMD64 and index jobs | ARM64 build | Emulation |
+|---|---|---|---|
+| Neither | `ubuntu-latest` | `ubuntu-24.04-arm` | Disabled |
+| Both | `RUNNER` | `RUNNER_ARM64` | Disabled |
+| Only `RUNNER_ARM64` | `ubuntu-latest` | `RUNNER_ARM64` | Disabled |
+| Only `RUNNER` | `RUNNER` | `RUNNER` | Pinned QEMU only for a mismatched target |
+
+Use trusted Linux X64 or ARM64 runners with Python 3, Docker and stable Buildx v0.38.2 or newer with
+`imagetools create --metadata-file`. Both jobs check the installed client before registry login.
+Index jobs also need `gh`. They use `docker buildx imagetools` directly without starting BuildKit or setting up QEMU.
+Unexpected architectures stop the build.
+
+Dependabot does not update the binfmt or BuildKit image inputs. Before changing a digest, review the upstream
+release and inspect the index by digest for both Linux architectures. After a BuildKit update, recheck
+the SBOM and provenance layout. Leave QEMU image and Buildx binary caching off. Use a fresh builder per platform job.
+Keep layer cache imports and exports disabled so the hash checks and Debian upgrade run on each build.
+
+The default destination is `ghcr.io/<owner>/<repo>` in lowercase with `GITHUB_TOKEN`. To redirect it, use
+`IMAGE_REGISTRY`, `IMAGE_NAME` and the `IMAGE_REGISTRY_USERNAME` and `IMAGE_REGISTRY_PASSWORD` secrets.
+Restrict package writers to trusted publishers. Workflow concurrency serializes releases here, but registry
+tag writes are separate operations and another writer can race them.
+
+### Recovering a release
+
+- **Tag created, GitHub Release missing or draft.** Rerun the failed jobs on the same commit with
+  `gh run rerun <run-id> --failed`. The release job recreates a leftover draft and finishes the upload.
+  A later commit never resumes an older tag.
+- **Published GitHub Release, failed platform.** Rerun failed jobs in the original run. The failed row replaces
+  its own `digest-sparkA.B-<arch>` artifact, preserving successful siblings. No index job starts until all pass.
+  A full rerun can report no release needed. Never recreate a published release or replace its assets.
+- **Partial tags or signing failure.** Inspect the summaries and rerun only failed jobs in that run. A matching
+  index is reused by digest, remaining aliases are completed and signing is retried. A conflicting versioned
+  tag, missing evidence, newer stable release before a floating update or newer floating alias requires
+  investigation. Stop and compare original artifacts, registry references and release history. Never force a
+  versioned tag, move aliases backwards or rebuild a published version in place.
+- **Rejected or abandoned after a push.** Treat untagged digests as unpublished even though public packages
+  may be pulled by digest. Retain them. Manual cleanup requires approval of the exact references and proof
+  that no published index or pending retry needs them. The workflow never deletes registry objects.
+
+### Rehearsing and measuring image publishing
+
+Test stable upgrades locally with a loopback registry and two successive patch versions. Check that the
+floating aliases advance together, the older versioned tags retain their digest and a retry reuses the new
+index. Record both digests in the PR. The beta rehearsal below leaves floating aliases untouched.
+
+Before merging changes to the split publisher, rehearse in a separately authorized disposable fork.
+Keep all rehearsal edits out of upstream. Never dispatch production for benchmarking.
+
+1. Compare `git ls-remote --tags --refs <url> 'v*'` for upstream and the fork, including object IDs. Resolve
+   missing or conflicting baseline tags. Enable immutable releases and Actions in the fork. Check reviewers
+   and the branch policy on `release`, runner labels and package and attestation permissions.
+2. Use the fork token and a unique `ghcr.io/<fork-owner>/<test-package>` destination. Check the expanded
+   name and remote. Disable `publish-pypi` with `if: ${{ false }}` in the fork alone and verify the skip.
+   Use no upstream or PyPI credentials. On `beta/docker-rehearsal`, a release-eligible `fix:` change to a
+   harmless test outside `.github/` should publish an immutable beta release before image approval.
+3. Use separate betas to deny each round. For recovery, fail one row immediately after artifact upload
+   on attempt one only. Rerun failed jobs, verify replacement of only that record and unchanged release
+   assets. Exercise partial tagging and failed signing. Verify no prerelease moves a floating tag.
+4. Save the first hosted ARM64 Buildx summary even on failure. Check native QEMU skips, the single-runner
+   fallback pin and disabled helper caches. Inspect each alias with `docker buildx imagetools inspect --raw "$REF"`
+   and verify it with `gh attestation verify "oci://$REF" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yaml"`
+   using the fork repository. Confirm the stable scanner can select both platforms on the next routine release.
+5. Report run links and sample counts. Compare at least three comparable hosted runs with the 358 s baseline
+   median (three releases). Measure from the first image runner log through final cleanup, including queue
+   gaps, transfers and signing. Subtract only documented intervening approval waits for active time.
+   Report wall time, approvals, queues, summed runner minutes and CI Docker times separately. The proposed
+   median goal of 180 s is a measurement target only. Investigate regressions before rollout.
+
+For rollback, restore the combined publisher from [#24](https://github.com/marknorkin/iceberg-schema-evolution/pull/24)
+for future releases. Keep its QEMU and Buildx settings and carry over the BuildKit digest pin.
 
 ### Upstream canary
 

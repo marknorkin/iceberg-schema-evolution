@@ -75,11 +75,19 @@ def test_workflows_and_actions_pin_qemu_and_disable_its_image_cache():
         assert inputs.get("cache-image") is False, location
 
 
-def test_release_workflow_disables_the_buildx_binary_cache():
+def test_release_workflow_pins_buildkit_and_disables_the_buildx_binary_cache():
     steps = _action_inputs("docker/setup-buildx-action", [REPO / ".github" / "workflows" / "release.yaml"])
-    assert steps, "no docker/setup-buildx-action step found in release.yaml"
-    for location, inputs in steps:
-        assert inputs.get("cache-binary") is False, location
+    assert len(steps) == 1, "only build-image needs a builder"
+    location, inputs = steps[0]
+    assert inputs.get("cache-binary") is False, location
+    assert inputs.get("driver") == "docker-container", location
+    assert re.fullmatch(r"image=moby/buildkit@sha256:[0-9a-f]{64}", inputs.get("driver-opts", "")), location
+
+
+def test_signing_job_does_not_set_up_buildkit_or_qemu():
+    jobs = yaml.safe_load((REPO / ".github/workflows/release.yaml").read_text())["jobs"]
+    for step in jobs["publish-image"]["steps"]:
+        assert not step.get("uses", "").startswith(("docker/setup-buildx-action@", "docker/setup-qemu-action@"))
 
 
 def _uses_lines() -> list[tuple[str, str]]:
@@ -160,3 +168,105 @@ def test_example_workflow_is_hardened_and_applies_the_reviewed_plan():
     # The flags are part of the plan: both jobs pass the same ones.
     for flag in ("ALLOW_DROPS", "ALLOW_FORMAT_UPGRADE"):
         assert f"-e {flag}" in dry_run and f"-e {flag}" in apply
+
+
+def test_release_matrix_and_approval_gates():
+    from iceberg_schema_evolution.compat import image_matrix
+
+    release = yaml.safe_load((REPO / ".github/workflows/release.yaml").read_text())
+    assert set(release[True]) == {"push", "workflow_dispatch"}  # PyYAML parses "on" as True
+    assert release["concurrency"] == {"group": "release", "cancel-in-progress": False}
+    jobs = release["jobs"]
+    build, publish = jobs["build-image"], jobs["publish-image"]
+    assert build["needs"] == "release"
+    assert publish["needs"] == ["release", "build-image"]
+    assert jobs["publish-pypi"]["environment"] == "pypi"
+    assert jobs["release"]["needs"] == "test"
+    assert build["permissions"] == {"contents": "read", "packages": "write"}
+    assert publish["permissions"] == {**build["permissions"], "id-token": "write", "attestations": "write"}
+    assert {name for name, job in jobs.items() if job.get("permissions", {}).get("packages") == "write"} == {
+        "build-image",
+        "publish-image",
+    }
+    for job in (build, publish):
+        assert job["environment"] == "release"
+        assert job["if"] == "needs.release.outputs.released == 'true'"
+        assert job["strategy"]["fail-fast"] is False
+        steps = job["steps"]
+        assert steps[0]["with"] == {"persist-credentials": False, "ref": "refs/tags/${{ needs.release.outputs.tag }}"}
+        assert all("${{" not in step.get("run", "") for step in steps)
+        (preflight,) = [i for i, step in enumerate(steps) if step.get("id") == "preflight"]
+        assert steps[preflight]["run"].endswith("release_image.py preflight")
+        (login,) = [i for i, step in enumerate(steps) if step.get("uses", "").startswith("docker/login-action@")]
+        assert login == preflight + 1
+        if job is build:
+            assert steps[preflight - 1]["uses"].startswith("docker/setup-buildx-action@")
+        else:
+            assert preflight == 1  # Check the installed plugin immediately after checkout.
+
+    matrix = build["strategy"]["matrix"]
+    assert matrix["image"] == "${{ fromJSON(needs.release.outputs.images).include }}"
+    assert matrix["arch"] == ["amd64", "arm64"]
+    assert publish["strategy"]["matrix"] == "${{ fromJSON(needs.release.outputs.images) }}"
+    rows = image_matrix()["include"][:3]  # Exercise both matrix sizes even as support grows.
+    for lines, expected in [(rows, (6, 3)), ([*rows, {**rows[0], "spark": "9.9"}], (8, 4))]:
+        records = {(row["spark"], arch) for row in lines for arch in matrix["arch"]}
+        assert (len(records), len(lines)) == expected
+
+
+def test_only_platform_jobs_build_and_only_the_index_is_signed():
+    jobs = yaml.safe_load((REPO / ".github/workflows/release.yaml").read_text())["jobs"]
+    job = jobs["build-image"]
+    build = job["steps"]
+    publish = jobs["publish-image"]["steps"]
+    assert job["runs-on"] == (
+        "${{ matrix.arch == 'arm64' && (vars.RUNNER_ARM64 || vars.RUNNER || 'ubuntu-24.04-arm') "
+        "|| vars.RUNNER || 'ubuntu-latest' }}"
+    )
+    by_id = {step["id"]: step for step in build if "id" in step}
+    assert by_id["host"]["env"]["SINGLE_RUNNER"] == "${{ vars.RUNNER != '' && vars.RUNNER_ARM64 == '' }}"
+    (qemu,) = [step for step in build if "setup-qemu-action@" in step.get("uses", "")]
+    assert qemu["if"] == "steps.host.outputs.emulate == 'true'"
+    (meta,) = [step for step in publish if step.get("id") == "meta"]
+    assert by_id["meta"]["uses"] == meta["uses"] == "$/.github/actions/release-image-metadata"
+    assert by_id["meta"]["with"]["line"] == "${{ toJSON(matrix.image) }}"
+    assert meta["with"] == {**by_id["meta"]["with"], "line": "${{ toJSON(matrix) }}"}
+    action = REPO / ".github/actions/release-image-metadata/action.yml"
+    (metadata,) = yaml.safe_load(action.read_text())["runs"]["steps"]
+    assert metadata["uses"].startswith("docker/metadata-action@")
+    assert metadata["with"]["flavor"] == "latest=false"
+    inputs = by_id["build"]["with"]
+    assert not {"push", "tags", "cache-from", "cache-to"} & inputs.keys()
+    assert inputs["outputs"] == (
+        "type=image,name=${{ steps.preflight.outputs.image }},push-by-digest=true,name-canonical=true,push=true"
+    )
+    assert inputs["platforms"] == "linux/${{ matrix.arch }}"
+    assert inputs["sbom"] is inputs["provenance"] is True
+    assert inputs["labels"] == "${{ steps.meta.outputs.labels }}"
+    assert inputs["build-args"].splitlines() == [
+        "SPARK_LINE=${{ matrix.image.spark }}",
+        "PYTHON_IMAGE=${{ matrix.image.python_image }}",
+    ]
+    assert inputs["build-contexts"].splitlines() == ["dist=./dist", "jars=./jars/spark${{ matrix.image.spark }}"]
+    assert build[-2]["run"].endswith("release_image.py record")
+    assert build[-2]["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+    name = "digest-spark${{ matrix.image.spark }}-${{ matrix.arch }}"
+    assert build[-1]["with"] == {
+        "name": name,
+        "path": "${{ runner.temp }}/" + name + ".json",
+        "overwrite": True,
+        "if-no-files-found": "error",
+    }
+    assert [step["with"] for step in publish if "download-artifact@" in step.get("uses", "")] == [
+        {"name": "digest-spark${{ matrix.spark }}-" + arch, "path": "${{ runner.temp }}/records/" + arch}
+        for arch in ("amd64", "arm64")
+    ]
+    assert publish[-2]["id"] == "index" and publish[-2]["run"].endswith("release_image.py publish")
+    assert publish[-2]["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert publish[-1]["uses"].startswith("actions/attest-build-provenance@")
+    assert publish[-1]["with"] == {
+        "subject-name": "${{ steps.preflight.outputs.image }}",
+        "subject-digest": "${{ steps.index.outputs.digest }}",
+        "push-to-registry": True,
+        "create-storage-record": False,
+    }
