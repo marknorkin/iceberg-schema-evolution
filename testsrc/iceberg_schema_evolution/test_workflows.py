@@ -7,6 +7,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((REPO / ".github" / "workflows").glob("*.y*ml"))
+WORKFLOWS_AND_ACTIONS = [*WORKFLOWS, *sorted((REPO / ".github" / "actions").glob("*/action.y*ml"))]
 
 
 def _dockerfile_uv_version() -> str:
@@ -53,11 +54,38 @@ def test_release_workflow_disables_the_uv_cache():
             assert re.search(r"^\s+enable-cache:\s*false\b", block, re.MULTILINE), workflow
 
 
+def _action_inputs(action: str, paths: list[Path]) -> list[tuple[str, dict]]:
+    matches = []
+    for path in paths:
+        document = yaml.safe_load(path.read_text())
+        groups = {"runs": document["runs"]} if "runs" in document else document["jobs"]
+        for group_id, group in groups.items():
+            for number, step in enumerate(group.get("steps", []), start=1):
+                if step.get("uses", "").startswith(f"{action}@"):
+                    location = f"{path.relative_to(REPO)}: {group_id} step {number} ({action})"
+                    matches.append((location, step.get("with") or {}))
+    return matches
+
+
+def test_workflows_and_actions_pin_qemu_and_disable_its_image_cache():
+    steps = _action_inputs("docker/setup-qemu-action", WORKFLOWS_AND_ACTIONS)
+    assert steps, "no docker/setup-qemu-action step found in workflows or local actions"
+    for location, inputs in steps:
+        assert re.fullmatch(r"docker\.io/tonistiigi/binfmt@sha256:[0-9a-f]{64}", inputs.get("image", "")), location
+        assert inputs.get("cache-image") is False, location
+
+
+def test_release_workflow_disables_the_buildx_binary_cache():
+    steps = _action_inputs("docker/setup-buildx-action", [REPO / ".github" / "workflows" / "release.yaml"])
+    assert steps, "no docker/setup-buildx-action step found in release.yaml"
+    for location, inputs in steps:
+        assert inputs.get("cache-binary") is False, location
+
+
 def _uses_lines() -> list[tuple[str, str]]:
-    paths = [*WORKFLOWS, *sorted((REPO / ".github" / "actions").glob("*/action.y*ml"))]
     return [
         (path.name, line.strip())
-        for path in paths
+        for path in WORKFLOWS_AND_ACTIONS
         for line in path.read_text().splitlines()
         if re.match(r"^\s*(- )?uses:", line)
     ]
