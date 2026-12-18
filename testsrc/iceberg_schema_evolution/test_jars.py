@@ -4,13 +4,18 @@ import email.utils
 import hashlib
 import http.client
 import io
+import logging
+import os
+import stat
+import threading
+import time
 import urllib.error
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from iceberg_schema_evolution import jars
-from iceberg_schema_evolution.catalogs.local.config import SPARK_LINES, SQLITE_JDBC_JAR, MavenJar
+from iceberg_schema_evolution.catalogs.local.config import SPARK_LINES, SQLITE_JDBC_JAR, MavenJar, SparkLine
 
 CONTENT = b"fake jar bytes"
 
@@ -147,10 +152,19 @@ def fake_http(monkeypatch):
     Sleeps are recorded, not slept; the jitter picks the top of its range (state["jitter"] can change that);
     the clock is frozen at NOW.
     """
-    state = {"outcomes": [], "calls": 0, "sleeps": [], "jitter_ranges": [], "jitter": lambda low, high: high}
+    state = {
+        "outcomes": [],
+        "calls": 0,
+        "urls": [],
+        "sleeps": [],
+        "jitter_ranges": [],
+        "jitter": lambda low, high: high,
+    }
+    tokens = iter(f"t{n}" for n in range(1, 100))
 
     def open_url(url):
         state["calls"] += 1
+        state["urls"].append(url)
         outcome = state["outcomes"].pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -164,6 +178,7 @@ def fake_http(monkeypatch):
     monkeypatch.setattr(jars, "_sleep", state["sleeps"].append)
     monkeypatch.setattr(jars, "_uniform", uniform)
     monkeypatch.setattr(jars, "_now", lambda: NOW)
+    monkeypatch.setattr(jars, "_token", lambda: next(tokens))
     return state
 
 
@@ -270,7 +285,7 @@ def test_fetch_retry_rewrites_truncated_download_from_scratch(tmp_path, fake_htt
     assert (tmp_path / _jar().file_name).read_bytes() == CONTENT
 
 
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 410])
+@pytest.mark.parametrize("code", [400, 401, 403, 410])
 def test_fetch_does_not_retry_client_errors(tmp_path, fake_http, code):
     fake_http["outcomes"] = [_http_error(code, retry_after="5")]
 
@@ -279,6 +294,71 @@ def test_fetch_does_not_retry_client_errors(tmp_path, fake_http, code):
     assert fake_http["calls"] == 1
     assert fake_http["sleeps"] == []
     assert list(tmp_path.iterdir()) == []
+
+
+JAR_URL = f"{HTTPS_REPO}/org/example/tools/thing/1.2.3/thing-1.2.3.jar"
+
+
+def test_fetch_retries_a_404_past_the_cdn_cache(tmp_path, fake_http):
+    """
+    Maven Central's CDN has answered 404 for a jar that exists, and a plain retry got the same cached 404 (release
+    runs 49404555150, 50147618521). The retry asks for a URL the CDN hasn't cached.
+    """
+    fake_http["outcomes"] = [_http_error(404, msg="Not Found"), CONTENT]
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["urls"] == [JAR_URL, f"{JAR_URL}?cache-bust=t1"]
+    assert fake_http["sleeps"] == [4.0]
+    assert (tmp_path / _jar().file_name).read_bytes() == CONTENT
+
+
+def test_each_404_retry_uses_a_fresh_cache_buster(tmp_path, fake_http, capsys):
+    """A fixed buster could be cached too (another job may have asked for it during the bad window)."""
+    fake_http["outcomes"] = [_http_error(404, msg="Not Found")] * 2 + [CONTENT]
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    assert fake_http["urls"] == [JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t2"]
+    assert capsys.readouterr().err.splitlines() == [
+        "  attempt 1/3 failed (HTTP Error 404: Not Found); retrying in 4.0s (backoff, next request bypasses caches)",
+        "  attempt 2/3 failed (HTTP Error 404: Not Found); retrying in 8.0s (backoff, next request bypasses caches)",
+    ]
+
+
+def test_fetch_gives_up_after_the_third_404(tmp_path, fake_http):
+    """A real 404 (missing artifact, wrong mirror URL, a mirror's refused login) costs two short waits, no more."""
+    fake_http["outcomes"] = [_http_error(404, msg="Not Found")] * 3
+
+    with pytest.raises(jars.JarError, match="HTTP Error 404") as raised:
+        jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+    assert fake_http["calls"] == jars._NOT_FOUND_ATTEMPTS == 3
+    assert fake_http["sleeps"] == [4.0, 8.0]
+    assert "cache-bust" not in str(raised.value)  # the error names the jar's URL, not the last busted one
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_404s_are_counted_apart_from_other_errors(tmp_path, fake_http, capsys):
+    """Errors before a CDN 404 don't use up the 404 retries. Busting starts after a 404; a 429 then keeps that URL."""
+    fake_http["outcomes"] = [_http_error(503), _http_error(404), _http_error(429), CONTENT]
+
+    jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+
+    # Not only 404s: the full budget applies, and the counter says so.
+    assert [line.split(" failed")[0] for line in capsys.readouterr().err.splitlines()] == [
+        "  attempt 1/6",
+        "  attempt 2/6",
+        "  attempt 3/6",
+    ]
+
+    assert fake_http["urls"] == [JAR_URL, JAR_URL, f"{JAR_URL}?cache-bust=t1", f"{JAR_URL}?cache-bust=t1"]
+
+
+def test_cache_buster_keeps_an_existing_query_and_the_credentials():
+    url = jars._cache_busted("https://u:p@mirror.example.com/m2/a.jar?token=x")
+    parts = jars.urllib.parse.urlsplit(url)
+    assert (parts.username, parts.password, parts.path) == ("u", "p", "/m2/a.jar")
+    assert parts.query.startswith("token=x&cache-bust=") and len(parts.query) == len("token=x&cache-bust=") + 16
 
 
 def test_fetch_gives_up_after_max_attempts_and_cleans_up(tmp_path, fake_http):
@@ -341,3 +421,262 @@ def test_main_fetch_success(tmp_path, monkeypatch):
     assert jars.main(["fetch", "--dest", str(tmp_path / "out"), "--repo", repo.as_uri(), "--spark-line", "4.1"]) == 0
     assert requested == [SPARK_LINES[-1].jars]
     assert (tmp_path / "out" / jar.file_name).read_bytes() == CONTENT
+
+
+def test_main_packages_prints_the_line_coordinates(capsys, monkeypatch):
+    assert jars.main(["packages", "--spark-line", "3.5"]) == 0
+    assert capsys.readouterr().out == SPARK_LINES[0].packages + "\n"
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: "4.0.2")
+    assert jars.main(["packages"]) == 0
+    assert capsys.readouterr().out == SPARK_LINES[1].packages + "\n"
+
+
+def test_fetch_replaces_a_symlink_instead_of_following_it(tmp_path):
+    repo, dest, jar = tmp_path / "repo", tmp_path / "out", _jar()
+    _publish(repo, jar)
+    elsewhere = tmp_path / "elsewhere.jar"
+    elsewhere.write_bytes(CONTENT)  # the right content: still not accepted through a link
+    dest.mkdir()
+    (dest / jar.file_name).symlink_to(elsewhere)
+
+    jars.fetch_jars(dest, repo.as_uri(), [jar])
+
+    assert not (dest / jar.file_name).is_symlink()
+    assert (dest / jar.file_name).read_bytes() == CONTENT
+    assert elsewhere.read_bytes() == CONTENT
+
+
+def test_verify_rejects_a_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / "x.jar"
+    os.mkfifo(fifo)
+    with pytest.raises(jars.JarError, match="not a regular file"):
+        jars.verify_jar(fifo, _jar())
+
+
+# --- The per-user cache (cached_jars): the CLI's default source of jars on a pip install ---
+
+
+def _line(*jar_list: MavenJar, spark: str = "9.9") -> SparkLine:
+    """A SparkLine whose jars are jar_list (SparkLine.jars is a property, so the fake is a stand-in object)."""
+
+    class _FakeLine:
+        pass
+
+    line = _FakeLine()
+    line.spark = spark
+    line.jars = tuple(jar_list)
+    return line
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch, fake_http):
+    """XDG_CACHE_HOME in tmp_path, the network patched (fake_http) and one fake line with two jars."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv(jars.MAVEN_REPO_URL_ENV, raising=False)
+    a = MavenJar("org.example", "a", "1", hashlib.sha256(b"jar a").hexdigest())
+    b = MavenJar("org.example", "b", "1", hashlib.sha256(b"jar b").hexdigest())
+    return {
+        "line": _line(a, b),
+        "dir": tmp_path / "xdg" / "iceberg-schema-evolution" / "jars" / "9.9",
+        "a": a,
+        "b": b,
+        "http": fake_http,
+    }
+
+
+def test_cache_root_follows_xdg_cache_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert jars.cache_root() == tmp_path / "xdg" / "iceberg-schema-evolution" / "jars"
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative/cache")  # ignored, as the XDG spec says
+    assert jars.cache_root() == tmp_path / "home" / ".cache" / "iceberg-schema-evolution" / "jars"
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert jars.cache_root() == tmp_path / "home" / ".cache" / "iceberg-schema-evolution" / "jars"
+
+
+def test_cache_miss_downloads_verified_jars_into_private_dirs(cache, caplog):
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+
+    with caplog.at_level(logging.INFO, logger="iceberg_schema_evolution.jars"):
+        paths = jars.cached_jars(cache["line"])
+
+    assert paths == [cache["dir"] / "a-1.jar", cache["dir"] / "b-1.jar"]
+    assert [p.read_bytes() for p in paths] == [b"jar a", b"jar b"]
+    assert cache["http"]["calls"] == 2
+    for level in (cache["dir"], cache["dir"].parent, cache["dir"].parent.parent):
+        assert stat.S_IMODE(level.stat().st_mode) == 0o700, level
+    assert any("org.example:a:1" in m and m.startswith("↓") for m in caplog.messages)
+
+
+def test_cache_hit_rechecks_the_hash_without_the_network(cache):
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+    first = jars.cached_jars(cache["line"])
+    cache["http"]["outcomes"] = [urllib.error.URLError("offline")] * 100
+
+    assert jars.cached_jars(cache["line"]) == first
+    assert cache["http"]["calls"] == 2  # no request after the first fetch: works offline
+
+
+def test_cache_hit_reads_every_jar_on_every_run(cache, monkeypatch):
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+    jars.cached_jars(cache["line"])
+    hashed = []
+    real = jars._sha256_of
+    monkeypatch.setattr(jars, "_sha256_of", lambda path: hashed.append(path.name) or real(path))
+
+    jars.cached_jars(cache["line"])
+
+    assert hashed == ["a-1.jar", "b-1.jar"]
+
+
+def test_a_corrupted_cached_jar_is_downloaded_again(cache):
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+    jars.cached_jars(cache["line"])
+    (cache["dir"] / "b-1.jar").write_bytes(b"tampered")
+    cache["http"]["outcomes"] = [b"jar b"]
+
+    paths = jars.cached_jars(cache["line"])
+
+    assert paths[1].read_bytes() == b"jar b"
+    assert cache["http"]["calls"] == 3  # only b again
+
+
+def test_a_tampered_download_never_lands_in_the_cache(cache):
+    cache["http"]["outcomes"] = [b"jar a", b"evil b"]
+
+    with pytest.raises(jars.JarError, match="sha256 mismatch for b-1.jar"):
+        jars.cached_jars(cache["line"])
+    assert sorted(p.name for p in cache["dir"].iterdir()) == [".lock", "a-1.jar"]
+
+
+def test_a_symlinked_cached_jar_is_replaced(cache, tmp_path):
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+    jars.cached_jars(cache["line"])
+    target = tmp_path / "planted.jar"
+    target.write_bytes(b"jar a")  # right hash, but a link out of the private dir
+    (cache["dir"] / "a-1.jar").unlink()
+    (cache["dir"] / "a-1.jar").symlink_to(target)
+    cache["http"]["outcomes"] = [b"jar a"]
+
+    jars.cached_jars(cache["line"])
+
+    assert not (cache["dir"] / "a-1.jar").is_symlink()
+    assert cache["http"]["calls"] == 3
+
+
+@pytest.mark.parametrize("level", [0, 1, 2], ids=["line-dir", "jars-dir", "app-dir"])
+def test_a_symlinked_cache_dir_is_refused(cache, tmp_path, level):
+    link = cache["dir"].parents[level - 1] if level else cache["dir"]
+    link.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "shared").mkdir(mode=0o777)
+    link.symlink_to(tmp_path / "shared")
+
+    with pytest.raises(jars.JarError, match="must be a directory, not a symlink"):
+        jars.cached_jars(cache["line"])
+    assert cache["http"]["calls"] == 0
+    assert list((tmp_path / "shared").iterdir()) == []
+
+
+def test_a_cache_dir_of_another_user_is_refused(cache, monkeypatch):
+    real_uid = os.getuid()
+    monkeypatch.setattr(jars.os, "getuid", lambda: real_uid + 1)
+
+    with pytest.raises(jars.JarError, match="belongs to another user"):
+        jars.cached_jars(cache["line"])
+    assert cache["http"]["calls"] == 0
+
+
+def test_a_loose_cache_dir_is_tightened_to_0700(cache):
+    cache["dir"].mkdir(parents=True)
+    os.chmod(cache["dir"], 0o777)
+    cache["http"]["outcomes"] = [b"jar a", b"jar b"]
+
+    jars.cached_jars(cache["line"])
+
+    assert stat.S_IMODE(cache["dir"].stat().st_mode) == 0o700
+
+
+def test_offline_before_the_first_fetch_says_how_to_run_offline(cache, capsys):
+    cache["http"]["outcomes"] = [urllib.error.URLError("[Errno 8] nodename nor servname provided")] * jars._ATTEMPTS
+
+    with pytest.raises(jars.JarError) as raised:
+        jars.cached_jars(cache["line"])
+
+    # One retry, not the whole CI-tuned budget: the user hears about it in seconds.
+    assert cache["http"]["calls"] == jars.INTERACTIVE_UNREACHABLE_ATTEMPTS == 2
+    assert cache["http"]["sleeps"] == [4.0]
+    assert capsys.readouterr().err.splitlines() == [
+        "  attempt 1/2 failed (<urlopen error [Errno 8] nodename nor servname provided>); retrying in 4.0s (backoff)"
+    ]
+
+    message = str(raised.value)
+    assert "nodename nor servname provided" in message
+    assert f"into the cache {cache['dir']}" in message
+    assert "MAVEN_REPO_URL" in message
+    assert "jars fetch --dest DIR --spark-line 9.9" in message
+    assert "SCHEMA_EVOLUTION_JARS_DIR=DIR" in message
+    assert sorted(p.name for p in cache["dir"].iterdir()) == [".lock"]  # no partial jar left
+
+
+def test_cached_jars_uses_maven_repo_url(cache, monkeypatch):
+    seen = []
+    monkeypatch.setenv(jars.MAVEN_REPO_URL_ENV, "https://user:tok@nexus.example.com/maven/")
+    monkeypatch.setattr(jars, "_open_url", lambda url: seen.append(url) or io.BytesIO(b"jar " + url[-7:-6].encode()))
+
+    jars.cached_jars(cache["line"])
+
+    assert seen == [
+        "https://user:tok@nexus.example.com/maven/org/example/a/1/a-1.jar",
+        "https://user:tok@nexus.example.com/maven/org/example/b/1/b-1.jar",
+    ]
+
+
+def test_concurrent_runs_download_each_jar_once(cache, monkeypatch):
+    """Runs that start together on a cold cache: the lock makes one download, the others wait and reuse it."""
+    downloads = []
+    lock = threading.Lock()
+
+    def slow_open(url):
+        with lock:
+            downloads.append(url)
+        time.sleep(0.2)  # long enough for every thread to reach the lock while the first one downloads
+        return io.BytesIO(b"jar " + url[-7:-6].encode())
+
+    monkeypatch.setattr(jars, "_open_url", slow_open)
+    results, errors = [], []
+
+    def run():
+        try:
+            results.append(jars.cached_jars(cache["line"]))
+        except BaseException as e:  # reported below, not lost in the thread
+            errors.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(downloads) == 2
+    assert all(r == results[0] for r in results) and len(results) == 8
+    assert [p.read_bytes() for p in results[0]] == [b"jar a", b"jar b"]
+    assert sorted(p.name for p in cache["dir"].iterdir()) == [".lock", "a-1.jar", "b-1.jar"]
+
+
+def test_the_cache_keeps_the_full_budget_once_the_server_answered(cache):
+    """Rate limiting first, then a dropped connection: the server is there, so it is retried like in CI."""
+    refused = urllib.error.URLError("connection refused")
+    cache["http"]["outcomes"] = [_http_error(429), refused, refused, b"jar a", b"jar b"]
+
+    jars.cached_jars(cache["line"])
+
+    assert cache["http"]["calls"] == 5
+
+
+def test_jars_fetch_keeps_the_full_budget_when_unreachable(tmp_path, fake_http):
+    fake_http["outcomes"] = [urllib.error.URLError("connection refused")] * jars._ATTEMPTS
+
+    with pytest.raises(jars.JarError, match="connection refused"):
+        jars.fetch_jars(tmp_path, HTTPS_REPO, [_jar()])
+    assert fake_http["calls"] == jars._ATTEMPTS

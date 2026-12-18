@@ -42,6 +42,10 @@ it.
 
 - Read `AGENTS.md` before you plan. Keep its safety semantics (orphan drops, `--allow-drops`, format-version
   upgrades, credential handling, "diff only what is declared") unless a confirmed requirement changes them.
+- For saved plans, treat `apply --plan` input as untrusted. Recompute the plan and reject drift before any
+  writes. Test recovery from partial apply failures because transactions are per table.
+- For workflow or release changes, follow the release rules in `AGENTS.md` and `docs/security.md`. Check
+  changed workflows with `actionlint` and `zizmor`.
 - Required checks (`wf checks` runs them all on the committed HEAD): `uv run ruff check .`,
   `uv run ruff format --check .`, `uv run task test`, `uv run task e2e` (needs Docker). One test while you work:
   `uv run pytest <path>::<name> -n0 --no-cov`.

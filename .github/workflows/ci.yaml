@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -51,9 +53,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       # The dev group only (ruff from uv.lock); no need to install pyspark to lint.
       - name: Install ruff
@@ -65,7 +71,7 @@ jobs:
   audit:
     # pip-audit over uv.lock (dependency-audit.yaml). On a PR: only if it changes uv.lock, and any advisory fails it.
     # On a release (release.yaml reuses this workflow): always, and only what the wheel and images ship can fail it.
-    uses: ./.github/workflows/dependency-audit.yaml
+    uses: $/.github/workflows/dependency-audit.yaml
     with:
       changed-only: ${{ github.event_name == 'pull_request' }}
       gate: ${{ github.event_name == 'pull_request' && 'all' || 'runtime' }}
@@ -85,6 +91,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
       - name: Set up Python
@@ -93,7 +101,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Spark jars cache
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -116,14 +124,16 @@ jobs:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
-      checks: write
-      pull-requests: write
+      checks: write # publish the test results as a check
+      pull-requests: write # test results and coverage comments on the PR
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.tests) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -132,13 +142,15 @@ jobs:
 
       # Same JVM distribution as .sdkmanrc and the Docker image.
       - name: Set up Java (Temurin 17)
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       - name: Install dependencies
         env:
@@ -160,19 +172,34 @@ jobs:
 
       # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
 
-      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
-      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
-      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
-      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), from
+      # the Actions cache the jars job fills. Each line runs the suite both ways a user can:
+      # - locked rows: through SCHEMA_EVOLUTION_JARS_DIR, like the Docker image;
+      # - lowest rows: through the pip default, the per-user cache (jars.cached_jars), seeded here so the real Spark
+      #   sessions load the jars from it. MAVEN_REPO_URL points at a closed port, so a cache miss fails the job
+      #   instead of quietly downloading from Maven Central.
       - name: Fetch Spark jars
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+          SPARK_LINE: ${{ matrix.spark }}
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
-          echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
+          if [ "$RESOLUTION" = lowest ]; then
+            cache="$RUNNER_TEMP/xdg/iceberg-schema-evolution/jars/$SPARK_LINE"
+            mkdir -p "$cache"
+            cp "$RUNNER_TEMP"/spark-jars/*.jar "$cache"/
+            {
+              echo "XDG_CACHE_HOME=$RUNNER_TEMP/xdg"
+              echo "MAVEN_REPO_URL=http://127.0.0.1:9"
+            } >> "$GITHUB_ENV"
+          else
+            echo "SCHEMA_EVOLUTION_JARS_DIR=$RUNNER_TEMP/spark-jars" >> "$GITHUB_ENV"
+          fi
 
       - name: Unit and integration tests
         run: uv run --no-sync task test
@@ -192,7 +219,7 @@ jobs:
       # same-repo PRs and pushes.
       - name: Publish test results
         if: (!cancelled()) && matrix.report && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: EnricoMi/publish-unit-test-result-action@30eadd5010312f995f0d3b3cff7fe2984f69409e
+        uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f # v2.26.0
         with:
           files: junit-report.xml
           check_name: 🔗 [View Tests Summary Report](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#artifacts)
@@ -235,6 +262,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -242,28 +271,32 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Set up Java (Temurin 17)
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       - name: Install dependencies
-        run: uv sync --frozen --all-groups --extra "${{ matrix.extra }}" --python "${{ matrix.python }}"
+        env:
+          EXTRA: ${{ matrix.extra }}
+          PYTHON: ${{ matrix.python }}
+        run: uv sync --frozen --all-groups --extra "$EXTRA" --python "$PYTHON"
 
       # Saved by the jars job; `jars fetch` below re-verifies every restored jar and downloads only what is missing.
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
 
       # Spark's jars, fetched once with retries and sha256-verified (`python -m iceberg_schema_evolution.jars`), and
-      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does. Without it, every Spark session start has
-      # Ivy resolve them from Maven Central with no retry, and one failed download there failed a release run.
-      # The Ivy path is still unit-tested, and the weekly upstream canary runs the suite through it.
+      # used through SCHEMA_EVOLUTION_JARS_DIR like the Docker image does, from the Actions cache the jars job fills.
+      # The pip default (the per-user cache) runs in the tests job's lowest rows.
       - name: Fetch Spark jars
         run: |
           uv run --no-sync python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars"
@@ -277,15 +310,23 @@ jobs:
     # come in through the `jars` build context, as in release.yaml: restored from the cache the jars job saved, so
     # the image builds don't each download them. The Dockerfile's own jar fetch (its fallback for a plain
     # `docker build .`, which release.yaml overrides too) is built once, for the default line, in the last step.
+    # Each image is then scanned with Trivy (docs/security.md "Image vulnerability scanning"): fixable CRITICAL/HIGH
+    # findings in Python packages fail the job; Debian findings (the build already ran `apt-get upgrade`) and jar
+    # findings are reported only.
     name: docker (Spark ${{ matrix.spark }})
     needs: [matrix, jars]
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    env:
+      TRIVY_DISABLE_TELEMETRY: "true"
+      TRIVY_SKIP_VERSION_CHECK: "true"
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # jars.py and the config it reads are standard library only, so they run from src/ without installing the project.
       - name: Set up Python
@@ -294,7 +335,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Restore Spark jars
-        uses: ./.github/actions/spark-jars-cache
+        uses: $/.github/actions/spark-jars-cache
         with:
           spark-line: ${{ matrix.spark }}
           path: ${{ runner.temp }}/spark-jars
@@ -307,17 +348,17 @@ jobs:
         run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           build-contexts: |
             jars=${{ runner.temp }}/spark-jars
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+            PYTHON_IMAGE=${{ matrix.python_image }}
           load: true
           push: false
           tags: schema-evolution:ci
@@ -332,18 +373,59 @@ jobs:
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
 
+      - name: Set up Trivy
+        id: trivy
+        uses: $/.github/actions/setup-trivy
+
+      # One scan of the image just built: fixable CRITICAL/HIGH vulnerabilities not triaged in .github/trivyignore.
+      # The next steps read its JSON report: the findings (job summary), then the gate.
+      - name: Scan image
+        id: scan
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --ignorefile .github/trivyignore --format json --output trivy.json schema-evolution:ci
+
+      - name: Vulnerability report
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+          SPARK: ${{ matrix.spark }}
+        run: |
+          "$TRIVY" convert --format table --table-mode detailed --output report.txt trivy.json
+          cat report.txt
+          {
+            echo "### Image scan: Spark ${SPARK}"
+            echo "Fixable CRITICAL/HIGH findings not triaged in .github/trivyignore. Only Python packages fail the job."
+            if [ -s report.txt ]; then echo '```'; cat report.txt; echo '```'; else echo "None."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Fails on Python packages only; .github/trivy-gate.rego says why Debian packages and jars are left out.
+      - name: Vulnerability gate
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" convert --format table --ignore-policy .github/trivy-gate.rego --exit-code 1 trivy.json
+
+      - name: Keep the scan report
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-spark${{ matrix.spark }}
+          path: trivy.json
+
       # The Dockerfile's fallback jar fetch (`jars-fetch` stage: builder venv, maven_repo_url secret mount,
       # --spark-line), which the build above skips because it supplies the `jars` context. One download per run, on
       # the default line; it reuses the builder layers of the build above.
       - name: Build the Dockerfile's own jar fetch
         if: matrix.default
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: jars-fetch
           build-args: |
             SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=python:${{ matrix.python }}-slim-bookworm
+            PYTHON_IMAGE=${{ matrix.python_image }}
           push: false
 
   ci-ok:

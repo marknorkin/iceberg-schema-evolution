@@ -2,6 +2,7 @@ import logging
 import signal
 import sys
 import traceback
+from pathlib import Path
 
 from rich.console import Console
 
@@ -17,11 +18,12 @@ from iceberg_schema_evolution.catalogs.target.target_catalog import (
     load_target_catalog,
 )
 from iceberg_schema_evolution.cli.cmd_arg_parse import parse_args, scrub_secret_env
-from iceberg_schema_evolution.compat import installed_stack
+from iceberg_schema_evolution.compat import installed_stack, tool_version
 from iceberg_schema_evolution.display import as_markup_text, visible
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
 from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan import plan_file
 from iceberg_schema_evolution.plan.apply import db_apply, table_apply
 
 # Ensure you have the diff_print module created as shown below
@@ -97,9 +99,19 @@ def _print_terminated(console: Console, signum: int) -> None:
 
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
+    plan_in, plan_out = getattr(args, "plan", None), getattr(args, "plan_out", None)
+    # Everything a plan file can be refused for without a Spark session is checked before one starts.
+    saved_plan = plan_file.read_plan_file(plan_in, tool_version()) if plan_in else None
+    if plan_out and not Path(plan_out).resolve().parent.is_dir():
+        raise plan_file.PlanFileError(f"Cannot write the plan file {plan_out}: its directory does not exist.")
+
     console.print("[bold]1. Loading Local Definitions...[/bold]")
     loaded_ddls = _load_ddl_files(args.schemas_dir, args.ddl_format)
     console.print(f"   Found {len(loaded_ddls.databases)} databases to process.")
+
+    context = plan_file.plan_context(args, loaded_ddls, tool_version()) if (plan_in or plan_out) else None
+    if saved_plan is not None:
+        plan_file.check_context(saved_plan, context)
 
     console.print("[bold]2. Materializing Local State...[/bold]")
     spark_overrides = dict(getattr(args, "spark_conf", None) or [])
@@ -121,6 +133,19 @@ def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
         console.print(f"   Generated {len(plans)} execution plans.\n")
 
         _report_changes(console, plans)
+
+        if context is not None:
+            document = plan_file.build_plan_document(context, plans)
+            if saved_plan is not None:
+                # All or nothing: any difference and nothing is applied. Only the recomputed plans are executed.
+                plan_file.check_plans(saved_plan, document)
+                console.print(f"\n[green]✓ Plan file matches the target ({document['digest']}).[/green]")
+            if plan_out:
+                plan_file.write_plan_file(plan_out, document)
+                console.print(
+                    f"\nPlan written to [bold]{as_markup_text(plan_out)}[/bold] ({document['digest']}). "
+                    "Apply exactly this plan with [bold]--mode apply --plan[/bold]."
+                )
 
         if args.mode == "apply":
             _execute_plans(console, target_catalog, plans, allow_drops, getattr(args, "allow_format_upgrade", False))
@@ -178,7 +203,10 @@ def _execute_plans(
         console.print("[bold green]Nothing to apply.[/bold green]")
         return
 
-    for plan in pending_plans:
+    # The JDBC catalog has no transaction across tables: each change below commits on its own. If one fails, the
+    # earlier ones stay applied; the report says which, and a re-run converges.
+    done: list[EvolutionPlan] = []
+    for index, plan in enumerate(pending_plans):
         ident_str = as_markup_text(plan.identifier.fully_qualified_name)
         action_str = f"{plan.action.value}"
         console.print(f"Applying [bold]{action_str}[/bold] on [cyan]{ident_str}[/cyan]...", end=" ")
@@ -194,10 +222,40 @@ def _execute_plans(
             # Formatting: If not skipped, print DONE
             if not (plan.action == PlanAction.DROP and not allow_drops):
                 console.print("[green]DONE[/green]")
+                done.append(plan)
 
-        except Exception as e:
-            console.print("[bold red]FAILED[/bold red]")
-            raise e
+        except BaseException as e:
+            # BaseException: a SIGTERM (SystemExit 143) or Ctrl-C (KeyboardInterrupt) part way, e.g. a cancelled CI
+            # job, is exactly when the report matters. It is re-raised unchanged.
+            interrupted = not isinstance(e, Exception)
+            console.print("[bold red]INTERRUPTED[/bold red]" if interrupted else "[bold red]FAILED[/bold red]")
+            _report_partial_apply(console, done, plan, pending_plans[index + 1 :], interrupted)
+            raise
+
+
+def _report_partial_apply(
+    console: Console,
+    done: list[EvolutionPlan],
+    failed: EvolutionPlan,
+    pending: list[EvolutionPlan],
+    interrupted: bool = False,
+) -> None:
+    def names(plans: list[EvolutionPlan]) -> str:
+        return ", ".join(f"{p.action.value} {as_markup_text(p.identifier.fully_qualified_name)}" for p in plans)
+
+    console.print("\n[bold red]Apply stopped part way.[/bold red] The catalog has no transaction across tables:")
+    console.print(f"  Applied ({len(done)}): {names(done) or '-'}")
+    if interrupted:
+        # The signal may have arrived after the catalog accepted the commit, before the call returned.
+        console.print(f"  Interrupted: {names([failed])} (its commit may or may not have completed)")
+    else:
+        if failed.action == PlanAction.DROP and failed.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+            detail = "tables inside it may already be dropped"
+        else:
+            detail = "a single commit: none of it was applied"
+        console.print(f"  Failed: {names([failed])} ({detail})")
+    console.print(f"  Not attempted ({len(pending)}): {names(pending) or '-'}")
+    console.print("  Fix the cause, then run dry-run and apply again: the next plan holds only what is still missing.")
 
 
 def _handle_create(catalog, plan: EvolutionPlan):
@@ -222,7 +280,8 @@ def _handle_update(catalog, plan: EvolutionPlan, allow_drops: bool, allow_format
     if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
         db_apply.apply_diff_to_database(catalog, plan.identifier.db, plan.database_diff)
     else:
-        table = catalog.load_table(plan.identifier.fully_qualified_name)
+        # The table as planned: its transaction then fails if the schema or spec changed since it was diffed.
+        table = plan.target_table or catalog.load_table(plan.identifier.fully_qualified_name)
         table_apply.apply_diff_to_table(table, plan.table_diff, allow_drops, allow_format_upgrade)
 
 

@@ -6,7 +6,9 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
+from iceberg_schema_evolution.catalogs.local.local_catalog import apply_ddl_locally
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.apply.table_apply import apply_diff_to_table
 from iceberg_schema_evolution.plan.models import PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
@@ -145,3 +147,113 @@ def test_plan_drop_orphan_table(source_ice_catalog, target_ice_catalog, unique_d
 
     assert drop_plan.action == PlanAction.DROP
     assert drop_plan.desired_metadata is None
+
+
+_USER_EVENTS_COLUMNS = """
+    event_id   STRING NOT NULL,
+    event_time TIMESTAMP NOT NULL,
+    user_id    BIGINT NOT NULL,
+    category   STRING,
+    device     STRUCT<os: STRING, version: STRING>"""
+
+
+def _create_user_events(spark_session, catalog_name: str, db_name: str, columns: str) -> None:
+    apply_ddl_locally(spark_session, f"CREATE DATABASE IF NOT EXISTS {catalog_name}.{db_name}")
+    apply_ddl_locally(spark_session, f"DROP TABLE IF EXISTS {catalog_name}.{db_name}.user_events")
+    apply_ddl_locally(
+        spark_session,
+        f"CREATE TABLE {catalog_name}.{db_name}.user_events ({columns}) USING iceberg "
+        "PARTITIONED BY (days(event_time), bucket(16, user_id))",
+    )
+
+
+def _deploy_user_events_v1(spark_session, source_catalog, target_catalog, catalog_name: str, db_name: str) -> None:
+    """The target as an earlier run created it: v1 materialized by Spark, then created through PyIceberg."""
+    _create_user_events(spark_session, catalog_name, db_name, _USER_EVENTS_COLUMNS)
+    v1 = source_catalog.load_table(f"{db_name}.user_events")
+    target_catalog.create_namespace(db_name)
+    target_catalog.create_table(f"{db_name}.user_events", schema=v1.schema(), partition_spec=v1.spec())
+
+
+def _plan_and_apply_user_events(source_catalog, target_catalog, db_name: str):
+    loaded_ddls = build_loaded_ddls_from_catalog(source_catalog, db_name)
+    plans = filter_plans_for_db(build_evolution_plans(loaded_ddls, source_catalog, target_catalog), db_name)
+    tbl_plan = plans[1]
+    assert tbl_plan.identifier.table == "user_events"
+    if tbl_plan.action == PlanAction.UPDATE:
+        apply_diff_to_table(target_catalog.load_table(f"{db_name}.user_events"), tbl_plan.table_diff, allow_drops=False)
+    return tbl_plan
+
+
+def test_plan_top_level_add_beside_struct_column_plans_only_the_add(
+    spark_session, source_ice_catalog, target_ice_catalog, source_test_catalog_name, unique_db_name
+):
+    """
+    Scenario: The target has user_events with a STRUCT column; the schema file adds a top-level column.
+              Spark numbers the struct's fields afresh (6, 7 -> 7, 8), so they differ from the target's.
+    Result: Only the ADD is planned (no ALTER of the struct), it applies, and a re-plan is a NO_OP.
+    """
+    # given
+    _deploy_user_events_v1(
+        spark_session, source_ice_catalog, target_ice_catalog, source_test_catalog_name, unique_db_name
+    )
+    _create_user_events(
+        spark_session, source_test_catalog_name, unique_db_name, _USER_EVENTS_COLUMNS + ",\n    country STRING"
+    )
+    local_device = source_ice_catalog.load_table(f"{unique_db_name}.user_events").schema().find_field("device")
+    target_device = target_ice_catalog.load_table(f"{unique_db_name}.user_events").schema().find_field("device")
+    assert local_device.field_type != target_device.field_type  # the ids differ: the bug's precondition
+
+    # when
+    tbl_plan = _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name)
+
+    # then
+    schema_diff = tbl_plan.table_diff.schema_diff
+    assert tbl_plan.action == PlanAction.UPDATE
+    assert [c.name for c in schema_diff.columns_to_add] == ["country"]
+    assert schema_diff.columns_to_alter == []
+    assert schema_diff.nested_columns_to_add == []
+    assert schema_diff.columns_to_drop == []
+    assert schema_diff.unsupported_changes == []
+    assert tbl_plan.table_diff.partition_spec_changed is False
+
+    target_schema = target_ice_catalog.load_table(f"{unique_db_name}.user_events").schema()
+    assert target_schema.find_field("country").field_type == StringType()
+    assert _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name).action == (
+        PlanAction.NO_OP
+    )
+
+
+def test_plan_field_added_inside_struct_column_is_added_by_path(
+    spark_session, source_ice_catalog, target_ice_catalog, source_test_catalog_name, unique_db_name
+):
+    """
+    Scenario: The schema file adds a field to the STRUCT column (device.browser).
+    Result: A nested ADD by path, applied with update_schema; a re-plan is a NO_OP.
+    """
+    # given
+    _deploy_user_events_v1(
+        spark_session, source_ice_catalog, target_ice_catalog, source_test_catalog_name, unique_db_name
+    )
+    _create_user_events(
+        spark_session,
+        source_test_catalog_name,
+        unique_db_name,
+        _USER_EVENTS_COLUMNS.replace("version: STRING>", "version: STRING, browser: STRING>"),
+    )
+
+    # when
+    tbl_plan = _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name)
+
+    # then
+    schema_diff = tbl_plan.table_diff.schema_diff
+    assert tbl_plan.action == PlanAction.UPDATE
+    assert [path for path, _ in schema_diff.nested_columns_to_add] == [("device", "browser")]
+    assert schema_diff.columns_to_add == []
+    assert schema_diff.columns_to_alter == []
+
+    target_schema = target_ice_catalog.load_table(f"{unique_db_name}.user_events").schema()
+    assert target_schema.find_field("device.browser").field_type == StringType()
+    assert _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name).action == (
+        PlanAction.NO_OP
+    )

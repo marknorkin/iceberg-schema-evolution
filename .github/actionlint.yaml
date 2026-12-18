@@ -1,0 +1,8 @@
+# actionlint (https://github.com/rhysd/actionlint) configuration.
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      # GitHub's self-repository syntax (`uses: $/...`, GitHub changelog 2026-07-30), which zizmor's
+      # self-repository audit requires, is not known to actionlint 1.7.12 yet. Remove these once it is.
+      - 'reusable workflow call "\$/.+" at "uses" is not following the format'
+      - 'specifying action "\$/.+" in invalid format because ref is missing'

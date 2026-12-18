@@ -4,8 +4,9 @@ name: Dependency audit
 # images`), in two scopes:
 #   runtime     `--no-dev --extra sparkXY`: what the wheel and the line's image ship
 #   all-groups  `--all-groups --extra sparkXY`: plus the dev and test tools
+# and once over .github/release-tools/uv.lock (semantic-release, packaging, pip-audit itself), gated like all-groups.
 # Reusable only, called by:
-#   ci.yaml, on PRs     changed-only: audits only when the PR changes uv.lock (or this file), gate: all
+#   ci.yaml, on PRs     changed-only: audits only when the PR changes a uv.lock (or this file), gate: all
 #   ci.yaml, releases   (release.yaml reuses ci.yaml) always audits, gate: runtime; dev/test advisories are only reported,
 #                       so they never hold back a release
 #   upstream-canary.yaml, weekly: always audits, gate: all; a failure opens the canary issue
@@ -16,7 +17,7 @@ on:
   workflow_call:
     inputs:
       changed-only:
-        description: "Audit only when the PR changes uv.lock or this workflow (pull_request events only)."
+        description: "Audit only when the PR changes a uv.lock or this workflow (pull_request events only)."
         type: boolean
         default: false
       gate:
@@ -31,7 +32,6 @@ jobs:
   pip-audit:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     env:
-      PIP_AUDIT_VERSION: "2.10.1"
       PIP_AUDIT_ARGS: ""
     steps:
       - name: Checkout
@@ -50,8 +50,8 @@ jobs:
         run: |
           case "$GATE" in all|runtime) ;; *) echo "::error::gate must be 'all' or 'runtime', got '$GATE'"; exit 1 ;; esac
           if [ "$CHANGED_ONLY" = true ] && [ "$EVENT" = pull_request ] \
-              && git diff --quiet HEAD^1 HEAD -- uv.lock .github/workflows/dependency-audit.yaml; then
-            echo "uv.lock is unchanged in this PR: nothing to audit." | tee -a "$GITHUB_STEP_SUMMARY"
+              && git diff --quiet HEAD^1 HEAD -- uv.lock .github/release-tools/uv.lock .github/workflows/dependency-audit.yaml; then
+            echo "No uv.lock changed in this PR: nothing to audit." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "audit=false" >> "$GITHUB_OUTPUT"
           else
             echo "audit=true" >> "$GITHUB_OUTPUT"
@@ -66,7 +66,10 @@ jobs:
       - name: Set up uv
         if: steps.scope.outputs.audit == 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
+      # pip-audit itself (and its dependencies) comes from .github/release-tools/uv.lock, pinned and hashed.
       # The exports are fully pinned and hashed from uv.lock, so pip-audit checks them as they are (--no-deps) and
       # installs nothing (--disable-pip).
       - name: Audit uv.lock
@@ -79,26 +82,33 @@ jobs:
             | python -c 'import json,sys; print(" ".join(r["extra"] for r in json.load(sys.stdin)["include"]))')
           echo "Failing on: $GATE advisories." >> "$GITHUB_STEP_SUMMARY"
           status=0
+          # audit NAME SCOPE: pip-audit over requirements-NAME.txt. With gate=runtime only SCOPE=runtime can fail.
+          audit() {
+            echo "### $1" >> "$GITHUB_STEP_SUMMARY"
+            # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is a list of flags
+            if uv run --project .github/release-tools --frozen pip-audit --disable-pip --no-deps --progress-spinner off \
+                -r "requirements-$1.txt" -f markdown -o "audit-$1.md" $PIP_AUDIT_ARGS; then
+              echo "No known vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+            [ -f "audit-$1.md" ] && cat "audit-$1.md" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$GATE" = all ] || [ "$2" = runtime ]; then
+              status=1
+              echo "::error::pip-audit found vulnerable packages (or failed) in $1."
+            else
+              # all-groups includes the runtime packages: a runtime advisory shows up here too, so don't name a cause.
+              echo "::warning::pip-audit found vulnerable packages in $1 (reported only; gate=$GATE)."
+            fi
+          }
           for extra in $extras; do
             for scope in runtime all-groups; do
               if [ "$scope" = runtime ]; then groups=--no-dev; else groups=--all-groups; fi
               uv export --frozen --no-emit-project --format requirements-txt "$groups" --extra "$extra" \
                 -o "requirements-$extra-$scope.txt" > /dev/null
-              echo "### $extra, $scope" >> "$GITHUB_STEP_SUMMARY"
-              # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is a list of flags
-              if uvx "pip-audit==$PIP_AUDIT_VERSION" --disable-pip --no-deps --progress-spinner off \
-                  -r "requirements-$extra-$scope.txt" -f markdown -o "audit-$extra-$scope.md" $PIP_AUDIT_ARGS; then
-                echo "No known vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
-                continue
-              fi
-              [ -f "audit-$extra-$scope.md" ] && cat "audit-$extra-$scope.md" >> "$GITHUB_STEP_SUMMARY"
-              if [ "$GATE" = all ] || [ "$scope" = runtime ]; then
-                status=1
-                echo "::error::pip-audit found vulnerable packages (or failed) in $extra, $scope."
-              else
-                # all-groups includes the runtime packages: a runtime advisory shows up here too, so don't name a cause.
-                echo "::warning::pip-audit found vulnerable packages in $extra, $scope (reported only; gate=$GATE)."
-              fi
+              audit "$extra-$scope" "$scope"
             done
           done
+          uv export --project .github/release-tools --frozen --no-emit-project --format requirements-txt \
+            -o requirements-release-tools.txt > /dev/null
+          audit release-tools tools
           exit "$status"

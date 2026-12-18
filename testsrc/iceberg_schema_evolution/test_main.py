@@ -6,20 +6,26 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.schema import Schema
 from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
 
+from iceberg_schema_evolution import main as main_module
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
+from iceberg_schema_evolution.compat import tool_version
 from iceberg_schema_evolution.main import (
     _execute_plans,
+    _load_ddl_files,
     _report_changes,
     main,
     run_schema_evolution_pipeline,
 )
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan import plan_file
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
+from iceberg_schema_evolution.plan.plan_file import PlanFileError, StalePlanError
 
 
 @pytest.fixture
@@ -585,3 +591,202 @@ def test_main_says_nothing_about_termination_after_a_normal_run(pipeline_args, m
     assert code == 0
     assert "Completed Successfully" in text
     assert "Terminated" not in text
+
+
+# --- Plan files (dry-run --plan-out, apply --plan) -------------------------------------------------------------------
+
+
+def _two_tables_to_update(target, schemas_dir: Path, db: str) -> None:
+    """The target has t1 and t2 with one column; the schema files add a 'data' column to both."""
+    target.create_namespace(db, properties={"contact_team": "data-ops"})
+    for table in ("t1", "t2"):
+        target.create_table(f"{db}.{table}", schema=Schema(NestedField(1, "id", IntegerType())))
+        write_valid_yaml_configs(schemas_dir, db, table)
+
+
+def _columns(target, db: str, table: str) -> list[str]:
+    return [f.name for f in target.load_table(f"{db}.{table}").schema().fields]
+
+
+def _with_plan(args, mode: str, plan_out=None, plan=None):
+    args.mode, args.plan_out, args.plan = mode, plan_out, plan
+    return args
+
+
+def _run_fresh(args, console, source, target, spark):
+    """A run as the CLI makes it: on an empty local catalog (the tests share one Spark session between runs)."""
+    for namespace in source.list_namespaces():
+        for table in source.list_tables(namespace):
+            source.drop_table(table)
+        source.drop_namespace(namespace)
+    _run_pipeline(args, console, source, target, spark)
+
+
+def test_plan_file_round_trip_applies_the_reviewed_plan(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _two_tables_to_update(isolated_target_catalog, schemas_dir, unique_db_name)
+    first, second = schemas_dir.parent / "plan1.json", schemas_dir.parent / "plan2.json"
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(first)), console, *catalogs)
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(second)), console, *catalogs)
+
+    # Determinism: two dry-runs of the same files against the same target write byte-identical files.
+    assert first.read_bytes() == second.read_bytes()
+    assert _columns(isolated_target_catalog, unique_db_name, "t1") == ["id"]
+    assert "Plan written to" in console.export_text()
+
+    _run_fresh(_with_plan(pipeline_args, "apply", plan=str(first)), console, *catalogs)
+
+    assert "Plan file matches the target (sha256:" in console.export_text()
+    for table in ("t1", "t2"):
+        assert _columns(isolated_target_catalog, unique_db_name, table) == ["id", "data"]
+
+
+def test_plan_file_stale_target_applies_nothing(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    """The target changes between dry-run and apply: apply aborts before changing anything, for every table."""
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _two_tables_to_update(isolated_target_catalog, schemas_dir, unique_db_name)
+    plan = schemas_dir.parent / "plan.json"
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(plan)), console, *catalogs)
+
+    # Someone else changes one of the two tables.
+    with isolated_target_catalog.load_table(f"{unique_db_name}.t2").update_schema() as update:
+        update.add_column("added_elsewhere", StringType())
+
+    with pytest.raises(StalePlanError, match=rf"stale: the target catalog changed.*{unique_db_name}\.t2"):
+        _run_fresh(_with_plan(pipeline_args, "apply", plan=str(plan)), console, *catalogs)
+
+    assert _columns(isolated_target_catalog, unique_db_name, "t1") == ["id"]
+    assert _columns(isolated_target_catalog, unique_db_name, "t2") == ["id", "added_elsewhere"]
+    assert "Applying" not in console.export_text()
+
+
+def test_plan_file_from_other_schema_files_fails_before_spark(pipeline_args, console, tmp_path, unique_db_name):
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    write_valid_yaml_configs(schemas_dir, unique_db_name, "t1")
+    args = _with_plan(pipeline_args, "apply", plan=str(tmp_path / "plan.json"))
+    context = plan_file.plan_context(args, _load_ddl_files(args.schemas_dir, "yaml"), tool_version())
+    plan_file.write_plan_file(args.plan, plan_file.build_plan_document(context, []))
+    (schemas_dir / "t1_table.yaml").write_text((schemas_dir / "t1_table.yaml").read_text() + "\n# edited\n")
+
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        pytest.raises(StalePlanError, match="schema files changed"),
+    ):
+        run_schema_evolution_pipeline(args, console, allow_drops=False)
+    spark.assert_not_called()
+
+
+def test_plan_out_into_a_missing_directory_fails_before_spark(pipeline_args, console, tmp_path):
+    args = _with_plan(pipeline_args, "dry-run", plan_out=str(tmp_path / "missing" / "plan.json"))
+
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        pytest.raises(PlanFileError, match="its directory does not exist"),
+    ):
+        run_schema_evolution_pipeline(args, console, allow_drops=False)
+    spark.assert_not_called()
+
+
+def test_a_commit_race_after_the_plan_check_fails_that_table_and_reports_progress(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    """
+    The plan matched, then another writer changes a table before its commit: that table's transaction (built on the
+    table as planned) fails its requirements, the tables already committed stay, and the run says which is which.
+    """
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _two_tables_to_update(isolated_target_catalog, schemas_dir, unique_db_name)
+    plan = schemas_dir.parent / "plan.json"
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(plan)), console, *catalogs)
+
+    original = main_module._handle_update
+    order: list[str] = []
+
+    def racing_update(catalog, evolution_plan, *args):
+        order.append(evolution_plan.identifier.table)
+        if len(order) == 1:  # while the first table is applied, someone changes the other one
+            other = "t2" if evolution_plan.identifier.table == "t1" else "t1"
+            with isolated_target_catalog.load_table(f"{unique_db_name}.{other}").update_schema() as update:
+                update.add_column("racer", StringType())
+        return original(catalog, evolution_plan, *args)
+
+    with (
+        patch("iceberg_schema_evolution.main._handle_update", side_effect=racing_update),
+        pytest.raises(CommitFailedException),
+    ):
+        _run_fresh(_with_plan(pipeline_args, "apply", plan=str(plan)), console, *catalogs)
+
+    first, second = order
+    assert _columns(isolated_target_catalog, unique_db_name, first) == ["id", "data"]
+    assert _columns(isolated_target_catalog, unique_db_name, second) == ["id", "racer"]
+    text = console.export_text()
+    assert f"UPDATE {unique_db_name}.{first}" in text.split("Applied (")[1].split("\n")[0]
+    assert f"Failed: UPDATE {unique_db_name}.{second} (a single commit: none of it was applied)" in text
+    assert "Not attempted (0): -" in text
+
+
+def test_execute_plans_reports_applied_failed_and_pending_on_a_mid_run_failure():
+    out = Console(record=True, width=300, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.create_table.side_effect = [None, RuntimeError("boom")]
+    plans = [
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="a"),
+        _plan(PlanAction.DROP, IcebergSupportedObjectType.TABLE, table="skipped"),
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="b"),
+        _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE, db="old"),
+    ]
+    for p in plans:
+        p.desired_metadata = MagicMock(format_version=None, properties={})
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _execute_plans(out, catalog, plans, allow_drops=False)
+
+    text = out.export_text()
+    assert "Apply stopped part way." in text
+    assert "Applied (1): CREATE db.a\n" in text
+    assert "Failed: CREATE db.b (a single commit: none of it was applied)" in text
+    assert "Not attempted (1): DROP old\n" in text
+
+
+def test_a_failed_database_drop_says_its_tables_may_be_gone():
+    out = Console(record=True, width=300, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.drop_namespace.side_effect = RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        _execute_plans(out, catalog, [_plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE)], allow_drops=True)
+
+    assert "Failed: DROP db (tables inside it may already be dropped)" in out.export_text()
+
+
+@pytest.mark.parametrize("interrupt", [SystemExit(143), KeyboardInterrupt()])
+def test_an_interrupted_apply_still_reports_what_was_applied(interrupt):
+    """SIGTERM (SystemExit 143, from termination.sigterm_unwinds) or Ctrl-C part way: report, then re-raise as is."""
+    out = Console(record=True, width=300, file=io.StringIO())
+    catalog = MagicMock()
+    catalog.create_table.side_effect = [None, interrupt]
+    plans = [
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="a"),
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="b"),
+        _plan(PlanAction.CREATE, IcebergSupportedObjectType.TABLE, table="c"),
+    ]
+    for p in plans:
+        p.desired_metadata = MagicMock(format_version=None, properties={})
+
+    with pytest.raises(type(interrupt)) as raised:
+        _execute_plans(out, catalog, plans, allow_drops=False)
+
+    assert raised.value is interrupt
+    text = out.export_text()
+    assert "Applying CREATE on db.b... INTERRUPTED" in text
+    assert "Applied (1): CREATE db.a\n" in text
+    assert "Interrupted: CREATE db.b (its commit may or may not have completed)" in text
+    assert "Not attempted (1): CREATE db.c\n" in text

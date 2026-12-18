@@ -1,11 +1,14 @@
 # Iceberg Schema Evolution
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/marknorkin/iceberg-schema-evolution/badge)](https://scorecard.dev/viewer/?uri=github.com/marknorkin/iceberg-schema-evolution)
+
 A declarative schema evolution tool for Apache Iceberg tables. This utility automates the synchronization of a target Iceberg catalog with a set of local schema definitions (SQL or YAML). It is designed for CI/CD pipelines to safely apply schema changes (DDLs) to production data lakes.
 
 ## 🚀 Features
 
 * **Declarative Schema Management:** Define your desired state in local files (YAML or SQL).
 * **Dry-Run Capability:** Preview changes with a rich visual diff before applying them.
+* **Reviewed Plans:** `dry-run --plan-out` saves the plan; `apply --plan` applies it only if it is still exactly what was reviewed, and otherwise changes nothing.
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
@@ -28,7 +31,7 @@ The tool calculates the difference between your local definitions and the target
 | Feature | Create | Update | Drop | Notes                                                                                         |
 | :--- | :---: | :---: | :---: |:----------------------------------------------------------------------------------------------|
 | **Table** | ✅ | — | ✅ | Drops require `--allow-drops` flag.                                                           |
-| **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. |
+| **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. Fields inside `STRUCT`s (also in `ARRAY` elements and `MAP` values) are compared by name and evolved the same way, by path (e.g. `device.browser`). Changing a column's kind (`STRUCT` to `STRING`, `ARRAY` to `MAP`) or a map's key fails. |
 | **Partitioning**| ✅ | ✅ | — | Partition specs can be evolved (e.g., changing from `days` to `months`).                      |
 | **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. |
 | **Format version** | ✅ | ✅ | — | Diffed **only when declared** (`'format-version'` in `TBLPROPERTIES` / YAML `properties`). Upgrades require `--allow-format-upgrade`; downgrades fail. Max v2 (PyIceberg). |
@@ -59,13 +62,16 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
 **Stopping a run:** on SIGTERM (`docker stop`, Kubernetes, `timeout`, a cancelled CI job) the tool prints
 `Terminated by SIGTERM.`, stops its local Spark session, removes its private working directory and exits with code
 143. Tables already committed keep their changes (see Atomicity below). A SIGTERM that arrives while Spark is starting
-takes effect once it has started: about a second with the Docker image or `SCHEMA_EVOLUTION_JARS_DIR`, but on a pip
-install with an empty Ivy cache, starting includes downloading the Spark jars. If a short grace period runs out first
-and the tool is killed (SIGKILL), its working directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you)
-is left behind and can be deleted. Pre-fetching the jars (see
-[Corporate & air-gapped networks](#-corporate--air-gapped-networks)) avoids the wait.
+takes effect once it has started, about a second later. (On a pip install's first run, the jar download comes before
+that and stops at once.) With the `spark.jars.packages` Ivy opt-in and an empty Ivy cache, though, starting includes
+downloading the Spark jars. If a short grace period runs out first and the tool is killed (SIGKILL), its working
+directory (`$TMPDIR/iceberg-schema-evolution-*`, readable only by you) is left behind and can be deleted.
 
-**Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables: if a later table fails, earlier tables keep their changes.
+**Security:** schema files are processed next to the target credentials, so treat them like code. For the trust
+boundaries, the read-only and read-write access each mode needs, credential handling and safe CI setup, see
+[docs/security.md](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+**Atomicity:** all changes to one table (schema, properties, partitioning, format version) are committed as one new metadata file with a compare-and-swap on the catalog pointer: all of them or none, and a concurrent commit makes the run fail instead of overwriting it. A run is **not** atomic across tables (the JDBC catalog has no multi-table transaction): if a later table fails, earlier tables keep their changes. The run then lists what was applied, what failed and what was not attempted, and exits 1; fix the cause and run again, and the new plan holds only what is still missing.
 
 ## 📥 Installation
 
@@ -86,7 +92,9 @@ iceberg-schema-evolution --version   # the installed Python/PySpark/PyIceberg st
 ```
 
 On first use, the pip install downloads two pinned Spark jars from Maven Central (the Iceberg runtime for the
-installed pyspark's line and SQLite JDBC). The Docker image already contains them. For offline setups and mirrors, see
+installed pyspark's line and SQLite JDBC), checks their SHA-256 and keeps them in
+`~/.cache/iceberg-schema-evolution/jars/` (or under `$XDG_CACHE_HOME`); every later run checks them again and needs no
+network for them. The Docker image already contains them. For offline setups and mirrors, see
 [Corporate & air-gapped networks](#-corporate--air-gapped-networks).
 
 **Which version should I use?** Image tags, pip extras, the support matrix of each release, table format
@@ -231,6 +239,30 @@ iceberg-schema-evolution ... --max-format-version 1 jdbc ...
 
 In Docker: `-e MAX_FORMAT_VERSION=1`.
 
+#### 6. Apply Exactly the Reviewed Plan (Plan Files)
+Without a plan file, `apply` plans again when it runs, so what it does can differ from the dry-run someone reviewed
+(the target or the files may have changed in between). Save the plan with the dry-run, and give it to the apply:
+
+```bash
+iceberg-schema-evolution ... --mode dry-run --plan-out plan.json jdbc ...   # review the output
+iceberg-schema-evolution ... --mode apply   --plan     plan.json jdbc ...   # same schema files, target and flags
+```
+
+`apply --plan` still recomputes the plan, and it applies the recomputed plan only if it equals the saved one. A plan
+file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses and
+changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
+stale`), if the plan was made for another target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
+other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
+version wrote it (no migration; run the dry-run again). After that check each table is
+committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
+meantime.
+
+The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
+the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and
+`--spark-conf` are left out), so it can be stored as a CI artifact and shown to reviewers. It does hold your table
+and column names and property values. In Docker: `-e PLAN_OUT=/plan/plan.json` for the dry-run, `-e
+PLAN=/plan/plan.json` for the apply, with a directory mounted at `/plan`.
+
 ### Docker
 
 The image builds the same command from environment variables (see `docker-entrypoint.sh` for the full list):
@@ -261,7 +293,8 @@ whitespace (no quoting, no globbing); don't put secrets in it.
 
 * **Deploying schemas from your own repository:** see
   [`examples/github-actions/deploy-schemas.yaml`](examples/github-actions/deploy-schemas.yaml). A dry-run job
-  shows the plan, and an apply job runs behind a GitHub Environment approval gate.
+  shows the plan and saves it as an artifact, and an apply job runs behind a GitHub Environment approval gate and
+  applies that plan only if it is still current (plan files, above).
 * **Other CI systems** (GitLab CI, Jenkins, Argo, K8S Jobs): run the Docker image with the environment
   variables above. It needs no Java, Maven or PyPI access at runtime.
 
@@ -271,23 +304,32 @@ Every external dependency can be redirected to a mirror or removed:
 
 | What | Default | Mirror / offline option |
 |---|---|---|
-| HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are passed through to Spark's JVM automatically |
-| Spark jars (pip install) | Maven Central via Ivy, at first run | `--spark-conf spark.jars.repositories=https://nexus.example.com/maven`, or `--spark-conf spark.jars.ivySettings=/path/ivysettings.xml` |
+| HTTP(S) proxy | none | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` are used for the jar download on a pip install's first run, and passed through to Spark's JVM |
+| Spark jars (pip install) | Maven Central, at first run, SHA-256-verified into `~/.cache/iceberg-schema-evolution/jars/` | `export MAVEN_REPO_URL=https://nexus.example.com/maven` (a login can go in the URL: `https://user:token@host/path`) |
 | Spark jars, fully offline | | `python -m iceberg_schema_evolution.jars fetch --dest ./jars [--spark-line 3.5] [--repo URL]` on a connected host (or download `spark-jars-<tag>-spark<line>.tar.gz` from the GitHub Release), copy it over, then `export SCHEMA_EVOLUTION_JARS_DIR=./jars`. The jars depend on the Spark line: fetch again after switching pyspark lines |
 | Python packages | PyPI | the usual `PIP_INDEX_URL` / `UV_DEFAULT_INDEX` |
 | Docker image | `ghcr.io` | mirror it into your registry, or build your own (next section) |
-| Custom CA | system trust store | Python: `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
+| Custom CA | system trust store | Python (including the jar download): `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`; JVM: import into the Java truststore |
 
 The jars are pinned by version and SHA-256 per Spark line (`SPARK_LINES`) in
-[`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). Both the fetch
-helper and `SCHEMA_EVOLUTION_JARS_DIR` check them against that list, and a missing jar fails fast with a clear error.
+[`catalogs/local/config.py`](src/iceberg_schema_evolution/catalogs/local/config.py). The fetch helper
+checks each download against its SHA-256, and a pip install checks its cached jars again on every run. A 404 is retried
+twice with a random query parameter that gets past a CDN's cached answer (Maven Central's CDN has answered 404 for a
+jar that exists); other client errors are not retried. With
+`SCHEMA_EVOLUTION_JARS_DIR`, a missing jar fails fast with a clear error, but the hashes are not checked again at run
+time, so keep that directory writable only by you. Resolving the jars through Spark's Ivy instead is an explicit
+opt-in that checks no hash: `--spark-conf spark.jars.packages=$(python -m iceberg_schema_evolution.jars packages)`
+(the value must include those two jars), plus `spark.jars.repositories` or `spark.jars.ivySettings` for a mirror.
+Upgrading from a release that used Ivy by default: replace a `spark.jars.repositories` mirror with `MAVEN_REPO_URL`
+(the run fails at once with a message if you don't); see
+[docs/security.md](docs/security.md#spark-jars-maven--ivy).
 `python -m iceberg_schema_evolution.jars list` prints them in `SHA256SUMS` format.
 
 ### Building your own image
 
 ```bash
-docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI + Maven Central
-docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-bookworm -t schema-evolution:spark3.5 .
+docker build -t schema-evolution:local .            # from source, default Spark line: needs PyPI, Maven Central, deb.debian.org
+docker build --build-arg SPARK_LINE=3.5 --build-arg PYTHON_IMAGE=python:3.11-slim-trixie -t schema-evolution:spark3.5 .
 ```
 
 Mirrors are passed as BuildKit **secrets**, so URLs and credentials never land in a layer or in the image history.
@@ -297,11 +339,15 @@ Base images can be pointed at your registry:
 docker build \
   --secret id=pypi_index_url,src=./pypi_index_url \
   --secret id=maven_repo_url,src=./maven_repo_url \
-  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-bookworm \
+  --build-arg PYTHON_IMAGE=registry.example.com/python:3.11-slim-trixie \
   --build-arg JAVA_IMAGE=registry.example.com/eclipse-temurin:17-jre \
   --build-arg UV_IMAGE=registry.example.com/astral-sh/uv:0.13.10 \
   -t schema-evolution:local .
 ```
+
+The build also runs `apt-get upgrade` to pick up Debian security fixes newer than the base image. It uses the base
+image's own apt sources, so a `PYTHON_IMAGE` from your registry whose sources name your Debian mirror needs no
+access to deb.debian.org.
 
 To use a published wheel or jars your security team has vetted instead of building them, pass them as named contexts:
 
@@ -345,6 +391,13 @@ Dependency changes follow the same rules; [docs/versioning.md](docs/versioning.m
 with no stored tokens) and bakes it into one multi-arch image per Spark line on GHCR, each with its SHA-256-verified
 Spark jars. It attaches a jars bundle per line, `compatibility.json` and `SHA256SUMS` to the GitHub Release, and adds a
 compatibility table to the release notes.
+
+## 🔒 Security
+
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). The security model is in
+[docs/security.md](docs/security.md).
+Release files and images carry signed build provenance, and the PyPI files PEP 740 attestations:
+[how to verify them](docs/security.md#verifying-a-release).
 
 ## 📄 License
 

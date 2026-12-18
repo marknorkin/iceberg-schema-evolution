@@ -1,6 +1,9 @@
 import logging
+from typing import Any
 
+from pyiceberg.partitioning import PartitionField
 from pyiceberg.table import Table, Transaction
+from pyiceberg.transforms import Transform, VoidTransform
 
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 
@@ -17,6 +20,7 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
         logger.info(f"No changes detected for table {table.name()} to apply.")
         return
 
+    _check_schema_changes_supported(table, diff)
     _check_format_version_change_allowed(table, diff, allow_format_upgrade)
 
     logger.info(f"Starting transaction for table {table.name()}...")
@@ -54,7 +58,7 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
         # 3. Apply Partition Spec Changes
         if diff.partition_spec_changed:
             logger.info("  - Updating partition spec...")
-            _apply_partition_changes(table, diff, txn)
+            _apply_partition_changes(diff, txn)
 
         # 4. Apply Sort Order Changes
         if diff.sort_order_changed:
@@ -65,6 +69,17 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
             )
 
     logger.info(f"Transaction committed successfully for {table.name()}.")
+
+
+def _check_schema_changes_supported(table: Table, diff: TableDiff) -> None:
+    # Planning already fails on these (plan._check_schema_changes_supported); kept for diffs built elsewhere.
+    unsupported = diff.schema_diff.unsupported_changes
+    if unsupported:
+        details = "\n".join(f"  - {change}" for change in unsupported)
+        raise RuntimeError(
+            f"Table '{table.name()}' has schema changes Iceberg cannot make in place:\n{details}\n"
+            "Keep the target's type for these columns, or add a new column with the new type instead."
+        )
 
 
 def _check_format_version_change_allowed(table: Table, diff: TableDiff, allow_format_upgrade: bool) -> None:
@@ -89,6 +104,8 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
         # A. Add Missing Columns
         for col in diff.schema_diff.columns_to_add:
             schema_txn.add_column(path=col.name, field_type=col.field_type, doc=col.doc, required=col.required)
+        for path, col in diff.schema_diff.nested_columns_to_add:
+            schema_txn.add_column(path=path, field_type=col.field_type, doc=col.doc, required=col.required)
 
         # B. Remove Extra Columns
         for col_name in diff.schema_diff.columns_to_drop:
@@ -105,27 +122,80 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
                 schema_txn.update_column(col_name, required=mismatch["required"])
 
 
-def _apply_partition_changes(table: Table, diff: TableDiff, txn: Transaction) -> None:
+def _apply_partition_changes(diff: TableDiff, txn: Transaction) -> None:
+    """
+    Changes only the partition fields that differ. The spec and schema are read from the transaction, so a column
+    added earlier in it can be partitioned by. Fields are matched by source column name and transform (unique within a
+    spec), as in table_diff._partition_fields: the longest prefix of the desired spec found in the current spec, in
+    order, is kept (field ids too), a kept field whose name differs is renamed, every other current field is removed
+    and the rest of the desired spec is added. A rename onto a name the spec already holds (a void field's, or a
+    swap) is applied as remove + add instead.
+
+    Removing everything and re-adding it fails on format v1, where a removed field stays in the spec as a 'void'
+    transform under its old name, and on any version when an added field reuses a removed or renamed field's name.
+    Such a plan is applied as two spec updates in the same transaction (one commit): removals and renames, then the
+    additions. PyIceberg then renames a v1 void field out of the way ('<name>_<field id>') when its name is added again.
+    """
     if not diff.desired_partition_spec or not diff.desired_schema:
         logger.info("  ! Warning: Partition changed but missing desired spec/schema info. Skipping.")
         return
 
+    desired = [_desired_partition_field(diff, field) for field in diff.desired_partition_spec.fields]
+    current_schema = txn.table_metadata.schema()
+    current_spec_fields = txn.table_metadata.spec().fields
+    names_in_spec = {field.name for field in current_spec_fields}  # void fields included
+    current = [
+        (current_schema.find_column_name(field.source_id), str(field.transform), field.name)
+        for field in current_spec_fields
+        if not isinstance(field.transform, VoidTransform)
+    ]
+
+    kept: list[int] = []
+    renames: dict[str, str] = {}
+    for column_name, transform, name in desired:
+        start = kept[-1] + 1 if kept else 0
+        match = next((i for i in range(start, len(current)) if current[i][:2] == (column_name, str(transform))), None)
+        if match is None:
+            break
+        current_name = current[match][2]
+        if current_name != name:
+            if name in names_in_spec:
+                break
+            renames[current_name] = name
+        kept.append(match)
+    to_remove = [name for i, (_, _, name) in enumerate(current) if i not in kept]
+    to_add = desired[len(kept) :]
+
+    logger.info(
+        f"  - Partition fields: keeping {len(kept)}, renaming {renames}, removing {to_remove}, "
+        f"adding {[name for _, _, name in to_add]}"
+    )
+    if {name for _, _, name in to_add} & (set(to_remove) | set(renames)):
+        _update_spec(txn, to_remove, renames, [])
+        to_remove, renames = [], {}
+    _update_spec(txn, to_remove, renames, to_add)
+
+
+def _update_spec(
+    txn: Transaction,
+    to_remove: list[str],
+    renames: dict[str, str],
+    to_add: list[tuple[str, Transform[Any, Any], str]],
+) -> None:
     with txn.update_spec() as spec_txn:
-        # 1. Clear existing fields
-        current_field_names = {f.name for f in table.spec().fields}
-        for field_name in current_field_names:
-            spec_txn.remove_field(field_name)
+        for old_name, new_name in renames.items():
+            spec_txn.rename_field(old_name, new_name)
+        for name in to_remove:
+            spec_txn.remove_field(name)
+        for column_name, transform, name in to_add:
+            spec_txn.add_field(source_column_name=column_name, transform=transform, partition_field_name=name)
 
-        # 2. Add Desired Fields
-        for field in diff.desired_partition_spec.fields:
-            try:
-                # Map Source ID -> Column Name (Critical for portability)
-                source_col = diff.desired_schema.find_field(field.source_id)
-                column_name = source_col.name
 
-                spec_txn.add_field(
-                    source_column_name=column_name, transform=field.transform, partition_field_name=field.name
-                )
-            except ValueError:
-                logger.error(f"  ! Error: Could not resolve partition field source_id={field.source_id}")
-                raise
+def _desired_partition_field(diff: TableDiff, field: PartitionField) -> tuple[str, Transform[Any, Any], str]:
+    # Source id -> full dotted column name ('device.os', not the leaf 'os'): ids are not portable
+    column_name = diff.desired_schema.find_column_name(field.source_id) if diff.desired_schema else None
+    if column_name is None:
+        raise ValueError(
+            f"Partition field '{field.name}': no column with field id {field.source_id} in the desired schema"
+        )
+    return column_name, field.transform, field.name

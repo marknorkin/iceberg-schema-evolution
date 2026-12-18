@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -62,6 +64,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -69,13 +73,15 @@ jobs:
           python-version: ${{ env.PYTHON }}
 
       - name: Set up Java (Temurin 17)
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
       - name: Install, then upgrade past the caps
         run: |
@@ -88,7 +94,7 @@ jobs:
 
   audit:
     # Always audits; any advisory (runtime or dev/test) fails it and opens the issue.
-    uses: ./.github/workflows/dependency-audit.yaml
+    uses: $/.github/workflows/dependency-audit.yaml
     with:
       gate: all
 
@@ -99,10 +105,10 @@ jobs:
       || needs.audit.result == 'failure')
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
-      issues: write
+      issues: write # open or comment on the upstream-canary issue
     steps:
       - name: Download the report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: upstream-report
 

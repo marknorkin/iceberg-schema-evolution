@@ -82,13 +82,17 @@ the pull request.
      exit code and test. Say why a path does not apply when you skip it.
    - **Design:** the pipeline (load, materialize, read, plan, apply); Spark only for local validation; every target
      read and write through PyIceberg; no duplicated logic; no needless complexity.
-   - **Data platform:** Iceberg semantics (field ids, type promotion, partition and sort-order evolution, format
-     versions), idempotency, "diff only what is declared", catalog-managed properties.
-   - **Security:** secrets never logged or passed to the JVM; input validated at the boundary; fail closed; no new
-     dependency without a reason; pinned versions and hashes kept.
+   - Check **Iceberg semantics** for nested field matching by name, type promotion, partition changes including
+     v1 `void` fields, sort order only on create and format versions. Check idempotency, "diff only what is
+     declared" and catalog-managed properties. Verify that `apply --plan` rejects drift or invalid input before
+     any writes.
+   - Check **security** by tracing inputs and secrets. Reject secrets in logs or the JVM, validation that fails
+     open, unjustified dependencies and lost pins or hashes. Check default jar verification before JVM startup
+     and explicit opt-in for unverified Ivy resolution.
    - **Tests:** correct assertions; no sleeps or network in unit tests; no new warnings; e2e marked.
-   - **DevOps and docs:** CI, Dockerfile, entrypoint and release changes are consistent; docs match the behavior;
-     the commit prefix matches the release effect.
+   - Review **DevOps and docs** against `AGENTS.md` and `docs/security.md`. Check that CI, Dockerfile, entrypoint
+     and release steps agree. For workflow changes, review action pins, permissions and results from `actionlint`
+     and `zizmor`. Verify that docs match behavior and the commit prefix matches the release effect.
 5. In rounds 2 and final, first decide every finding with status `responded`:
    `wf verify-finding --attempt <attempt> --id <id> --result verified|accepted|wont-fix|reopened --note
    "<evidence>"`. `wont-fix` is only for minor findings and recommendations. In a final review, also decide every

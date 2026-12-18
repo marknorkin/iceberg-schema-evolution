@@ -1,0 +1,18 @@
+# Tools the workflows run with a write token or as a gate: python-semantic-release and packaging (release.yaml),
+# pip-audit (dependency-audit.yaml). They are a project of their own, with their own uv.lock (exact versions and
+# hashes), so their dependency caps never constrain the resolution of the tool itself (the repo root's uv.lock).
+# Run from the repo root, so semantic-release still reads the root pyproject.toml:
+#   uv run --project .github/release-tools --frozen semantic-release ...
+# Dependabot bumps this lock (chore(deps):, no release).
+[project]
+name = "release-tools"
+version = "0"
+requires-python = ">=3.11"
+dependencies = [
+    "packaging>=26.4",
+    "pip-audit>=2.10.1",
+    "python-semantic-release>=10.7.0",
+]
+
+[tool.uv]
+package = false

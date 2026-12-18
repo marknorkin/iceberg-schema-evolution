@@ -37,7 +37,7 @@ docker pull ghcr.io/OWNER/REPO:X.Y.Z            # the default (newest) Spark lin
 | `latest` | every stable release | never pin it |
 | `X.Y.Z-beta.N[-sparkA.B]` | never | prereleases (see [Testing a new version](#testing-a-new-version-before-it-is-released)) |
 
-Python, PyIceberg and Java aren't in the tag: inside the image they are internal. Renovate treats the `-sparkA.B`
+Python, PyIceberg, Java and the Debian release (trixie) aren't in the tag: inside the image they are internal. Renovate treats the `-sparkA.B`
 suffix as a compatibility axis (like `python:3.12-slim`), so it only proposes updates within your line.
 
 ### pip
@@ -141,12 +141,32 @@ Release notes, generated from the commits.
 
 | Change | Commit | Bump |
 |---|---|---|
-| Upstream patch: pyspark 3.5.7→3.5.8, pyiceberg x.y.1, Iceberg runtime patch | `fix(deps):` | patch |
+| Upstream patch: pyspark 3.5.7→3.5.8, pyiceberg x.y.1, Iceberg runtime patch; the images' base (`PYTHON_IMAGE` in `compat.py`, e.g. a new Debian release) | `fix(deps):` | patch |
 | New Spark line or Python; widened PyIceberg/sqlglot range; new Iceberg minor | `feat(deps):` | minor |
 | Dropped Spark line or Python, raised Java minimum, new default line, changes to CLI, env, YAML, exit codes or plan output | `feat(deps)!:` / `BREAKING CHANGE:` | minor on 0.x, major from 1.0 |
 | Dev/test dependencies, workflows | `chore(deps):` / `ci:` | none |
 
 Bots that bump runtime dependencies (Renovate, Dependabot) must use `fix(deps)`, or the bump never ships.
+
+[`.github/dependabot.yml`](../.github/dependabot.yml) does this. Every Monday it opens one grouped PR per ecosystem,
+skipping releases younger than 7 days (security updates skip that wait):
+
+| Ecosystem | Updates | Commit |
+|---|---|---|
+| uv, runtime dependencies, direct and transitive | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
+| uv, dev/test groups | `uv.lock` only | `chore(deps):` |
+| uv, release tools (`.github/release-tools/uv.lock`: semantic-release, packaging, pip-audit) | that lock only | `chore(deps):` |
+| GitHub Actions (workflows, `.github/actions/*`) | SHA pin and its `# vX.Y.Z` comment | `ci:` |
+| Docker | literal `FROM` images only; the Dockerfile's ARG base images are not seen | `fix(deps):` |
+
+The release tools are a separate project with their own lock, so their dependency caps never hold back what ships.
+The dev/test split relies on Dependabot classifying uv dependency groups as development. If it doesn't, those bumps
+also come as `fix(deps):` and cut a patch release: harmless, since nothing that should ship is left out.
+
+Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above), the uv
+version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by
+`test_workflows.py`), the images' base (`PYTHON_IMAGE` in `compat.py` and the Dockerfile default, kept equal by
+`test_compat.py`) and Trivy (version and sha256 in `.github/actions/setup-trivy`).
 
 ### Adding or changing a version
 
@@ -173,6 +193,33 @@ Push the change to a `beta/<topic>` branch (or `alpha/<topic>`). The release wor
 `X.Y.Z-beta.N[-sparkA.B]`. No floating tag moves. The person who asked for the version can try it on their platform
 before it reaches `main`.
 
+A push that changes nothing outside `.github/` (only workflows, or an empty commit) doesn't start the release
+workflow (`paths-ignore`). Start it by hand: `gh workflow run release.yaml --ref beta/<topic>`. Like every release, a
+prerelease waits for approval in the `pypi` and `release` environments.
+
+### How a release is published
+
+[`release.yaml`](../.github/workflows/release.yaml) runs the tests, then:
+
+1. semantic-release pushes the tag `vX.Y.Z` (nothing else). There is a release when the branch's next version
+   (`semantic-release version --print-tag`) has no tag yet; tags of other branches, such as a `beta/*` prerelease, don't
+   count.
+2. The wheel, sdist and jar bundles are built from the tag, `SHA256SUMS` is written, a signed build provenance
+   attestation is created for all of them, and the files are handed to the publish jobs (workflow artifacts).
+3. The GitHub Release is created as a draft with semantic-release's notes plus the compatibility table, the assets are
+   uploaded, and only then is it published, as the release job's last step. Assets are never replaced, and with
+   Immutable Releases on, nothing about a published release can change.
+4. After approval in the `pypi` environment: PEP 740 attestations, then `uv publish`. After approval in the `release`
+   environment: one image per Spark line, each with a signed provenance attestation pushed next to it.
+
+How to check all of this: [security.md](security.md#verifying-a-release).
+
+If steps 2–3 fail, the tag exists but nothing is public yet. Re-run the workflow on the same commit
+(`gh run rerun <run-id> --failed`): it sees that the commit's tag has no published GitHub Release (a draft or none),
+deletes the leftover draft and finishes that release. Step 4 starts only once the release job has succeeded, so if it
+fails, re-run only the failed publish jobs. A later commit never resumes an older tag: if the fix needs a new commit, it ships as the
+next version, and the unfinished one stays unpublished (delete its draft).
+
 ### Upstream canary
 
 [`upstream-canary.yaml`](../.github/workflows/upstream-canary.yaml) runs weekly and keeps a single issue
@@ -185,11 +232,12 @@ published against an unchanged lock still opens the issue.
 ### Dependency audit
 
 [`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml) runs `pip-audit` over `uv.lock` for each Spark
-line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools).
+line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools),
+and over `.github/release-tools/uv.lock` (the release and audit tools), which fails like the all-groups scope.
 
 | Where | When it audits | What fails it |
 |---|---|---|
-| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes `uv.lock` | any advisory |
+| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes a `uv.lock` (root or `.github/release-tools`) or `dependency-audit.yaml` | any advisory |
 | `ci.yaml` in a release | always | a runtime advisory; dev/test ones are only reported |
 | `upstream-canary.yaml`, weekly | always | any advisory (opens the canary issue) |
 

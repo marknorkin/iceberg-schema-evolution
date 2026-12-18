@@ -1,7 +1,7 @@
 import logging
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import metadata
@@ -207,7 +207,7 @@ class LocalRunDir:
 
 
 @contextmanager
-def local_run_dir() -> Iterator[LocalRunDir]:
+def local_run_dir() -> Generator[LocalRunDir, None, None]:
     """
     Creates the run's directory with tempfile.mkdtemp (a fresh, unpredictable name, mode 0700, owned by this user),
     and removes it on exit, whether the run succeeded or not.

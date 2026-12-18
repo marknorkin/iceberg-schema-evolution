@@ -1,5 +1,6 @@
 import json
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -83,6 +84,15 @@ def test_image_matrix_has_one_default_image_per_line():
     assert [r["spark"] for r in rows if r["default"]] == [DEFAULT_SPARK_LINE.spark]
     assert all(r["python"] == line.pythons[-1] for r, line in zip(rows, SPARK_LINES, strict=True))
     assert rows[0]["suffix"] == "-spark3.5"
+    assert all(r["python_image"] == f"python:{r['python']}-slim-trixie" for r in rows)
+
+
+def test_dockerfile_default_base_is_the_default_lines_image():
+    """`docker build .` must build what release.yaml builds for the default line, on the same base."""
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    default = next(r for r in compat.image_matrix()["include"] if r["default"])
+    assert re.search(rf"^ARG PYTHON_IMAGE={re.escape(default['python_image'])}$", dockerfile, re.MULTILINE)
+    assert re.search(rf"^ARG SPARK_LINE={re.escape(default['spark'])}$", dockerfile, re.MULTILINE)
 
 
 def test_manifest_describes_the_release():

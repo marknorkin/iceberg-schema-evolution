@@ -1,15 +1,28 @@
 # Example: deploy Iceberg schemas from *your* repository with this tool.
 #
 # Copy this to .github/workflows/ in the repository that holds your schema files.
-# Flow: a dry-run job shows the plan, then an apply job waits behind a GitHub
-# Environment approval gate.
+# Flow: a dry-run job shows the plan and saves it as an artifact (--plan-out), then an apply
+# job waits behind a GitHub Environment approval gate and applies exactly that plan (--plan):
+# if the target, the schema files or the flags changed since the dry-run, apply changes nothing
+# and fails ("Saved plan is stale"); run the workflow again to get a fresh plan to review.
+# The plan file holds no secrets, and apply only compares it with the plan it recomputes, so
+# a tampered artifact can only make apply refuse. Reviewers can match the plan digest in the
+# dry-run's job summary with the one the apply job prints.
 #
 # Configure in that repository:
 #   Environments: two per target, e.g. "prod-plan" (no reviewers, used by dry-run) and
 #                 "prod" (required reviewers, used by apply). Environment secrets are only
-#                 visible to jobs that reference the environment, so both hold:
+#                 visible to jobs that reference the environment. Both hold:
 #     variables: TARGET_CATALOG_NAME, JDBC_URI, WAREHOUSE, S3_ENDPOINT, S3_REGION (optional)
+#                with the SAME values in both: they identify the target, which is part of the plan,
+#                so any difference (e.g. a read-replica host for the dry-run) makes every apply fail
+#                with "made for a different target catalog". Defining them once at repository level
+#                (or in only one place per target) keeps them from drifting apart.
 #     secrets:   DB_USER, DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY
+#                with DIFFERENT values: "prod-plan" holds READ-ONLY credentials (SELECT on the catalog
+#                tables, object-store read), and only the gated "prod" holds the write credentials.
+#                Credentials are not part of the plan. Limit "prod"'s
+#   deployment branches to your default branch. See docs/security.md in the tool's repo.
 #   JDBC_URI is a plain variable, so keep credentials out of it: the tool merges DB_USER/DB_PASSWORD
 #   into it. With OIDC (aws-actions/configure-aws-credentials), leave S3_ACCESS_KEY/S3_SECRET_KEY unset and add
 #   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION to both docker run steps:
@@ -50,20 +63,32 @@ env:
 jobs:
   dry-run:
     runs-on: ubuntu-latest # or self-hosted, if the catalog is only reachable from your network
-    environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding the same vars/secrets
+    environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding read-only credentials
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Dry run
+        # The flags are part of the plan: apply must run with the same ones, so set them here too.
+        # --user: the container writes the plan file into a directory the runner user owns.
         run: |
-          docker run --rm \
+          mkdir -p "$RUNNER_TEMP/plan"
+          docker run --rm --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
-            -e MODE=dry-run -e DDL_FORMAT -e NO_COLOR=1 \
+            -v "$RUNNER_TEMP/plan:/plan" \
+            -e MODE=dry-run -e PLAN_OUT=/plan/plan.json \
+            -e ALLOW_DROPS -e ALLOW_FORMAT_UPGRADE -e DDL_FORMAT -e NO_COLOR=1 \
             -e SCHEMAS_GIT_SHA="$GITHUB_SHA" \
             -e TARGET_CATALOG_NAME -e JDBC_URI -e WAREHOUSE -e S3_ENDPOINT -e S3_REGION \
             -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \
             "$IMAGE"
+          digest=$(grep -oE '^  "digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json" | cut -d'"' -f4)
+          echo "Schema plan for \`$TARGET_CATALOG_NAME\`: \`$digest\` (see the Dry run log for the changes)" \
+            >> "$GITHUB_STEP_SUMMARY"
         env:
+          ALLOW_DROPS: ${{ inputs.allow_drops }}
+          ALLOW_FORMAT_UPGRADE: ${{ inputs.allow_format_upgrade }}
           TARGET_CATALOG_NAME: ${{ vars.TARGET_CATALOG_NAME }}
           JDBC_URI: ${{ vars.JDBC_URI }}
           WAREHOUSE: ${{ vars.WAREHOUSE }}
@@ -74,18 +99,37 @@ jobs:
           S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
           S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
 
+      - name: Save the plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: schema-plan
+          path: ${{ runner.temp }}/plan/plan.json
+          if-no-files-found: error
+          retention-days: 7 # longer than an approval may wait in practice; a stale plan is refused anyway
+
   apply:
     needs: dry-run
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }} # required reviewers configured here = approval gate
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Apply
+      - name: Fetch the reviewed plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: schema-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Apply the reviewed plan
+        # Recomputes the plan and applies it only if it equals the reviewed one; otherwise nothing is changed.
         run: |
           docker run --rm \
             -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
-            -e MODE=apply -e ALLOW_DROPS -e ALLOW_FORMAT_UPGRADE -e DDL_FORMAT -e NO_COLOR=1 \
+            -v "$RUNNER_TEMP/plan:/plan:ro" \
+            -e MODE=apply -e PLAN=/plan/plan.json \
+            -e ALLOW_DROPS -e ALLOW_FORMAT_UPGRADE -e DDL_FORMAT -e NO_COLOR=1 \
             -e SCHEMAS_GIT_SHA="$GITHUB_SHA" \
             -e TARGET_CATALOG_NAME -e JDBC_URI -e WAREHOUSE -e S3_ENDPOINT -e S3_REGION \
             -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \

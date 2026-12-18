@@ -168,6 +168,9 @@ Before communicating with the production catalog, the tool hydrates a **transien
 * **Mechanism:** It translates the plan into atomic Iceberg Transaction API calls (e.g., `update_schema().add_column(...)`).
 * **Safety:** It does **not** generate or execute raw SQL strings against the target, eliminating SQL injection risks and syntax errors during deployment.
 
+For trust boundaries, least-privilege access per mode and credential handling, see the
+[security model](security.md).
+
 ### 5.2 Handling Input Formats
 The tool treats both SQL and YAML as first-class citizens:
 * **SQL (`.sql`):** Parsed as standard DDL (`CREATE TABLE ...`). Ideal for teams who prefer "Code as Configuration" and standard SQL syntax.
@@ -183,6 +186,8 @@ The tool treats both SQL and YAML as first-class citizens:
 | **Schema** | `Drop Column` | ⚠️ Warn & Apply | Requires explicit allow flag (safety gate). |
 | **Schema** | `Rename` | ✅ Auto-Apply | Metadata operation only. |
 | **Schema** | `Type Promotion` | ✅ Auto-Apply | E.g., `int` -> `long`. |
+| **Schema** | `Nested Field` | ✅ Auto-Apply | Struct fields (also in list elements and map values) are matched by name and added, dropped (allow flag) or promoted by path. |
+| **Schema** | `Kind / Map Key Change` | ❌ Fails | E.g., `struct` -> `string`: Iceberg cannot change it in place. |
 | **Partitioning** | `Update Spec` | ✅ Auto-Apply | Iceberg supports partition evolution (old data remains). |
 | **Properties** | `Update/Remove` | ✅ Auto-Apply | Updates `TBLPROPERTIES`. |
 | **Sort Order** | `Create` | ✅ Auto-Apply | Supported on table creation. |

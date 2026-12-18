@@ -1,0 +1,177 @@
+name: Image scan
+
+# Daily Trivy scan of the published images, so a vulnerability disclosed after a release is seen without a new build:
+# each Spark line's floating `sparkA.B` tag (the default line's is the same image as `latest`), on both platforms the
+# release pushes. Same scan as the docker job in ci.yaml (docs/security.md "Image vulnerability scanning"):
+#   - every fixable CRITICAL/HIGH finding not triaged in .github/trivyignore goes to code scanning
+#     (Security -> Code scanning, category trivy-image-sparkA.B-<arch>);
+#   - a Python package finding fails the scan job (.github/trivy-gate.rego): bump uv.lock and release;
+#   - Debian findings open (or update) the `image-cves` issue: Debian fixed them after the image was built, and a patch
+#     release ships the fixes (the build runs `apt-get upgrade`). The first scan without any closes the issue.
+# Images are pulled anonymously: this works for the public GHCR package. A private IMAGE_REGISTRY would need
+# TRIVY_USERNAME/TRIVY_PASSWORD on the scan step.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image-scan
+  cancel-in-progress: false
+
+jobs:
+  matrix:
+    name: matrix
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read # checkout
+    outputs:
+      images: ${{ steps.matrix.outputs.images }}
+      archs: ${{ steps.matrix.outputs.archs }}
+      scans: ${{ steps.matrix.outputs.scans }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      # compat images is standard library only: no install needed. ARCHS: the platforms release.yaml pushes. `scans`
+      # (images x platforms) is derived from both, so the issue job never expects fewer reports than there are scans.
+      - name: Image matrix
+        id: matrix
+        env:
+          PYTHONPATH: src
+          ARCHS: '["amd64", "arm64"]'
+        run: |
+          images=$(python -m iceberg_schema_evolution.compat images | python -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["include"]))')
+          {
+            echo "images=${images}"
+            echo "archs=$(python -c 'import json,os; print(json.dumps(json.loads(os.environ["ARCHS"])))')"
+            echo "scans=$(echo "$images" | python -c 'import json,os,sys; print(len(json.load(sys.stdin)) * len(json.loads(os.environ["ARCHS"])))')"
+          } >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: scan (Spark ${{ matrix.image.spark }}, ${{ matrix.arch }})
+    needs: matrix
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read # checkout (.github/trivyignore, the gate policy, the setup-trivy action)
+      security-events: write # upload the SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.matrix.outputs.images) }}
+        arch: ${{ fromJSON(needs.matrix.outputs.archs) }}
+    env:
+      IMAGE: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}/${{ vars.IMAGE_NAME || github.repository }}:spark${{ matrix.image.spark }}
+      PLATFORM: linux/${{ matrix.arch }}
+      TRIVY_DISABLE_TELEMETRY: "true"
+      TRIVY_SKIP_VERSION_CHECK: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Trivy
+        id: trivy
+        uses: $/.github/actions/setup-trivy
+
+      # --platform: the tag is a multi-arch index, and Trivy would otherwise scan only the runner's platform.
+      - name: Scan image
+        id: scan
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" image --platform "$PLATFORM" --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --ignorefile .github/trivyignore --format json --output trivy.json "$IMAGE"
+          "$TRIVY" convert --format sarif --output trivy.sarif trivy.json
+          "$TRIVY" convert --format table trivy.json
+
+      # Read by the issue job. Before the SARIF upload, so a code-scanning outage doesn't keep it from the issue.
+      - name: Keep the scan report
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-spark${{ matrix.image.spark }}-${{ matrix.arch }}
+          path: trivy.json
+
+      - name: Upload to code scanning
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image-spark${{ matrix.image.spark }}-${{ matrix.arch }}
+
+      - name: Vulnerability gate
+        env:
+          TRIVY: ${{ steps.trivy.outputs.path }}
+        run: |
+          "$TRIVY" convert --format table --ignore-policy .github/trivy-gate.rego --exit-code 1 trivy.json
+
+  issue:
+    name: image-cves issue
+    # Runs after a failed gate too: Debian findings are reported whatever the Python ones did.
+    needs: [matrix, scan]
+    if: always() && needs.matrix.result == 'success'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read # checkout (.github/scripts/image_cves.py)
+      issues: write # open, comment on or close the image-cves issue
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Every scan failing leaves no artifact: the next step then reports `incomplete` instead of this step failing.
+      - name: Download the scan reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: trivy-spark*
+          path: reports
+
+      # found: open the issue, or comment on it. unchanged: same findings as the job's last post, so no new comment (the
+      # scan runs daily). clean: close it. incomplete (a scan failed, nothing found in the others): leave it as it is, so a
+      # failed pull never closes it.
+      - name: Open, update or close the image-cves issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED: ${{ needs.matrix.outputs.scans }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          shopt -s nullglob
+          number=$(gh issue list --label image-cves --state open --json number --jq '.[0].number')
+          previous=()
+          if [ -n "$number" ]; then
+            # The bot's own last post (comments made with GITHUB_TOKEN are by github-actions), else the issue body:
+            # a human comment on the issue must not make the next run repost the same table.
+            gh issue view "$number" --json body,comments \
+              --jq '([.comments[] | select(.author.login == "github-actions")] | last | .body) // .body' > previous.md
+            previous=(--previous previous.md)
+          fi
+          status=$(python3 .github/scripts/image_cves.py --expected "$EXPECTED" --body body.md --run-url "$RUN_URL" \
+            "${previous[@]}" reports/*/trivy.json)
+          echo "Debian findings in the published images: ${status}"
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
+          case "$status" in
+            found)
+              gh label create image-cves --color D93F0B --description "Published images need a rebuild" 2>/dev/null || true
+              if [ -n "$number" ]; then
+                gh issue comment "$number" --body-file body.md
+              else
+                gh issue create --title "Published images: Debian security fixes available, cut a patch release" \
+                  --label image-cves --body-file body.md
+              fi ;;
+            clean)
+              if [ -n "$number" ]; then gh issue close "$number" --comment "$(cat body.md)"; fi ;;
+          esac

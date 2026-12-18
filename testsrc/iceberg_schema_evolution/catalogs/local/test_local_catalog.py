@@ -1,14 +1,18 @@
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import pyspark.java_gateway
 import pytest
 from py4j.protocol import Py4JError
 
@@ -25,6 +29,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import SQLTemplates
 from iceberg_schema_evolution.catalogs.local.local_catalog import (
     _forget_previous_local_dirs,
+    _gateway_stopped_if_launch_interrupted,
     _get_spark_proxy_config,
     apply_ddl_locally,
     apply_declared_ddl_locally,
@@ -184,6 +189,25 @@ def test_create_spark_session_binds_driver_to_loopback():
     builder.getOrCreate.assert_called_once()
 
 
+CACHE_DIR = Path("/home/u/.cache/iceberg-schema-evolution/jars")
+
+
+@pytest.fixture(autouse=True)
+def cached_jars(monkeypatch):
+    """
+    The default jars source, without the network: the fake returns the line's jars as if they were cached (jars.py's
+    tests cover the cache itself). Session-scoped Spark fixtures are set up before this one, with the real cache.
+    """
+    calls = []
+
+    def fake(line):
+        calls.append(line)
+        return [CACHE_DIR / line.spark / jar.file_name for jar in line.jars]
+
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog.cached_jars", fake)
+    return calls
+
+
 def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
     builder = mock.MagicMock()
     builder.appName.return_value = builder
@@ -197,10 +221,84 @@ def _applied_spark_conf(env: dict[str, str]) -> dict[str, str]:
     return {c.args[0]: c.args[1] for c in builder.config.call_args_list}
 
 
-def test_create_spark_session_resolves_jars_through_ivy_by_default():
+def test_create_spark_session_loads_verified_jars_from_the_user_cache_by_default(cached_jars):
+    line = select_spark_line()
     applied = _applied_spark_conf({})
-    assert applied["spark.jars.packages"] == select_spark_line().packages
+
+    assert cached_jars == [line]
+    expected = [str((CACHE_DIR / line.spark / jar.file_name).resolve()) for jar in line.jars]
+    assert applied["spark.jars"].split(",") == expected
+    assert "spark.jars.packages" not in applied
+    assert applied["spark.jars.ivy"] == str(RUN_DIR.ivy_dir)  # nothing for Ivy to resolve: no ~/.ivy2
+
+
+def test_create_spark_session_resolves_through_ivy_only_when_asked(cached_jars):
+    packages = select_spark_line().packages
+    applied = _applied_with_overrides({"spark.jars.packages": packages})
+
+    assert cached_jars == []  # nothing downloaded or loaded besides what Ivy resolves
+    assert applied["spark.jars.packages"] == packages
     assert "spark.jars" not in applied
+    assert "spark.jars.ivy" not in applied  # Ivy keeps its own cache (~/.ivy2)
+
+
+@pytest.mark.parametrize("key", ["spark.jars.repositories", "spark.jars.ivySettings"])
+def test_ivy_repository_settings_without_the_opt_in_fail_at_once(key, cached_jars):
+    """The pre-cache mirror setup would be ignored and the run would reach Maven Central: say so instead."""
+    with pytest.raises(JarError, match=rf"{key} only applies when Spark's Ivy resolves.*MAVEN_REPO_URL.*jars packages"):
+        _applied_with_overrides({key: "https://nexus.example.com/maven"})
+    assert cached_jars == []
+
+
+def test_ivy_repository_settings_are_fine_with_the_opt_in_or_a_jars_dir(tmp_path, monkeypatch):
+    mirror = {"spark.jars.repositories": "https://nexus.example.com/maven"}
+    applied = _applied_with_overrides({**mirror, "spark.jars.packages": select_spark_line().packages})
+    assert applied["spark.jars.repositories"] == mirror["spark.jars.repositories"]
+
+    for jar in select_spark_line().jars:
+        (tmp_path / jar.file_name).write_bytes(b"jar")
+    builder = mock.MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    with (
+        mock.patch.dict(os.environ, {CONFIG.spark.JARS_DIR_ENV: str(tmp_path)}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        create_spark_session("cat", RUN_DIR, spark_config_overrides=mirror)  # nothing to resolve: harmless
+
+
+def test_ivy_packages_without_the_tools_jars_fail_at_once(cached_jars):
+    line = select_spark_line()
+    runtime, sqlite = (jar.coordinate for jar in line.jars)
+    with pytest.raises(JarError, match=re.escape(f"must include {runtime}, {sqlite}.")):
+        _applied_with_overrides({"spark.jars.packages": "org.slf4j:slf4j-api:2.0.16"})
+    with pytest.raises(JarError, match=re.escape(f"must include {sqlite}. ") + ".*jars packages"):
+        _applied_with_overrides({"spark.jars.packages": runtime})
+    assert cached_jars == []
+
+
+def test_ivy_packages_may_add_packages_and_choose_versions():
+    line = select_spark_line()
+    runtime, sqlite = line.jars
+    packages = f"org.slf4j:slf4j-api:2.0.16, {runtime.group}:{runtime.artifact}:9.9.9 ,{sqlite.coordinate}"
+    assert _applied_with_overrides({"spark.jars.packages": packages})["spark.jars.packages"] == packages
+
+
+def test_create_spark_session_fails_before_the_launch_when_the_cache_cannot_be_filled(monkeypatch):
+    def offline(line):
+        raise JarError("Failed to download: offline")
+
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog.cached_jars", offline)
+    builder = mock.MagicMock()
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch("iceberg_schema_evolution.catalogs.local.local_catalog.SparkSession") as spark_cls,
+    ):
+        spark_cls.builder = builder
+        with pytest.raises(JarError, match="offline"):
+            create_spark_session("cat", RUN_DIR)
+    builder.getOrCreate.assert_not_called()
 
 
 @pytest.mark.parametrize("line", SPARK_LINES, ids=lambda line: line.spark)
@@ -209,7 +307,7 @@ def test_create_spark_session_uses_the_runtime_of_the_installed_pyspark(line, mo
         "iceberg_schema_evolution.catalogs.local.config.installed_pyspark_version", lambda: f"{line.spark}.9"
     )
     applied = _applied_spark_conf({})
-    assert applied["spark.jars.packages"].split(",")[0] == line.runtime_jar.coordinate
+    assert Path(applied["spark.jars"].split(",")[0]).name == line.runtime_jar.file_name
 
 
 def test_create_spark_session_rejects_an_unsupported_pyspark_before_starting_spark(monkeypatch):
@@ -218,7 +316,7 @@ def test_create_spark_session_rejects_an_unsupported_pyspark_before_starting_spa
         _applied_spark_conf({})
 
 
-def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
+def test_create_spark_session_uses_jars_dir_without_ivy_or_the_cache(tmp_path, cached_jars):
     for jar in select_spark_line().jars:
         (tmp_path / jar.file_name).write_bytes(b"jar")
 
@@ -228,6 +326,7 @@ def test_create_spark_session_uses_jars_dir_without_ivy(tmp_path):
     assert applied["spark.jars.ivy"] == str(RUN_DIR.ivy_dir)
     expected = [str((tmp_path / j.file_name).resolve()) for j in select_spark_line().jars]
     assert applied["spark.jars"].split(",") == expected
+    assert cached_jars == []
 
 
 def test_create_spark_session_fails_fast_when_jars_dir_is_incomplete(tmp_path):
@@ -497,6 +596,7 @@ _CREDENTIAL_ENV = {
     "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/token",
     "PGPASSWORD": "pg",
     "PGPASSFILE": "/home/u/.pgpass",
+    "MAVEN_REPO_URL": "https://user:token@nexus.example.com/maven",
 }
 
 
@@ -555,7 +655,7 @@ def test_a_later_session_in_the_same_jvm_uses_its_own_run_dir(tmp_path):
     Spark caches spark.local.dir per JVM: each session must use the dir of its own run, not the first one's (which
     that run has removed). A separate process, as this worker's JVM already has an active session.
     """
-    # Same lock as conftest's session helper: two cold Ivy resolutions at once corrupt each other.
+    # Same lock as conftest's session helper: Spark sessions start one at a time.
     with open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         proc = subprocess.run(
@@ -667,6 +767,254 @@ def test_sigterm_during_the_gateway_launch_leaves_no_jvm_behind(tmp_path):
 
     # The JVM's command line carries the run dir (spark.local.dir): none may outlive the CLI. A JVM whose launch was
     # finished exits within seconds of its parent; an orphaned one never does.
+    deadline = time.monotonic() + 30
+    while (left := _processes_mentioning(str(run_dir))) and time.monotonic() < deadline:
+        time.sleep(1)
+    for line in left:  # don't leak a JVM from a failed test
+        os.kill(int(line.split()[0]), signal.SIGKILL)
+    assert left == []
+
+
+def _sleeper(*statements: str) -> subprocess.Popen:
+    """A stand-in for the gateway process, started the way launch_gateway starts it."""
+    code = "; ".join(["import signal, sys, time", *statements, "print('up', flush=True)", "time.sleep(60)"])
+    proc = getattr(pyspark.java_gateway, "Popen")(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    assert proc.stdout.readline() == b"up\n"  # its signal handlers are in place
+    proc.stdout.close()
+    return proc
+
+
+def _reap(processes: list[subprocess.Popen]) -> None:
+    for proc in processes:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+
+
+@pytest.fixture
+def no_gateway(monkeypatch):
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog.SparkContext._gateway", None)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt(), SystemExit(130), RuntimeError("JVM failed to start")])
+def test_an_interrupted_launch_stops_the_gateway_process(interruption, no_gateway):
+    popen = getattr(pyspark.java_gateway, "Popen")
+    launched = []
+
+    with pytest.raises(type(interruption)), _gateway_stopped_if_launch_interrupted():
+        launched.append(_sleeper())
+        raise interruption
+
+    (proc,) = launched
+    assert proc.returncode == -signal.SIGTERM  # stopped and reaped
+    assert proc.stdin.closed
+    assert getattr(pyspark.java_gateway, "Popen") is popen
+
+
+def test_an_interrupted_launch_kills_a_gateway_process_that_ignores_sigterm(no_gateway, monkeypatch):
+    monkeypatch.setattr("iceberg_schema_evolution.catalogs.local.local_catalog._GATEWAY_STOP_TIMEOUT_SECONDS", 0.5)
+    launched = []
+
+    with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+        launched.append(_sleeper("signal.signal(signal.SIGTERM, signal.SIG_IGN)"))
+        raise KeyboardInterrupt
+
+    assert launched[0].returncode == -signal.SIGKILL
+
+
+def test_a_second_interrupt_while_stopping_still_stops_every_gateway_process(no_gateway):
+    """A second Ctrl-C during the wait for the first process: it is killed, and the next one is still stopped."""
+    launched = []
+
+    with pytest.raises(KeyboardInterrupt, match="second"), _gateway_stopped_if_launch_interrupted():
+        first = _sleeper("signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        wait = first.wait
+
+        def interrupted_wait(timeout=None):
+            if timeout is not None:
+                raise KeyboardInterrupt("second")
+            return wait()
+
+        first.wait = interrupted_wait
+        launched += [first, _sleeper()]
+        raise KeyboardInterrupt("first")
+
+    assert [proc.returncode for proc in launched] == [-signal.SIGKILL, -signal.SIGTERM]
+    assert all(proc.stdin.closed for proc in launched)
+
+
+def test_a_failure_after_the_launch_keeps_the_gateway_pyspark_owns(monkeypatch):
+    """Once launch_gateway has returned, the JVM is PySpark's (it exits when this process does): leave it running."""
+    launched = []
+    try:
+        with pytest.raises(RuntimeError), _gateway_stopped_if_launch_interrupted():
+            launched.append(_sleeper())
+            monkeypatch.setattr(
+                "iceberg_schema_evolution.catalogs.local.local_catalog.SparkContext._gateway",
+                SimpleNamespace(proc=launched[0]),
+            )
+            raise RuntimeError("SparkContext failed after the gateway started")
+        assert launched[0].poll() is None
+    finally:
+        _reap(launched)
+
+
+def test_a_successful_launch_leaves_the_gateway_running(no_gateway):
+    popen = getattr(pyspark.java_gateway, "Popen")
+    launched = []
+    try:
+        with _gateway_stopped_if_launch_interrupted():
+            launched.append(_sleeper())
+        assert launched[0].poll() is None
+        assert getattr(pyspark.java_gateway, "Popen") is popen
+    finally:
+        _reap(launched)
+
+
+def test_a_second_interrupt_before_the_wait_still_kills_the_gateway_process(no_gateway):
+    """A second Ctrl-C can land before the wait too (here: in terminate): the process is killed, never left running."""
+    launched = []
+
+    with pytest.raises(KeyboardInterrupt, match="second"), _gateway_stopped_if_launch_interrupted():
+        proc = _sleeper("signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        proc.terminate = mock.Mock(side_effect=KeyboardInterrupt("second"))
+        launched.append(proc)
+        raise KeyboardInterrupt("first")
+
+    assert launched[0].returncode == -signal.SIGKILL
+
+
+def test_a_popen_interrupted_after_the_fork_is_still_stopped(no_gateway, monkeypatch):
+    """Popen.__init__ returns only once the child has exec'd: an interrupt inside it must not lose the child."""
+    started = []
+
+    class InterruptedAfterFork(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(pyspark.java_gateway, "Popen", InterruptedAfterFork)
+    with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+        getattr(pyspark.java_gateway, "Popen")(
+            [sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE
+        )
+
+    (proc,) = started
+    assert proc.returncode == -signal.SIGTERM
+    assert getattr(pyspark.java_gateway, "Popen") is InterruptedAfterFork
+
+
+@pytest.mark.parametrize("threads", ["single", "threaded"])
+def test_a_ctrl_c_during_the_fork_does_not_lose_the_child(threads, no_gateway, monkeypatch):
+    """
+    A SIGINT that arrives while the fork call runs: CPython runs the Python handler as the call returns, before Popen
+    stores the pid. With another thread alive, the C-level signal may be taken there, but the handler runs here.
+    """
+    forked = []
+    fork_exec = subprocess._fork_exec
+
+    def fork_exec_then_ctrl_c(*args, **kwargs):
+        pid = fork_exec(*args, **kwargs)
+        forked.append(pid)
+        os.kill(os.getpid(), signal.SIGINT)
+        return pid
+
+    monkeypatch.setattr(subprocess, "_fork_exec", fork_exec_then_ctrl_c)
+    other = threading.Event()
+    if threads == "threaded":
+        threading.Thread(target=other.wait, daemon=True).start()
+    try:
+        with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+            getattr(pyspark.java_gateway, "Popen")(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.PIPE,
+                preexec_fn=lambda: None,  # as launch_gateway: Popen forks (fork_exec), never posix_spawn
+            )
+        (pid,) = forked
+        assert not _alive(pid), "the child of the interrupted fork was left running"
+    finally:
+        other.set()
+        for pid in forked:
+            if _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)  # still running, not a zombie of ours
+    except (ProcessLookupError, ChildProcessError):  # gone, or (pid reused) not ours
+        return False
+
+
+def test_a_popen_interrupted_before_the_fork_is_skipped(no_gateway, monkeypatch):
+    class InterruptedBeforeFork(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            raise KeyboardInterrupt  # no attribute set yet, not even pid
+
+    monkeypatch.setattr(pyspark.java_gateway, "Popen", InterruptedBeforeFork)
+    with pytest.raises(KeyboardInterrupt), _gateway_stopped_if_launch_interrupted():
+        getattr(pyspark.java_gateway, "Popen")([sys.executable, "-c", "pass"])
+
+
+_CTRL_C_DURING_LAUNCH_SCRIPT = """
+import os, signal, sys
+from pathlib import Path
+import pyspark.java_gateway
+from iceberg_schema_evolution import termination
+from iceberg_schema_evolution.catalogs.local.config import LocalRunDir
+from iceberg_schema_evolution.catalogs.local.local_catalog import create_spark_session
+
+popen = pyspark.java_gateway.Popen
+
+class InterruptedRightAfterSpawn(popen):
+    # Ctrl-C lands just as the gateway JVM has been spawned: the window in which an unwinding launch orphans it.
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        print(f"SPAWNED {self.pid}", flush=True)
+        os.kill(os.getpid(), signal.SIGINT)
+
+pyspark.java_gateway.Popen = InterruptedRightAfterSpawn
+run_dir = LocalRunDir(Path(sys.argv[1]))
+try:
+    with termination.sigterm_unwinds():
+        create_spark_session("cat", run_dir, {"spark.sql.catalog.cat.uri": f"jdbc:sqlite:{run_dir.root}/c.db"})
+except KeyboardInterrupt:
+    print("INTERRUPTED", flush=True)
+"""
+
+
+def test_ctrl_c_during_the_gateway_launch_leaves_no_jvm_behind(tmp_path):
+    """
+    The real launch: Ctrl-C is not deferred like SIGTERM, so KeyboardInterrupt unwinds through PySpark's launch, which
+    removes the half-started JVM's connection-info dir. Left running, that JVM never exits (reparented to PID 1).
+    """
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(mode=0o700)
+    out, err = tmp_path / "stdout", tmp_path / "stderr"
+    # Files, not pipes: an orphaned JVM inherits them and would hold a pipe open, hanging the test instead of failing.
+    with (
+        open(Path(tempfile.gettempdir()) / "iceberg-schema-evolution-spark-start.lock", "w") as lock,
+        open(out, "w") as stdout,
+        open(err, "w") as stderr,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run(
+            [sys.executable, "-c", _CTRL_C_DURING_LAUNCH_SCRIPT, str(run_dir)],
+            stdout=stdout,
+            stderr=stderr,
+            timeout=300,
+        )
+    assert "SPAWNED" in out.read_text(), err.read_text()[-4000:]
+    assert "INTERRUPTED" in out.read_text(), err.read_text()[-4000:]
+
+    # The JVM's command line carries the run dir (spark.local.dir), so no other process can match. Interrupted before
+    # spark-class exec'd the JVM, the launcher helper bash started finishes on its own within moments; an orphaned
+    # JVM never does.
     deadline = time.monotonic() + 30
     while (left := _processes_mentioning(str(run_dir))) and time.monotonic() < deadline:
         time.sleep(1)

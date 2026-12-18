@@ -31,6 +31,13 @@ dependencies = [
     "rich>=14.2.0",
 ]
 
+# Published with Trusted Publishing from this repository, so PyPI shows these as verified links.
+[project.urls]
+Homepage = "https://github.com/marknorkin/iceberg-schema-evolution"
+Source = "https://github.com/marknorkin/iceberg-schema-evolution"
+Issues = "https://github.com/marknorkin/iceberg-schema-evolution/issues"
+Changelog = "https://github.com/marknorkin/iceberg-schema-evolution/releases"
+
 # Pin the Spark line explicitly: pip install "iceberg-schema-evolution[spark35]".
 [project.optional-dependencies]
 spark35 = ["pyspark>=3.5.7,<3.6"]
@@ -64,6 +71,13 @@ major_on_zero = false
 # Release 0.x versions. Without this, semantic-release (v10+) makes the first release of a repo
 # with no tags 1.0.0, whatever the commits say.
 allow_zero_version = true
+
+# The release job's checkout keeps no credentials (persist-credentials: false): the tag push authenticates with this
+# token, passed explicitly as GH_TOKEN by release.yaml (the defaults, spelled out).
+[tool.semantic_release.remote]
+type = "github"
+token = { env = "GH_TOKEN" }
+ignore_token_for_push = false
 
 [tool.semantic_release.publish]
 upload_to_release = true

@@ -1,5 +1,5 @@
 import pytest
-from pyiceberg.types import IntegerType, NestedField
+from pyiceberg.types import IntegerType, NestedField, StringType, StructType
 from rich.console import Console
 
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
@@ -249,3 +249,22 @@ def test_shared_console_leaves_emoji_codes_in_data_as_text():
 
     assert ":white_check_mark:" in captured.get()
     assert "✅" not in captured.get()
+
+
+def test_print_visual_diff_nested_changes_without_field_ids(console):
+    """Nested adds show their dotted path, types show no field ids, unsupported changes are flagged."""
+    struct = StructType(NestedField(7, "os", StringType()), NestedField(8, "version", StringType()))
+    schema_diff = SchemaDiff(
+        columns_to_add=[NestedField(3, "device2", struct)],
+        nested_columns_to_add=[(("device", "browser"), NestedField(9, "browser", StringType()))],
+        unsupported_changes=["tags: cannot change type list<string> -> string"],
+    )
+    diff = TableDiff(has_changes=True, schema_diff=schema_diff)
+
+    print_visual_diff(console, "nested_table", diff)
+    output = console.export_text()
+
+    assert "struct<os: string, version: string>" in output
+    assert "7:" not in output
+    assert "device.browser" in output
+    assert "✗ tags: cannot change type list<string> -> string (not supported in place: apply fails)" in output

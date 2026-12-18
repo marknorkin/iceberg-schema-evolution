@@ -1,11 +1,14 @@
 import json
 import logging
 import os
+import signal
+import subprocess
 import urllib.parse
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+import pyspark.java_gateway
 from py4j.protocol import Py4JError
 from pyiceberg.catalog import Catalog, load_catalog
 from pyspark import SparkContext
@@ -18,18 +21,28 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     ICEBERG_PARTITION_TRANSFORMS,
     DisallowedDDLError,
 )
-from iceberg_schema_evolution.jars import resolve_local_jars
+from iceberg_schema_evolution.jars import JarError, cached_jars, resolve_local_jars
 
 logger = logging.getLogger(__name__)
 
 
-def _get_spark_jars_config(run_dir: LocalRunDir) -> dict[str, str]:
+# A --spark-conf that sets this opts in to Ivy: Spark resolves those coordinates itself and nothing checks a hash.
+IVY_PACKAGES_CONF = "spark.jars.packages"
+# Ivy's repository settings: the documented mirror setup before the verified cache. Without the opt-in they would
+# do nothing, so they are rejected rather than ignored.
+IVY_REPOSITORY_CONFS = ("spark.jars.repositories", "spark.jars.ivySettings")
+_PACKAGES_HINT = "python -m iceberg_schema_evolution.jars packages"
+
+
+def _get_spark_jars_config(run_dir: LocalRunDir, overrides: dict[str, str] | None = None) -> dict[str, str]:
     """
     Which jars: the Iceberg runtime built for the installed pyspark's Spark line (an unsupported pyspark fails
     here, before any JVM starts). Where Spark gets them from:
-    - SCHEMA_EVOLUTION_JARS_DIR set: the pre-downloaded jars in that dir (no Ivy, no network).
-    - otherwise: Ivy resolution of the Maven coordinates (repository configurable via
-      spark.jars.repositories / spark.jars.ivySettings through --spark-conf).
+    - SCHEMA_EVOLUTION_JARS_DIR set: the pre-downloaded jars in that dir (no download).
+    - spark.jars.packages set through --spark-conf (opt-in): Spark's Ivy resolves those coordinates from Maven Central
+      or the repository set with spark.jars.repositories / spark.jars.ivySettings. No sha256 is checked.
+    - otherwise: the per-user cache (jars.cached_jars), sha256-checked on every run and filled on first use. The
+      download runs here, in Python, before the JVM starts (so a termination signal stops it at once).
     """
     line = select_spark_line()
     logger.debug(f"Spark line {line.spark}: {line.runtime_jar.coordinate}")
@@ -37,16 +50,43 @@ def _get_spark_jars_config(run_dir: LocalRunDir) -> dict[str, str]:
     if jars_dir:
         paths = resolve_local_jars(Path(jars_dir), line.jars)
         logger.info(f"📦 Using pre-downloaded Spark jars from {jars_dir}")
-        return {
-            "spark.jars": ",".join(str(p.resolve()) for p in paths),
-            # spark-submit initialises Ivy settings even with no packages to resolve. It defaults to
-            # $user.home/.ivy2, which is "?" for a UID without a passwd entry (e.g. OpenShift). Nothing is
-            # downloaded, so the run's private dir serves, instead of a shared, predictable path under /tmp.
-            "spark.jars.ivy": str(run_dir.ivy_dir),
-        }
-    # Resolved through Ivy: the cache stays where Ivy keeps it (~/.ivy2, the user's own), so that a warm cache saves
-    # the download on every later run.
-    return {"spark.jars.packages": line.packages}
+    elif overrides and IVY_PACKAGES_CONF in overrides:
+        _check_ivy_packages(overrides[IVY_PACKAGES_CONF], line)
+        logger.info(f"📦 Resolving Spark jars through Ivy ({IVY_PACKAGES_CONF} set): their sha256 is not checked")
+        # The cache stays where Ivy keeps it (~/.ivy2, the user's own), so that a warm cache saves the download.
+        return {}
+    else:
+        ivy_only = sorted(key for key in IVY_REPOSITORY_CONFS if key in (overrides or {}))
+        if ivy_only:
+            raise JarError(
+                f"--spark-conf {', '.join(ivy_only)} only applies when Spark's Ivy resolves the jars, and the tool "
+                "now downloads them itself, sha256-verified. For a mirror, set MAVEN_REPO_URL (a login can go in the "
+                "URL: https://user:token@host/path) and drop that setting. To keep Ivy (no hash is checked), also "
+                f"pass --spark-conf {IVY_PACKAGES_CONF}=$({_PACKAGES_HINT})."
+            )
+        paths = cached_jars(line)
+    return {
+        "spark.jars": ",".join(str(p.resolve()) for p in paths),
+        # spark-submit initialises Ivy settings even with no packages to resolve. It defaults to
+        # $user.home/.ivy2, which is "?" for a UID without a passwd entry (e.g. OpenShift). Nothing is
+        # downloaded, so the run's private dir serves, instead of a shared, predictable path under /tmp.
+        "spark.jars.ivy": str(run_dir.ivy_dir),
+    }
+
+
+def _check_ivy_packages(packages: str, line) -> None:
+    """
+    The Ivy opt-in replaces the tool's jars, so it must name them: the Iceberg runtime of the installed line and
+    SQLite JDBC, by group:artifact (any version: the opt-in is unverified anyway). Without them Spark would fail later
+    with a ClassNotFoundException that doesn't say why.
+    """
+    named = {":".join(c.strip().split(":")[:2]) for c in packages.split(",") if c.strip()}
+    missing = [jar.coordinate for jar in line.jars if f"{jar.group}:{jar.artifact}" not in named]
+    if missing:
+        raise JarError(
+            f"--spark-conf {IVY_PACKAGES_CONF} replaces the tool's own jars, so it must include {', '.join(missing)}. "
+            f"`{_PACKAGES_HINT}` prints them for Spark {line.spark}; add other packages after a comma."
+        )
 
 
 def _get_spark_proxy_config() -> dict[str, str]:
@@ -117,7 +157,7 @@ def create_spark_session(
     catalog_name: str, run_dir: LocalRunDir, spark_config_overrides: dict[str, str] | None = None
 ) -> SparkSession:
     base_conf = {
-        **_get_spark_jars_config(run_dir),
+        **_get_spark_jars_config(run_dir, spark_config_overrides),
         "spark.sql.extensions": "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
         f"spark.sql.catalog.{catalog_name}": "org.apache.iceberg.spark.SparkCatalog",
         f"spark.sql.catalog.{catalog_name}.catalog-impl": "org.apache.iceberg.jdbc.JdbcCatalog",
@@ -155,14 +195,114 @@ def create_spark_session(
     session = None
     try:
         # A termination signal during the launch is acted on once it is done (see termination.deferred): cut short,
-        # PySpark's launch would leave a half-started JVM running after the CLI has exited.
-        with _env_hidden_from_jvm(), termination.deferred():
+        # PySpark's launch would leave a half-started JVM running after the CLI has exited. Ctrl-C is not deferred (it
+        # would wait out an Ivy download with the spark.jars.packages opt-in): if it cuts the launch short, the
+        # half-started JVM is stopped.
+        with _env_hidden_from_jvm(), termination.deferred(), _gateway_stopped_if_launch_interrupted():
             session = builder.getOrCreate()
     except BaseException:
         if session is not None:  # the launch finished, then the deferred signal arrived: stop what was started
             session.stop()
         raise
     return session
+
+
+# How long a gateway process that never finished starting gets to exit on SIGTERM before it is killed. Short, so that
+# a stop still fits in the grace period of whoever is stopping the CLI (docker stop: 10 s).
+_GATEWAY_STOP_TIMEOUT_SECONDS = 3
+
+
+@contextmanager
+def _gateway_stopped_if_launch_interrupted() -> Generator[None, None, None]:
+    """
+    Stops the gateway JVM if starting the session fails or is interrupted (Ctrl-C) before PySpark took ownership of
+    it. PySpark's launch_gateway removes the dir the JVM writes its connection info to in a finally block. A JVM that
+    is still starting then fails to write it, after it has started py4j's (non-daemon) server thread and before it
+    watches its stdin for the parent's exit, so it would outlive the CLI for good (reparented to PID 1). PySpark keeps
+    the Popen object only once the launch has succeeded, so the processes it starts are recorded here (launch_gateway
+    calls Popen through its module global).
+
+    A Ctrl-C can land anywhere in Popen.__init__, which returns only once the child has exec'd. Each Popen object is
+    recorded before it is constructed, and SIGINT is held back while it is (_sigint_deferred): one that arrives during
+    the fork would otherwise run its handler before Popen stores the child's pid, losing the child. An object
+    interrupted before the fork has no pid and is skipped.
+    """
+    launched: list[subprocess.Popen] = []
+    # The module's own global (imported from subprocess), not part of its API: hence getattr/setattr.
+    popen: type[subprocess.Popen] = getattr(pyspark.java_gateway, "Popen")
+
+    class _RecordedPopen(popen):
+        def __init__(self, *args, **kwargs):
+            launched.append(self)
+            with _sigint_deferred():
+                super().__init__(*args, **kwargs)
+
+    setattr(pyspark.java_gateway, "Popen", _RecordedPopen)
+    try:
+        yield
+    except BaseException:
+        gateway = SparkContext._gateway
+        # A gateway object reads unknown attributes from the JVM: look in its own __dict__ only.
+        owned = gateway.__dict__.get("proc") if gateway is not None else None
+        interrupted: BaseException | None = None
+        for proc in launched:
+            if proc is not owned:
+                try:
+                    _stop_gateway_process(proc)
+                except BaseException as e:  # another Ctrl-C: still stop the rest, then let it through
+                    interrupted = interrupted or e
+        if interrupted is not None:
+            raise interrupted
+        raise
+    finally:
+        setattr(pyspark.java_gateway, "Popen", popen)
+
+
+@contextmanager
+def _sigint_deferred() -> Generator[None, None, None]:
+    """
+    Holds back SIGINT's handler (KeyboardInterrupt) until the block has finished, then delivers the signal to whatever
+    handled it before. Python runs signal handlers in the main thread whichever thread the signal reached, so this
+    holds with other threads alive. Signal masks and the child's signal state are untouched. Only the main thread can
+    set a handler: elsewhere the block runs without it (and the main thread gets any Ctrl-C there).
+    """
+    received = []
+    try:
+        previous = signal.signal(signal.SIGINT, lambda signum, _frame: received.append(signum))
+    except ValueError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if received:
+            signal.raise_signal(signal.SIGINT)
+
+
+def _stop_gateway_process(proc: subprocess.Popen) -> None:
+    """
+    SIGTERM first, so the JVM runs its shutdown hooks; SIGKILL if it hasn't exited by the timeout, or on any interrupt
+    (a second Ctrl-C) once it is known to be running: the process is never left running. The object may be one whose
+    construction was cut short: it has the attributes Popen sets before the fork, or none at all.
+    """
+    try:
+        if getattr(proc, "pid", None) is None:  # never started
+            return
+        try:
+            if proc.poll() is not None:
+                return
+            logger.debug(f"Stopping the Spark gateway process {proc.pid}, which did not finish starting")
+            proc.terminate()
+            proc.wait(timeout=_GATEWAY_STOP_TIMEOUT_SECONDS)
+        except BaseException as e:
+            proc.kill()  # nothing to do if poll() already reaped it
+            proc.wait()  # after SIGKILL: at once
+            if not isinstance(e, subprocess.TimeoutExpired):
+                raise
+    finally:
+        if stdin := getattr(proc, "stdin", None):
+            stdin.close()
 
 
 def _forget_previous_local_dirs() -> None:
@@ -180,14 +320,15 @@ def _forget_previous_local_dirs() -> None:
 
 
 # Credentials the tool reads but doesn't manage: PyArrow reads AWS_* (default credential chain) and libpq reads PG*
-# (PGPASSWORD, PGPASSFILE, ...) lazily, so they stay in os.environ. The local Spark run needs none of them (SQLite and a
-# local warehouse), so the JVM, which runs next to untrusted schema input, is started without them. The tool's own
-# credential variables are already gone by then (cmd_arg_parse.scrub_secret_env).
-_ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG")
+# (PGPASSWORD, PGPASSFILE, ...) lazily, so they stay in os.environ. MAVEN_REPO_URL may embed a mirror's login; the jars
+# are downloaded in Python before the launch. The local Spark run needs none of them (SQLite and a local warehouse), so
+# the JVM, which runs next to untrusted schema input, is started without them. The tool's own credential variables are
+# already gone by then (cmd_arg_parse.scrub_secret_env).
+_ENV_PREFIXES_HIDDEN_FROM_JVM = ("AWS_", "PG", "MAVEN_REPO_URL")
 
 
 @contextmanager
-def _env_hidden_from_jvm() -> Iterator[None]:
+def _env_hidden_from_jvm() -> Generator[None, None, None]:
     """
     Removes the credential env vars while the Spark JVM is launched, then restores them. PySpark copies os.environ
     once, when it starts the gateway, so the JVM never sees them.

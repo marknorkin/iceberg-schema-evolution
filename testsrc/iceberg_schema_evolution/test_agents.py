@@ -23,6 +23,11 @@ def sync_agents():
     return _load("sync_agents", ".github/scripts/sync_agents.py")
 
 
+def test_claude_imports_the_shared_project_guide():
+    assert (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    assert (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8").strip()
+
+
 # --- Codex files ----------------------------------------------------------------------------------------------
 
 

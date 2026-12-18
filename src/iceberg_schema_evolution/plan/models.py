@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from enum import Enum
 
+from pyiceberg.table import Table
+
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
@@ -40,6 +42,10 @@ class EvolutionPlan:
     # Validation
     # Capture any errors preventing this plan from being executed
     errors: list[str] = field(default_factory=list)
+
+    # The target table as loaded for planning (UPDATE only). Apply commits its transaction on this object, so the
+    # transaction's requirements (schema and spec ids, table UUID) are checked against the state that was diffed.
+    target_table: Table | None = field(default=None, compare=False, repr=False)
 
     @property
     def has_changes(self) -> bool:

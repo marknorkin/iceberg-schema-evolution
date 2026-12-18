@@ -29,6 +29,9 @@ from iceberg_schema_evolution.catalogs.local.config import (
 
 DIST_NAME = "iceberg-schema-evolution"
 IMAGE_SUFFIX = "-spark{spark}"
+# Base image of every Docker image: the official Python image on the current Debian stable release. The Dockerfile's
+# default PYTHON_IMAGE is the default line's (test_compat.py checks it).
+PYTHON_IMAGE = "python:{python}-slim-trixie"
 # Minimum Java for every line (Spark 4 requires 17); the Docker image ships Temurin 17.
 JAVA_VERSION = "17"
 
@@ -38,6 +41,11 @@ def _version(dist: str) -> str | None:
         return metadata.version(dist)
     except metadata.PackageNotFoundError:
         return None
+
+
+def tool_version() -> str:
+    """This tool's installed version ("unknown" when it is not installed as a package)."""
+    return _version(DIST_NAME) or "unknown"
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -79,7 +87,7 @@ def installed_stack() -> InstalledStack:
     pyspark = installed_pyspark_version()
     line = find_spark_line(pyspark) if pyspark else None
     stack = InstalledStack(
-        tool=_version(DIST_NAME) or "unknown",
+        tool=tool_version(),
         python=python,
         pyspark=pyspark,
         line=line,
@@ -151,6 +159,7 @@ def image_matrix() -> dict:
                 "spark": line.spark,
                 "extra": line.extra,
                 "python": line.pythons[-1],
+                "python_image": PYTHON_IMAGE.format(python=line.pythons[-1]),
                 "default": line is DEFAULT_SPARK_LINE,
                 "suffix": IMAGE_SUFFIX.format(spark=line.spark),
             }
