@@ -100,6 +100,9 @@ the pull request.
    - Review **DevOps and docs** against `AGENTS.md` and `docs/security.md`. Check that CI, Dockerfile, entrypoint
      and release steps agree. For workflow changes, review action pins, permissions and results from `actionlint`
      and `zizmor`. Verify that docs match behavior and the commit prefix matches the release effect.
+   - For image publishing changes, check `docs/versioning.md`. Verify both approvals, matching BuildKit pins,
+     and validation of both platforms and all aliases before signing. Check that retries preserve versioned
+     tags and that cleanup protects untagged manifests referenced by published images.
 5. In rounds 2 and final, first decide every finding with status `responded`:
    `wf verify-finding --attempt <attempt> --id <id> --result verified|accepted|wont-fix|reopened --note
    "<evidence>"`. `wont-fix` is only for minor findings and recommendations. In a final review, also decide every

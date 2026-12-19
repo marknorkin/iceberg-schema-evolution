@@ -1,0 +1,43 @@
+name: Release image metadata
+description: Propose the same tags for platform review and final publication.
+inputs:
+  image:
+    description: Lowercase repository without a tag
+    required: true
+  line:
+    description: One JSON row from compat images
+    required: true
+  tag:
+    description: Release tag
+    required: true
+  prerelease:
+    description: Whether this is an alpha or beta
+    required: true
+outputs:
+  tags:
+    description: Full references, one per line
+    value: ${{ steps.meta.outputs.tags }}
+  labels:
+    description: OCI and compatibility labels
+    value: ${{ steps.meta.outputs.labels }}
+runs:
+  using: composite
+  steps:
+    # Semver only emits {{version}} for prereleases. Disable raw floating tags explicitly.
+    # latest=false prevents an automatic latest on every Spark line.
+    - id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ${{ inputs.image }}
+        flavor: latest=false
+        tags: |
+          type=semver,pattern={{version}},value=${{ inputs.tag }},suffix=${{ fromJSON(inputs.line).suffix }}
+          type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},suffix=${{ fromJSON(inputs.line).suffix }}
+          type=raw,value=spark${{ fromJSON(inputs.line).spark }},enable=${{ inputs.prerelease != 'true' }}
+          type=semver,pattern={{version}},value=${{ inputs.tag }},enable=${{ fromJSON(inputs.line).default }}
+          type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ fromJSON(inputs.line).default }}
+          type=semver,pattern={{major}},value=${{ inputs.tag }},enable=${{ fromJSON(inputs.line).default && !startsWith(inputs.tag, 'v0.') }}
+          type=raw,value=latest,enable=${{ fromJSON(inputs.line).default && inputs.prerelease != 'true' }}
+        labels: |
+          iceberg-schema-evolution.spark-line=${{ fromJSON(inputs.line).spark }}
+          iceberg-schema-evolution.python=${{ fromJSON(inputs.line).python }}

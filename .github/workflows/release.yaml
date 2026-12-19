@@ -19,7 +19,7 @@ name: Release
 #
 # One-time setup:
 #   - PyPI: add a Trusted Publisher for this repo, workflow "release.yaml", environment "pypi".
-#   - GHCR: nothing; GITHUB_TOKEN is used. Image publishing runs in the "release" environment (required reviewer).
+#   - GHCR: nothing; GITHUB_TOKEN is used. Require two reviews in "release", before digest pushes and again before tagging.
 #   - Rulesets: main requires a PR and the `ci-ok` check; v* tags can't be moved or deleted.
 #     Releases never push to main: semantic-release only creates the tag, which needs no bypass.
 #
@@ -27,7 +27,9 @@ name: Release
 #   PYPI_PUBLISH_URL  + secret PYPI_PUBLISH_TOKEN                        (e.g. an internal PyPI)
 #   IMAGE_REGISTRY    + secrets IMAGE_REGISTRY_USERNAME / IMAGE_REGISTRY_PASSWORD
 #   IMAGE_NAME        (default: <owner>/<repo>)
-#   RUNNER            (default: ubuntu-latest)
+#   RUNNER            (default: ubuntu-latest). Alone, permits pinned QEMU on a mismatched target.
+#   RUNNER_ARM64      (default: ubuntu-24.04-arm unless RUNNER alone is set). Must be native.
+# See docs/versioning.md for prerequisites, approval checks and safe retries.
 
 on:
   push:
@@ -292,31 +294,40 @@ jobs:
             uv publish --trusted-publishing always dist/*
           fi
 
-  publish-image:
-    name: publish-image (Spark ${{ matrix.spark }})
+  build-image:
+    name: build-image (Spark ${{ matrix.image.spark }}, ${{ matrix.arch }})
     needs: release
     if: needs.release.outputs.released == 'true'
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
-    # Required reviewer, like pypi: nothing is pushed to the registry until a maintainer approves.
+    runs-on: ${{ matrix.arch == 'arm64' && (vars.RUNNER_ARM64 || vars.RUNNER || 'ubuntu-24.04-arm') || vars.RUNNER || 'ubuntu-latest' }}
     environment: release
     permissions:
       contents: read
-      packages: write # push the images (and their provenance attestation) to GHCR
-      id-token: write # Sigstore signing certificate for the provenance attestation
-      attestations: write # store the attestation in this repository
+      packages: write # push untagged platform images by digest
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.release.outputs.images) }}
+      matrix:
+        image: ${{ fromJSON(needs.release.outputs.images).include }}
+        arch: [amd64, arm64]
     env:
       REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
       IMAGE_NAME: ${{ vars.IMAGE_NAME || github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+      SPARK: ${{ matrix.image.spark }}
+      PYTHON: ${{ matrix.image.python }}
+      DEFAULT_LINE: ${{ matrix.image.default }}
+      ARCH: ${{ matrix.arch }}
     steps:
-      # Dockerfile, uv.lock and entrypoint from the release commit, so they match the wheel.
       - name: Checkout release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.release.outputs.tag }}
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+
+      - name: Check host and target
+        id: host
+        env:
+          SINGLE_RUNNER: ${{ vars.RUNNER != '' && vars.RUNNER_ARM64 == '' }}
+        run: python3 .github/scripts/release_image.py host
 
       - name: Download dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -333,10 +344,11 @@ jobs:
       # The dist context must hold exactly one file type the Dockerfile picks up: the wheel.
       - name: Keep only the wheel
         env:
-          SPARK_LINE: ${{ matrix.spark }}
+          SPARK_LINE: ${{ matrix.image.spark }}
         run: find dist -type f ! -name '*.whl' -delete && ls -l dist "jars/spark${SPARK_LINE}"
 
       - name: Set up QEMU
+        if: steps.host.outputs.emulate == 'true'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           # Update manually after checking both host architectures. Dependabot does not track this image input.
@@ -347,6 +359,13 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           cache-binary: false
+          driver: docker-container
+          # Update the BuildKit pin manually after checking AMD64 and ARM64. Dependabot skips driver-opts.
+          driver-opts: image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Check Buildx and normalize repository
+        id: preflight
+        run: python3 .github/scripts/release_image.py preflight
 
       - name: Log in to registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -355,26 +374,14 @@ jobs:
           username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
           password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
 
-      # Every line: X.Y.Z-sparkA.B, X.Y-sparkA.B and sparkA.B. The default line also: X.Y.Z, X.Y, X (from 1.0), latest.
-      # metadata-action only ever emits {{version}} for a prerelease, so {{major}}.{{minor}} and {{major}} add
-      # nothing then; the raw floating tags are disabled explicitly. latest=false: no automatic latest on every line.
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        uses: $/.github/actions/release-image-metadata
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }},suffix=${{ matrix.suffix }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }},suffix=${{ matrix.suffix }}
-            type=raw,value=spark${{ matrix.spark }},enable=${{ needs.release.outputs.prerelease != 'true' }}
-            type=semver,pattern={{version}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default }}
-            type=semver,pattern={{major}},value=${{ needs.release.outputs.tag }},enable=${{ matrix.default && !startsWith(needs.release.outputs.tag, 'v0.') }}
-            type=raw,value=latest,enable=${{ matrix.default && needs.release.outputs.prerelease != 'true' }}
-          labels: |
-            iceberg-schema-evolution.spark-line=${{ matrix.spark }}
-            iceberg-schema-evolution.python=${{ matrix.python }}
+          image: ${{ steps.preflight.outputs.image }}
+          line: ${{ toJSON(matrix.image) }}
+          tag: ${{ needs.release.outputs.tag }}
+          prerelease: ${{ needs.release.outputs.prerelease }}
 
       - name: Build and push
         id: build
@@ -383,16 +390,101 @@ jobs:
           context: .
           build-contexts: |
             dist=./dist
-            jars=./jars/spark${{ matrix.spark }}
+            jars=./jars/spark${{ matrix.image.spark }}
           build-args: |
-            SPARK_LINE=${{ matrix.spark }}
-            PYTHON_IMAGE=${{ matrix.python_image }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+            SPARK_LINE=${{ matrix.image.spark }}
+            PYTHON_IMAGE=${{ matrix.image.python_image }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ steps.preflight.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           provenance: true
           sbom: true
+
+      - name: Record pushed digest and proposed tags
+        env:
+          IMAGE: ${{ steps.preflight.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python3 .github/scripts/release_image.py record
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-spark${{ matrix.image.spark }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest-spark${{ matrix.image.spark }}-${{ matrix.arch }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  publish-image:
+    name: publish-image (Spark ${{ matrix.spark }})
+    needs: [release, build-image]
+    if: needs.release.outputs.released == 'true'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    # Second review, after all platform summaries are available. Keep this gate on retries.
+    environment: release
+    permissions:
+      contents: read
+      packages: write # push the images (and their provenance attestation) to GHCR
+      id-token: write # Sigstore signing certificate for the provenance attestation
+      attestations: write # store the attestation in this repository
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.release.outputs.images) }}
+    env:
+      REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME || github.repository }}
+      TAG: ${{ needs.release.outputs.tag }}
+      SPARK: ${{ matrix.spark }}
+      PYTHON: ${{ matrix.python }}
+      DEFAULT_LINE: ${{ matrix.default }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+
+      # imagetools uses the installed Buildx client. Keep privileged builders out of the signing job.
+      - name: Check Buildx and normalize repository
+        id: preflight
+        run: python3 .github/scripts/release_image.py preflight
+
+      - name: Log in to registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.IMAGE_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.IMAGE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: $/.github/actions/release-image-metadata
+        with:
+          image: ${{ steps.preflight.outputs.image }}
+          line: ${{ toJSON(matrix) }}
+          tag: ${{ needs.release.outputs.tag }}
+          prerelease: ${{ needs.release.outputs.prerelease }}
+
+      - name: Download AMD64 record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digest-spark${{ matrix.spark }}-amd64
+          path: ${{ runner.temp }}/records/amd64
+
+      - name: Download ARM64 record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digest-spark${{ matrix.spark }}-arm64
+          path: ${{ runner.temp }}/records/arm64
+
+      - name: Validate platforms, publish and verify index
+        id: index
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ${{ steps.preflight.outputs.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: python3 .github/scripts/release_image.py publish
 
       # Signed provenance for the pushed multi-arch index (the digest every tag of this line points to), stored in
       # this repository and pushed next to the image. The BuildKit provenance/SBOM above are unsigned.
@@ -400,7 +492,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ${{ steps.preflight.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
