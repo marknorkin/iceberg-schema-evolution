@@ -241,7 +241,8 @@ Index jobs also need `gh`. They use `docker buildx imagetools` directly without 
 Unexpected architectures stop the build.
 
 Dependabot does not update the binfmt or BuildKit image inputs. Before changing a digest, review the upstream
-release and inspect the index by digest for both Linux architectures. After a BuildKit update, recheck
+release and inspect the index by digest for both Linux architectures. Update the BuildKit pin in
+[CI](../.github/workflows/ci.yaml) and [release](../.github/workflows/release.yaml) together, then recheck
 the SBOM and provenance layout. Leave QEMU image and Buildx binary caching off. Use a fresh builder per platform job.
 Keep layer cache imports and exports disabled so the hash checks and Debian upgrade run on each build.
 
@@ -263,9 +264,20 @@ tag writes are separate operations and another writer can race them.
   tag, missing evidence, newer stable release before a floating update or newer floating alias requires
   investigation. Stop and compare original artifacts, registry references and release history. Never force a
   versioned tag, move aliases backwards or rebuild a published version in place.
-- **Rejected or abandoned after a push.** Treat untagged digests as unpublished even though public packages
-  may be pulled by digest. Retain them. Manual cleanup requires approval of the exact references and proof
-  that no published index or pending retry needs them. The workflow never deletes registry objects.
+- **Rejected or abandoned after a push.** Treat untagged platform indexes as unpublished even though
+  public packages may be pulled by digest. Retain them for retries.
+
+### Untagged versions in GHCR
+
+Expect six untagged platform indexes per release with the current matrix (three Spark lines × two
+architectures). Retries and abandoned runs can leave more. The final index for each Spark line references
+the image and attestation manifests from both platform indexes directly. GHCR can also list those child
+manifests as untagged. **Never bulk-delete untagged versions.** Removing a child can break a published image.
+
+The workflow never deletes registry objects. Retain untagged versions by default. For manual cleanup,
+consider only an exact platform index digest from the `build-image` job summary and its matching
+`digest-sparkA.B-<arch>` artifact. Confirm that no published index or pending retry needs it and obtain
+approval for that exact reference. If the evidence is missing or inconsistent, keep the version.
 
 ### Rehearsing and measuring image publishing
 
