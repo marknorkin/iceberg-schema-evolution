@@ -75,13 +75,18 @@ def test_workflows_and_actions_pin_qemu_and_disable_its_image_cache():
         assert inputs.get("cache-image") is False, location
 
 
-def test_release_workflow_pins_buildkit_and_disables_the_buildx_binary_cache():
-    steps = _action_inputs("docker/setup-buildx-action", [REPO / ".github" / "workflows" / "release.yaml"])
-    assert len(steps) == 1, "only build-image needs a builder"
-    location, inputs = steps[0]
-    assert inputs.get("cache-binary") is False, location
-    assert inputs.get("driver") == "docker-container", location
-    assert re.fullmatch(r"image=moby/buildkit@sha256:[0-9a-f]{64}", inputs.get("driver-opts", "")), location
+def test_workflows_and_actions_use_the_same_pinned_buildkit_and_disable_the_buildx_binary_cache():
+    action = "docker/setup-buildx-action"
+    workflows = REPO / ".github" / "workflows"
+    release = _action_inputs(action, [workflows / "release.yaml"])
+    assert len(release) == 1, "only build-image needs a builder in release.yaml"
+    assert _action_inputs(action, [workflows / "ci.yaml"]), "CI must build with the release builder"
+    pin = release[0][1].get("driver-opts", "")
+    assert re.fullmatch(r"image=moby/buildkit@sha256:[0-9a-f]{64}", pin), pin
+    for location, inputs in _action_inputs(action, WORKFLOWS_AND_ACTIONS):
+        assert inputs.get("cache-binary") is False, location
+        assert inputs.get("driver") == "docker-container", location
+        assert inputs.get("driver-opts") == pin, location
 
 
 def test_signing_job_does_not_set_up_buildkit_or_qemu():
