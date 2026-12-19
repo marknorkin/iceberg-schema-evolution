@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|apply_patch|Edit|Write|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --path-format=absolute --git-common-dir)/../scripts/agent_workflow.py\" hook",
+            "timeout": 30,
+            "statusMessage": "Checking the agent workflow policy"
+          }
+        ]
+      }
+    ]
+  }
+}

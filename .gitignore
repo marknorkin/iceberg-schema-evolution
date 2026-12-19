@@ -16,3 +16,7 @@ junit-report.xml
 *junit-report.xml
 *.coverage
 coverage/
+
+# Implementer/reviewer agents (docs/agents/README.md): worktrees and local review history
+.worktrees/
+code-review/
