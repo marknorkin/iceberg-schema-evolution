@@ -53,7 +53,7 @@ Keep technical names exactly as written: file paths, flags, commands, classes, f
 
 ## Rules for each kind of text
 
-**Commit messages and PR titles.** The subject line uses Conventional Commits: `type(scope)!: summary`. semantic-release reads the type to choose the release. Do not change the type or scope to make the English simpler (see "Release & deployment" in `AGENTS.md`). PRs are squash-merged, so the PR title becomes the commit subject, and the subject becomes a line in the GitHub Release notes. Write the summary in lowercase, in the imperative mood, with no period at the end. In the body, say why first, then what changed.
+**Commit messages and PR titles.** The subject line uses Conventional Commits: `type: summary`, with an optional `(scope)` and an optional `!` for a breaking change. semantic-release reads the prefix to choose the release (see "Release & deployment" in `AGENTS.md`). When you edit an existing subject, keep its whole prefix unchanged, including whether it has a `!`. For example, keep `fix(cli):` and simplify only the summary. PRs are squash-merged, so the PR title becomes the commit subject, and the subject becomes a line in the GitHub Release notes. Write the summary in lowercase, in the imperative mood, with no period at the end. In the body, say why first, then what changed.
 
 **PR descriptions.** Start with a short summary of what changed and why. Then add the parts that apply: notable decisions, the checks you ran and their results, and the risks. Squash merges also put the PR description into the commit body.
 
@@ -71,20 +71,20 @@ Before:
 > In the event that a column has been removed from the table definition, it should be noted that the apply operation will be failed by the tool unless the `--allow-drops` flag has been provided.
 
 After:
-> If you remove a column from a table definition, `apply` fails with exit code 1. To drop the column, pass `--allow-drops`.
+> If you remove a column from a table definition without `--allow-drops`, `apply` fails with exit code 1.
 
 Before:
-> Make sure you regenerate the plan file before applying since stale plans get rejected if anything changed in the meantime.
+> Make sure you regenerate the plan file before applying, since a saved plan gets rejected when it no longer matches the recomputed one.
 
 After:
-> 1. Run `dry-run --plan-out plan.json`.
+> 1. Generate the plan with `--mode dry-run --plan-out plan.json`.
 > 2. Review the plan.
-> 3. Run `apply --plan plan.json`.
+> 3. Apply the reviewed plan with `--mode apply --plan plan.json`.
 >
-> If the schemas or the target changed after step 1, `apply` raises `StalePlanError` and changes nothing. Start again at step 1.
+> If the recomputed plan differs from the saved plan, `apply` stops before it makes any change. Generate and review a new plan.
 
 Before:
-> fix: Fixed an issue where partition fields weren't being renamed properly in some cases.
+> fix: Fixed an issue where partition fields weren't being renamed properly when only their name was changed.
 
 After:
 > fix: rename a partition field whose name alone changed
