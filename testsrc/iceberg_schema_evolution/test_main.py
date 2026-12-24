@@ -767,6 +767,162 @@ def test_a_failed_database_drop_says_its_tables_may_be_gone():
     assert "Failed: DROP db (tables inside it may already be dropped)" in out.export_text()
 
 
+def _main_drops_namespace(pipeline_args, monkeypatch, catalogs, db: str, tables: list[str], fault: dict):
+    """Runs main() against a target whose namespace `db` is an orphan. `fault` replaces catalog methods for the run.
+    Returns the exit code, the output and the number of `drop_namespace` calls."""
+    source, target, spark = catalogs
+    target.create_namespace(db, properties={"owner_team": "data-ops"})
+    for table in tables:
+        target.create_table(f"{db}.{table}", schema=Schema(NestedField(1, "id", IntegerType())))
+
+    with (
+        patch.dict(vars(target), fault),
+        patch.object(target, "drop_namespace", wraps=target.drop_namespace) as drop_namespace,
+    ):
+        code, text = _run_main(
+            pipeline_args,
+            monkeypatch,
+            lambda args, console, _allow_drops: _run_pipeline(args, console, source, target, spark, allow_drops=True),
+        )
+    return code, text, drop_namespace.call_count
+
+
+def _assert_namespace_drop_stopped(target, db: str, text: str, drop_namespace_calls: int) -> None:
+    assert drop_namespace_calls == 0
+    assert target.load_namespace_properties(db)["owner_team"] == "data-ops"
+    assert "DONE" not in text
+    assert "Completed Successfully" not in text
+    assert "Applied (0): -" in text
+
+
+@pytest.mark.parametrize("tables", [[], ["t1"]], ids=["empty", "one_table"])
+def test_a_failed_listing_keeps_the_namespace(
+    pipeline_args,
+    monkeypatch,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+    tables,
+):
+    target = isolated_target_catalog
+    # Only the first listing fails: `drop_namespace` makes its own, which then finds an empty namespace.
+    listing = MagicMock(side_effect=[RuntimeError("listing failed"), *[[(unique_db_name, t) for t in tables]] * 5])
+
+    code, text, calls = _main_drops_namespace(
+        pipeline_args,
+        monkeypatch,
+        (isolated_source_catalog, target, isolated_spark_session),
+        unique_db_name,
+        tables,
+        {"list_tables": listing},
+    )
+
+    assert code == 1
+    assert "Error: listing failed" in text
+    assert f"Failed: DROP {unique_db_name} (tables inside it may already be dropped)" in text
+    _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
+    assert target.list_tables(unique_db_name) == [(unique_db_name, t) for t in tables]
+
+
+@pytest.mark.parametrize(
+    ("failing_call", "dropped_before_error", "tables_left"),
+    [(1, False, 3), (2, False, 2), (3, True, 0)],
+    ids=["first", "later", "last_table_gone_but_error_returned"],
+)
+def test_a_failed_child_drop_keeps_the_namespace(
+    pipeline_args,
+    monkeypatch,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+    failing_call,
+    dropped_before_error,
+    tables_left,
+):
+    target = isolated_target_catalog
+    real_drop = target.drop_table
+    attempts = []
+
+    def drop_table(identifier):
+        attempts.append(identifier)
+        if len(attempts) != failing_call:
+            return real_drop(identifier)
+        if dropped_before_error:
+            real_drop(identifier)
+        raise RuntimeError("child drop failed")
+
+    code, text, calls = _main_drops_namespace(
+        pipeline_args,
+        monkeypatch,
+        (isolated_source_catalog, target, isolated_spark_session),
+        unique_db_name,
+        ["t1", "t2", "t3"],
+        {"drop_table": drop_table},
+    )
+
+    assert code == 1
+    assert "Error: child drop failed" in text
+    assert f"Failed: DROP {unique_db_name} (tables inside it may already be dropped)" in text
+    _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
+    assert len(attempts) == failing_call  # the tables after the failure are not attempted
+    assert len(target.list_tables(unique_db_name)) == tables_left
+
+
+def test_sigterm_during_a_child_drop_keeps_the_namespace(
+    pipeline_args,
+    monkeypatch,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+):
+    target = isolated_target_catalog
+
+    code, text, calls = _main_drops_namespace(
+        pipeline_args,
+        monkeypatch,
+        (isolated_source_catalog, target, isolated_spark_session),
+        unique_db_name,
+        ["t1"],
+        {"drop_table": lambda _identifier: signal.raise_signal(signal.SIGTERM)},
+    )
+
+    assert code == 143
+    assert f"Interrupted: DROP {unique_db_name}" in text
+    assert "Terminated by SIGTERM." in text
+    _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
+
+
+def test_a_successful_namespace_drop_removes_its_tables_and_reports_done(
+    pipeline_args,
+    monkeypatch,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+):
+    target = isolated_target_catalog
+
+    code, text, calls = _main_drops_namespace(
+        pipeline_args,
+        monkeypatch,
+        (isolated_source_catalog, target, isolated_spark_session),
+        unique_db_name,
+        ["t1", "t2"],
+        {},
+    )
+
+    assert code == 0
+    assert calls == 1
+    assert (
+        f"Applying DROP on {unique_db_name}... \n      Recursively dropping 2 tables in {unique_db_name}... DONE"
+        in text
+    )
+    assert (unique_db_name,) not in target.list_namespaces()
+
+
 @pytest.mark.parametrize("interrupt", [SystemExit(143), KeyboardInterrupt()])
 def test_an_interrupted_apply_still_reports_what_was_applied(interrupt):
     """SIGTERM (SystemExit 143, from termination.sigterm_unwinds) or Ctrl-C part way: report, then re-raise as is."""
