@@ -26,10 +26,10 @@ uv run task test                  # unit + integration, with the coverage gate
 uv run task e2e                   # needs Docker; run it when you change apply, catalog or CLI code
 ```
 
-To run a single test, pass `--no-cov -n0`, or the run fails the coverage gate:
+To run a single test, pass `--no-cov`, or the run fails the coverage gate (`-n0` turns off parallel workers):
 
 ```bash
-uv run pytest testsrc/iceberg_schema_evolution/plan/diff/test_table_diff.py::test_name --no-cov -n0
+uv run pytest testsrc/iceberg_schema_evolution/plan/diff/test_table_diff.py::test_schema_drop_column --no-cov -n0
 ```
 
 Warnings are errors in tests (`filterwarnings = error`). Add tests next to the code you change: `testsrc/` mirrors
@@ -54,8 +54,9 @@ Dependency changes have their own rules (`fix(deps):`, `feat(deps):`, `feat(deps
 
 This tool changes production catalogs, so a few behaviours are not negotiable:
 
-- **Destructive changes stay opt-in.** Dropping tables, namespaces or columns needs `--allow-drops`, and format upgrades
-  need `--allow-format-upgrade`. Without the flag, the plan must refuse the change.
+- **Destructive changes stay opt-in.** `dry-run` shows proposed changes. Without `--allow-drops`, `apply` skips
+  orphan tables and namespaces with a warning. It fails on column drops. Format upgrades require
+  `--allow-format-upgrade`. Downgrades always fail.
 - **The target is touched only through PyIceberg.** Spark only validates and builds the desired state locally.
 - **Secrets never reach logs, plan files or the local Spark JVM.** Everything printed to the console is treated as
   untrusted data.

@@ -368,7 +368,7 @@ writable `emptyDir` at `/tmp`.
 
 ## 🤝 Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md): development checks, commit conventions and the rules every change must keep.
+See [CONTRIBUTING.md](https://github.com/marknorkin/iceberg-schema-evolution/blob/main/CONTRIBUTING.md) for development checks, commit conventions and project rules.
 
 ## 🚀 Releases
 
