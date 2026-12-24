@@ -1,6 +1,7 @@
 name: Bug report
 description: Report an error, a wrong plan or other unexpected behaviour
 labels: ["bug"]
+type: Bug
 body:
   - type: markdown
     attributes:
