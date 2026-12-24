@@ -1,0 +1,60 @@
+name: Bug report
+description: Report an error, a wrong plan or other unexpected behaviour
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. **Security problems don't belong here:** report them privately as
+        described in [SECURITY.md](https://github.com/marknorkin/iceberg-schema-evolution/blob/main/SECURITY.md).
+
+        Remove credentials, hostnames and other secrets from everything you paste below.
+
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: Output of `iceberg-schema-evolution --version` (with Docker, `docker run --rm <image> --version`).
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run it?
+      options:
+        - pip / uv (PyPI)
+        - Docker image (GHCR)
+        - From source
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Target catalog
+      description: Catalog database and object store.
+      placeholder: e.g. JDBC on Postgres 16 + AWS S3, SQLite + MinIO
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: |
+        What you ran (`dry-run` or `apply`, with its flags), what you expected and what happened instead.
+        Include the smallest schema files (SQL or YAML) that show the problem and, if relevant, the target table's
+        current schema.
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The full console output or traceback.
+      render: text
+    validations:
+      required: false
