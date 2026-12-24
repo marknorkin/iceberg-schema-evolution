@@ -368,10 +368,7 @@ writable `emptyDir` at `/tmp`.
 
 ## 🤝 Contributing
 
-1.  Install `uv`.
-2.  Run `uv sync --all-groups` to ensure you have pytest, ruff, coverage tools and taskipy.
-3.  Ensure code is formatted: `uv run ruff check .`
-4.  Run tests: `uv run task test` and `uv run task e2e`.
+See [CONTRIBUTING.md](https://github.com/marknorkin/iceberg-schema-evolution/blob/main/CONTRIBUTING.md) for development checks, commit conventions and project rules.
 
 ## 🚀 Releases
 
