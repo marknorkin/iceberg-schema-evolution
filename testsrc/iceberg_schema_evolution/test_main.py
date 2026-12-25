@@ -1,6 +1,9 @@
 import io
+import json
 import signal
+import sqlite3
 from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -134,30 +137,49 @@ def test_pipeline_updates_existing_resources(
     assert "data" in [f.name for f in updated_table.schema().fields]
 
 
+def _write_database(schemas_dir: Path, db: str):
+    content = {"kind": "Database", "database_name": db, "properties": {"contact_team": "data-ops"}}
+    (schemas_dir / f"{db}_db.yaml").write_text(yaml.dump(content))
+
+
+def _stored_rows(catalog) -> list[str]:
+    """Every row of the catalog database, as SQL: two equal results mean that nothing was written in between."""
+    with closing(sqlite3.connect(catalog.engine.url.database)) as conn:
+        return list(conn.iterdump())
+
+
+@pytest.mark.parametrize("database_declared", [True, False])
 def test_pipeline_skips_drop_without_flag(
-    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+    pipeline_args,
+    console,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+    database_declared,
 ):
     """
-    Scenario: Orphan table. allow_drops=False.
+    Scenario: Orphan table. allow_drops=False. The run is repeated.
+    Result: Neither run writes to the target, so a skipped drop does not add 'exists' to its namespace either.
     """
-    isolated_target_catalog.create_namespace(unique_db_name)
+    if database_declared:
+        _write_database(Path(pipeline_args.schemas_dir), unique_db_name)
+    isolated_target_catalog.create_namespace(unique_db_name, properties={"contact_team": "data-ops"})
     isolated_target_catalog.create_table(
         f"{unique_db_name}.orphan_table", schema=Schema(NestedField(1, "id", IntegerType()))
     )
 
-    mock_spark_ctx = MagicMock()
-    mock_spark_ctx.__enter__.return_value = isolated_spark_session
-    mock_spark_ctx.__exit__.return_value = None
+    before = _stored_rows(isolated_target_catalog)
 
-    with (
-        patch("iceberg_schema_evolution.main._init_target_catalog", return_value=isolated_target_catalog),
-        patch("iceberg_schema_evolution.main.load_local_catalog", return_value=isolated_source_catalog),
-        patch("iceberg_schema_evolution.main.create_spark_session", return_value=mock_spark_ctx),
-    ):
-        run_schema_evolution_pipeline(pipeline_args, console, allow_drops=False)
+    for _ in range(2):
+        _run_fresh(pipeline_args, console, isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+        text = console.export_text()
+        assert "SKIPPED (Safety)" in text
+        assert "DATABASE UPDATE" not in text
+        assert _stored_rows(isolated_target_catalog) == before
 
     assert isolated_target_catalog.table_exists(f"{unique_db_name}.orphan_table")
-    assert "SKIPPED (Safety)" in console.export_text()
 
 
 def test_pipeline_executes_drop_with_flag(
@@ -663,13 +685,13 @@ def _with_plan(args, mode: str, plan_out=None, plan=None):
     return args
 
 
-def _run_fresh(args, console, source, target, spark):
+def _run_fresh(args, console, source, target, spark, allow_drops=False):
     """A run as the CLI makes it: on an empty local catalog (the tests share one Spark session between runs)."""
     for namespace in source.list_namespaces():
         for table in source.list_tables(namespace):
             source.drop_table(table)
         source.drop_namespace(namespace)
-    _run_pipeline(args, console, source, target, spark)
+    _run_pipeline(args, console, source, target, spark, allow_drops)
 
 
 def test_plan_file_round_trip_applies_the_reviewed_plan(
@@ -693,6 +715,70 @@ def test_plan_file_round_trip_applies_the_reviewed_plan(
     assert "Plan file matches the target (sha256:" in console.export_text()
     for table in ("t1", "t2"):
         assert _columns(isolated_target_catalog, unique_db_name, table) == ["id", "data"]
+
+
+def _declared_database_with_orphan_table(target, schemas_dir: Path, db: str) -> None:
+    """The database is in sync and has no 'exists' property. Its only table is not declared."""
+    _write_database(schemas_dir, db)
+    target.create_namespace(db, properties={"contact_team": "data-ops"})
+    target.create_table(f"{db}.orphan_table", schema=Schema(NestedField(1, "id", IntegerType())))
+
+
+def test_plan_file_shows_the_exists_property_of_a_namespace_that_loses_a_table(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _declared_database_with_orphan_table(isolated_target_catalog, schemas_dir, unique_db_name)
+    plan = schemas_dir.parent / "plan.json"
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+    pipeline_args.allow_drops = True
+
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(plan)), console, *catalogs, allow_drops=True)
+
+    changes = [p["changes"] for p in json.loads(plan.read_text())["plans"] if "changes" in p]
+    assert changes == [{"set_properties": {"exists": "true"}, "remove_properties": []}]
+    assert "DATABASE UPDATE" in console.export_text()
+
+    _run_fresh(_with_plan(pipeline_args, "apply", plan=str(plan)), console, *catalogs, allow_drops=True)
+
+    assert not isolated_target_catalog.table_exists(f"{unique_db_name}.orphan_table")
+    assert isolated_target_catalog.load_namespace_properties(unique_db_name) == {
+        "contact_team": "data-ops",
+        "exists": "true",
+    }
+
+    _run_fresh(_with_plan(pipeline_args, "dry-run"), console, *catalogs, allow_drops=True)
+    assert "already in sync" in console.export_text()
+
+
+def test_table_update_with_allow_drops_does_not_update_the_namespace(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    """Only a planned table drop adds 'exists' to the namespace, not the flag or another table change."""
+    _two_tables_to_update(isolated_target_catalog, Path(pipeline_args.schemas_dir), unique_db_name)
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+    _run_fresh(_with_plan(pipeline_args, "apply"), console, *catalogs, allow_drops=True)
+
+    assert _columns(isolated_target_catalog, unique_db_name, "t1") == ["id", "data"]
+    assert isolated_target_catalog.load_namespace_properties(unique_db_name) == {"contact_team": "data-ops"}
+
+
+def test_plan_file_reviewed_without_drops_is_refused_with_drops(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _declared_database_with_orphan_table(isolated_target_catalog, schemas_dir, unique_db_name)
+    plan = schemas_dir.parent / "plan.json"
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+    _run_fresh(_with_plan(pipeline_args, "dry-run", plan_out=str(plan)), console, *catalogs)
+    before = _stored_rows(isolated_target_catalog)
+
+    pipeline_args.allow_drops = True
+    with pytest.raises(StalePlanError):
+        _run_fresh(_with_plan(pipeline_args, "apply", plan=str(plan)), console, *catalogs, allow_drops=True)
+
+    assert _stored_rows(isolated_target_catalog) == before
 
 
 def test_plan_file_stale_target_applies_nothing(

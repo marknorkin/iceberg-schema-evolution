@@ -11,14 +11,20 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 import pytest
+import sqlalchemy
 import yaml
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.schema import Schema
 from pyiceberg.types import IntegerType, NestedField, StringType
+from rich.console import Console
 from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import IntegrityError
 
-from iceberg_schema_evolution.main import main
+from iceberg_schema_evolution.main import _execute_plans, main
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
+from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 TEST_BUCKET = "test-bucket"
 # MinIO images are no longer pullable from Docker Hub / quay.io; S3Mock is a free S3-compatible stand-in.
@@ -580,3 +586,79 @@ def test_struct_column_table_evolves_and_stays_in_sync(
     assert [f.name for f in schema.fields] == ["event_id", "device", "country"]
     assert schema.find_field("device.browser").field_type == StringType()
     assert [schema.find_column_name(f.source_id) for f in table.spec().fields] == ["country"]
+
+
+@pytest.mark.e2e
+def test_namespace_stays_listed_after_its_last_property_and_table_are_removed(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    database_file = schemas_dir / "db.sql"
+    table_file = schemas_dir / "orders.sql"
+    database_file.write_text(f"CREATE DATABASE {unique_db_name} WITH DBPROPERTIES ('team' = 'data_eng')")
+    table_file.write_text(f"CREATE TABLE {unique_db_name}.orders (id BIGINT) USING iceberg")
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, ddl_format="sql")) == 0
+    before = catalog_client.load_namespace_properties(unique_db_name)
+    assert before["team"] == "data_eng"
+    assert "exists" not in before
+
+    # The database is still declared, but without its property and its only table.
+    database_file.write_text(f"CREATE DATABASE {unique_db_name}")
+    table_file.unlink()
+    assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, ddl_format="sql", allow_drops=True)) == 0
+
+    assert (unique_db_name,) in catalog_client.list_namespaces()
+    assert catalog_client.list_tables(unique_db_name) == []
+    after = catalog_client.load_namespace_properties(unique_db_name)
+    assert after["exists"] == "true"
+    assert "team" not in after
+
+    capsys.readouterr()
+    dry_run = build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", ddl_format="sql", allow_drops=True)
+    assert run_main_safe(dry_run) == 0
+    assert "already in sync" in capsys.readouterr().out
+
+
+@pytest.mark.e2e
+def test_overlapping_namespace_updates_fail_one_run_and_a_retry_converges(unique_db_name, catalog_client):
+    """
+    Two runs remove different properties at the same moment, and both add 'exists'. The first commits between the
+    delete and the insert of the second, whose insert then breaks the primary key.
+    """
+    catalog_client.create_namespace(unique_db_name, properties={"a": "1", "b": "2"})
+    first = load_catalog(catalog_client.name, **catalog_client.properties)
+
+    def removal_of(key: str) -> EvolutionPlan:
+        return EvolutionPlan(
+            identifier=IcebergIdentifier(None, unique_db_name, None, IcebergSupportedObjectType.NAMESPACE),
+            action=PlanAction.UPDATE,
+            database_diff=DatabaseDiff(
+                has_changes=True, properties_to_set={"exists": "true"}, properties_to_remove=[key]
+            ),
+        )
+
+    committed = []
+
+    def commit_first(_conn, _cursor, statement, *_):
+        if statement.startswith("INSERT INTO iceberg_namespace_properties") and not committed:
+            committed.append(True)
+            _execute_plans(Console(quiet=True), first, [removal_of("a")], allow_drops=False)
+
+    console = Console(record=True, width=200)
+    sqlalchemy.event.listen(catalog_client.engine, "before_cursor_execute", commit_first)
+    try:
+        with pytest.raises(IntegrityError):
+            _execute_plans(console, catalog_client, [removal_of("b")], allow_drops=False)
+    finally:
+        sqlalchemy.event.remove(catalog_client.engine, "before_cursor_execute", commit_first)
+
+    # The report is accurate: the failed update left nothing behind, and the namespace is listed.
+    assert committed == [True]
+    text = console.export_text()
+    assert f"Failed: UPDATE {unique_db_name} (a single commit: none of it was applied)" in text
+    assert catalog_client.load_namespace_properties(unique_db_name) == {"b": "2", "exists": "true"}
+    assert (unique_db_name,) in catalog_client.list_namespaces()
+
+    _execute_plans(console, catalog_client, [removal_of("b")], allow_drops=False)
+    assert catalog_client.load_namespace_properties(unique_db_name) == {"exists": "true"}

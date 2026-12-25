@@ -145,7 +145,10 @@ applies only its own recomputed one.
   built on the table as it was read for the plan. Schema and partition changes fail to commit if the table's schema
   or spec changed since that read. Property-only and format-version changes assert only the table's identity
   (PyIceberg adds no other requirement for them), and namespace property updates have no compare-and-swap, so a
-  concurrent write to those in the seconds between the check and the commit is not detected. The catalog has no
+  concurrent write to those in the seconds between the check and the commit is not detected. There is one exception:
+  if two applies set the same namespace property at the same moment, one of them can fail with a duplicate key error.
+  This includes the `exists` property that the tool adds. None of the failed namespace update is applied. Run dry-run
+  and apply again. The catalog has no
   transaction across tables: a failure part way leaves the earlier tables changed, and the run lists what was
   applied, what failed and what was not attempted (also when it is stopped by SIGTERM or Ctrl-C, e.g. a cancelled CI
   job; the object being committed at that moment may or may not have been changed).

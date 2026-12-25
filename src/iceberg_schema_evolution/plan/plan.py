@@ -13,23 +13,29 @@ from iceberg_schema_evolution.models import (
     ENGINE_DEFAULT_TABLE_PROPERTIES,
     FORMAT_VERSION_PROPERTY,
     MAX_TARGET_FORMAT_VERSION,
+    NAMESPACE_EXISTS_PROPERTY,
     IcebergIdentifier,
     IcebergMetadata,
     IcebergSupportedObjectType,
     is_reserved_namespace,
 )
-from iceberg_schema_evolution.plan.diff.db_diff import calculate_database_diff
+from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff, calculate_database_diff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, calculate_table_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 
 def build_evolution_plans(
-    loaded_ddls: LoadedDDLs, local_catalog: Catalog, target_catalog: Catalog, max_format_version: int | None = None
+    loaded_ddls: LoadedDDLs,
+    local_catalog: Catalog,
+    target_catalog: Catalog,
+    max_format_version: int | None = None,
+    allow_drops: bool = False,
 ) -> list[EvolutionPlan]:
     """
     Orchestrates the comparison process.
     Strategy: "Make Target look like Local".
     max_format_version: the highest table format version the target's readers support (--max-format-version).
+    allow_drops: whether apply executes the planned drops (--allow-drops). The drops are planned in both cases.
     """
     plans: list[EvolutionPlan] = []
 
@@ -40,20 +46,19 @@ def build_evolution_plans(
 
     # --- PHASE A: SYNC LOCAL -> REMOTE (Create, Update, No-Op) ---
     for db_name, loaded_db in loaded_ddls.databases.items():
-        # A1. Database Plan
-        db_plan = _create_database_plan(loaded_db, local_catalog, target_catalog, existing_remote_dbs)
-        plans.append(db_plan)
-
-        # A2. Table Plans (Create/Update/No_Op/Drop)
-        plans.extend(
-            _sync_tables_in_database(
-                loaded_db,
-                local_catalog,
-                target_catalog,
-                db_exists_in_target=(db_name in existing_remote_dbs),
-                max_format_version=max_format_version,
-            )
+        # A1. Table Plans (Create/Update/No_Op/Drop)
+        table_plans = _sync_tables_in_database(
+            loaded_db,
+            local_catalog,
+            target_catalog,
+            db_exists_in_target=(db_name in existing_remote_dbs),
+            max_format_version=max_format_version,
         )
+
+        # A2. Database Plan: it depends on the table drops, but it is executed before them
+        drops_tables = allow_drops and any(p.action == PlanAction.DROP for p in table_plans)
+        plans.append(_create_database_plan(loaded_db, local_catalog, target_catalog, existing_remote_dbs, drops_tables))
+        plans.extend(table_plans)
 
     # --- PHASE B: SYNC REMOTE -> LOCAL (Drop Stale Databases) ---
     for remote_db in existing_remote_dbs:
@@ -134,7 +139,11 @@ def _get_existing_remote_namespaces(target_catalog: Catalog) -> set[str]:
 
 
 def _create_database_plan(
-    loaded_db: LoadedDatabase, local_catalog: Catalog, target_catalog: Catalog, existing_remote_dbs: set[str]
+    loaded_db: LoadedDatabase,
+    local_catalog: Catalog,
+    target_catalog: Catalog,
+    existing_remote_dbs: set[str],
+    drops_tables: bool,
 ) -> EvolutionPlan:
     db_ident = loaded_db.identifier
     desired_meta = extract_full_metadata(local_catalog, db_ident)
@@ -144,6 +153,8 @@ def _create_database_plan(
 
     current_meta = extract_full_metadata(target_catalog, db_ident)
     diff = calculate_database_diff(current_meta, desired_meta)
+    if diff.properties_to_remove or drops_tables:
+        _keep_namespace_listed(target_catalog, db_ident.db, diff)
 
     return EvolutionPlan(
         identifier=db_ident,
@@ -152,6 +163,18 @@ def _create_database_plan(
         desired_metadata=desired_meta,
         database_diff=diff,
     )
+
+
+def _keep_namespace_listed(target_catalog: Catalog, db_name: str, diff: DatabaseDiff) -> None:
+    """
+    Adds the `exists` property to the diff, unless the target already stores it.
+    A JDBC catalog lists a namespace only while it has a property or a table. The property is added even if others
+    remain, because a concurrent run can remove those.
+    """
+    # Not the extracted metadata: that leaves out the catalog-managed properties, and `exists` is one of them.
+    if NAMESPACE_EXISTS_PROPERTY not in target_catalog.load_namespace_properties(db_name):
+        diff.properties_to_set[NAMESPACE_EXISTS_PROPERTY] = "true"
+        diff.has_changes = True
 
 
 def _create_table_plan(
