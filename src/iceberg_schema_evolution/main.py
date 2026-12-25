@@ -128,7 +128,7 @@ def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
 
         console.print("[bold]3. Calculating Evolution Plans...[/bold]")
         plans = build_evolution_plans(
-            loaded_ddls, local_catalog, target_catalog, getattr(args, "max_format_version", None)
+            loaded_ddls, local_catalog, target_catalog, getattr(args, "max_format_version", None), allow_drops
         )
         console.print(f"   Generated {len(plans)} execution plans.\n")
 

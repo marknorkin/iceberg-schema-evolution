@@ -12,11 +12,15 @@ from pyiceberg.table.sorting import SortOrder
 # Both are reserved by Spark (cannot be set via TBLPROPERTIES), so excluding them loses nothing user-defined.
 CATALOG_MANAGED_TABLE_PROPERTIES: frozenset[str] = frozenset({"location", "owner"})
 
+# The JDBC catalog lists a namespace only while it has a property or a table. PyIceberg stores this property for a
+# namespace created without properties. The planner adds it when a declared namespace loses a property or a table.
+NAMESPACE_EXISTS_PROPERTY = "exists"
+
 # Namespace properties owned by Spark or the catalog:
 # - owner: as for tables, the OS user of the Spark session (Spark refuses it in DBPROPERTIES).
-# - exists: marker row the JDBC/SQL catalog stores so that a namespace without properties still exists.
+# - exists: see above.
 # The namespace 'location' and 'comment' are user-managed and stay in the diff.
-CATALOG_MANAGED_NAMESPACE_PROPERTIES: frozenset[str] = frozenset({"owner", "exists"})
+CATALOG_MANAGED_NAMESPACE_PROPERTIES: frozenset[str] = frozenset({"owner", NAMESPACE_EXISTS_PROPERTY})
 
 # Namespace names that start with this prefix are reserved for the tool, which may keep its own data in the target
 # catalog later. They are never planned (so never dropped), and the schema files cannot declare them.
