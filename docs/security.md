@@ -1,7 +1,8 @@
 # Security model
 
 This page explains what the tool trusts, what it protects against, and how to run it with the least access. It
-describes the current release. To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+describes the current release, except where the text says "planned". To report a vulnerability, see
+[SECURITY.md](../SECURITY.md).
 
 ## How a run works
 
@@ -10,13 +11,36 @@ and a local warehouse), and reads the current state of the target catalog throug
 `dry-run` prints the plan. `apply` commits it to the target through PyIceberg transactions. No SQL is ever sent to the
 target, and Spark never connects to it. See [architecture.md](architecture.md) for the pipeline.
 
+## Responsibilities
+
+The tool compares schemas and applies approved changes. It is not a security control for the catalog, for PyIceberg or
+for the CI system.
+
+| Owner | Responsible for |
+|---|---|
+| This tool | A correct schema diff and plan. No drops without `--allow-drops`. `apply --plan` refuses a saved plan that no longer matches. None of its own credentials in logs or plan files. Names and property values from the schema files and the target do appear there, so do not store a secret in a table or namespace property. |
+| The team that runs the tool | The choice of a catalog that it trusts. Permissions on the catalog and the tables. The approval of each saved plan: the tool cannot know who read it. Secrets, CI and network. PyIceberg upgrades. |
+| PyIceberg and the catalog | The catalog protocol and login. Safe class loading. Storage credentials. The security of the catalog server. |
+
+**Known limit.** For a dropped namespace, the saved plan holds the name and the properties of the namespace, but not its
+tables. So `apply --plan` with `--allow-drops` also drops a table that another job added after the review. On PyIceberg
+0.10.0 to 0.11.1 with a JDBC catalog, it can also drop a view. On 0.12.0, the view stays in the catalog, but the
+namespace loses its properties. The `dry-run` output also shows only the name of the namespace, so list its tables
+before you approve the drop. Do not drop a namespace with the tool if it can hold a view, or if another job can add an
+object to it.
+
+The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
+because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can
+reduce a risk without removing it. [Accepted risks](#accepted-risks) lists the defects that are known today and what
+stays after the fixes.
+
 ## Trust boundaries
 
 | Input | Who controls it | How the tool treats it |
 |---|---|---|
-| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
+| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below). A table property can name a Python class ([Accepted risks](#accepted-risks)) |
 | CLI arguments and environment | the operator / the CI job definition | Trusted |
-| Target catalog (DB and object store) | the platform team | Trusted for integrity; its names and values are shown as data |
+| Target catalog (DB and object store) | the platform team | Trusted, also for the code that PyIceberg loads ([Accepted risks](#accepted-risks)); its names and values are shown as data |
 | Spark jars | Maven Central or your mirror | sha256 verified on download, and on every run from the pip install's cache; not on the Ivy opt-in (below) |
 | Local working directory | the OS user running the tool | Private to that user, removed after the run |
 | Plan file (`--plan`) | whoever can write the file or the CI artifact | Untrusted: compared with the recomputed plan, never executed (below) |
@@ -71,6 +95,9 @@ from pull request content, issue text or any other input an outsider controls.
 The tool trusts the target to report its own state correctly. Names and values read from the target or the schema
 files are printed as data: Rich markup, emoji codes and control characters are shown literally, so a crafted name
 can't restyle the plan or forge lines in it.
+
+This trust has a consequence. PyIceberg also reads settings from the target, and some settings name Python classes. See
+[Accepted risks](#accepted-risks).
 
 ### Spark jars (Maven / Ivy)
 
@@ -175,6 +202,43 @@ leaves it behind (`$TMPDIR/iceberg-schema-evolution-*`), and it can then be dele
 
 The jar cache (`~/.cache/iceberg-schema-evolution/jars`, pip installs only; see above) and, with the Ivy opt-in,
 Ivy's cache (`~/.ivy2`) are kept between runs on purpose.
+
+## Accepted risks
+
+These risks are outside the tool's responsibility ([Responsibilities](#responsibilities)). The tool does not detect or
+block them. The status is from 2026-12-25, with PyIceberg 0.12.0 as the latest release.
+
+| Target | Who can use the risk | What can happen |
+|---|---|---|
+| JDBC (current) | Anyone who can edit table properties in the target catalog, or change the schema files | Some table properties name a Python class: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. PyIceberg imports the class and creates an object from it when it loads the table, writes to it or opens its files. The code runs in the `dry-run` or `apply` job, next to the job's credentials. Table properties such as `s3.endpoint` and `s3.proxy-uri` can also send the storage requests of `apply` to another host. These requests can contain a session token. |
+| REST (planned, not released) | Someone who controls the catalog server | The server's settings can name Python classes in the same way. The server can also change the catalog address or the login address, and so receive the job's secret at another host. |
+
+A class can run only if Python can import it in the tool's environment. The address change in the REST row does not need
+a class.
+
+**Status of the PyIceberg fixes** (issues [3931](https://github.com/apache/iceberg-python/issues/3931) and
+[3932](https://github.com/apache/iceberg-python/issues/3932)):
+
+- [PR 3951](https://github.com/apache/iceberg-python/pull/3951) makes PyIceberg check the type of a class before it
+  creates an object. It is open.
+- [PR 3956](https://github.com/apache/iceberg-python/pull/3956) gives the catalog configuration priority over table
+  properties when PyIceberg opens files. It is merged, but no release contains it. The tool does not set these class
+  names for the target, so this PR alone does not remove the JDBC risk. PR 3956 stops a table property from
+  replacing `s3.endpoint`, which the tool sets. It does not stop `s3.proxy-uri`, which the tool does not set.
+- Neither PR stops a REST server from changing the catalog address or the login address. That part of the REST risk
+  stays after both fixes.
+- After both fixes, PyIceberg still imports the module that a property names, and it still runs a class of the correct
+  type. Continue to limit who can change table properties and schema files.
+
+**What the team that runs the tool can do:**
+
+- Connect only to a catalog that you trust as much as the deploy job.
+- Limit who can change table properties in the target catalog. Review each change to the schema files before a job with
+  credentials uses it.
+- Give each job only the access that it needs ([Least privilege](#least-privilege)), and use short-lived credentials.
+- Limit the outbound network of the job to the hosts that it needs: the catalog, the object store, the login server
+  (REST) and the other hosts in [Least privilege](#least-privilege).
+- Upgrade PyIceberg when a release contains the fixes.
 
 ## Least privilege
 
