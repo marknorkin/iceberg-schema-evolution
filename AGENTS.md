@@ -59,7 +59,7 @@ Every name and value printed to the console (plan, error line, traceback) is dat
 
 ## Safety semantics (keep these when changing apply logic)
 
-- A table or database dropped from the local files is an orphan. Without `--allow-drops` it is skipped with a warning and the run exits 0. Namespace drops first drop the tables inside, recursively.
+- A table or database dropped from the local files is an orphan. Without `--allow-drops` it is skipped with a warning and the run exits 0. Namespace drops first drop the tables inside, recursively. If the listing or a table drop fails, the apply stops with exit 1 and does not call `drop_namespace`, so the namespace keeps its properties. Tables that were already dropped stay dropped.
 - A column removed from a table's definition is a schema violation. Without `--allow-drops` the apply fails (exit 1).
 - Sort-order evolution is not supported: sort order is set only when a table is created.
 - `apply --plan` is all or nothing up front (stale plan: nothing applied), then one PyIceberg transaction per table; there is no atomicity across tables (the JDBC catalog has none), so a failure part way leaves earlier tables applied and a re-run converges.

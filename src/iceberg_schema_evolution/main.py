@@ -293,17 +293,13 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
     if plan.identifier.type == IcebergSupportedObjectType.TABLE:
         catalog.drop_table(plan.identifier.fully_qualified_name)
     elif plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-        # FIX: Recursive drop for Namespaces
-        # PyIceberg fails if namespace is not empty. We must drop contents first.
-        try:
-            tables = catalog.list_tables(plan.identifier.db)
-            if tables:
-                db_name = as_markup_text(plan.identifier.db)
-                console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
-                for tbl in tables:
-                    catalog.drop_table(tbl)
-        except Exception:
-            # If list_tables fails (e.g. concurrent delete), try dropping namespace anyway
-            pass
+        # PyIceberg refuses to drop a namespace that is not empty, so the tables inside go first. An error from the
+        # listing or from a table drop must stop here: `drop_namespace` would delete the namespace's properties.
+        tables = catalog.list_tables(plan.identifier.db)
+        if tables:
+            db_name = as_markup_text(plan.identifier.db)
+            console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
+            for tbl in tables:
+                catalog.drop_table(tbl)
 
         catalog.drop_namespace(plan.identifier.db)
