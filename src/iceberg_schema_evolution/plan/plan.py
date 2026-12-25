@@ -16,6 +16,7 @@ from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergMetadata,
     IcebergSupportedObjectType,
+    is_reserved_namespace,
 )
 from iceberg_schema_evolution.plan.diff.db_diff import calculate_database_diff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, calculate_table_diff
@@ -56,8 +57,8 @@ def build_evolution_plans(
 
     # --- PHASE B: SYNC REMOTE -> LOCAL (Drop Stale Databases) ---
     for remote_db in existing_remote_dbs:
-        # Ignore system databases (optional, but good practice)
-        if remote_db == "information_schema":
+        # Ignore system databases and the ones reserved for the tool, before their metadata is loaded
+        if remote_db == "information_schema" or is_reserved_namespace(remote_db):
             continue
 
         if remote_db not in local_db_names:

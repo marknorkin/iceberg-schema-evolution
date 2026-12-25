@@ -40,6 +40,9 @@ The tool narrows what a schema file can do:
   local session, and `--spark-conf` cannot turn it back on.
 - **Reserved properties.** Properties the catalog or the run owns (such as `location` and `owner`) are rejected in
   the schema files.
+- **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
+  tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
+  such as `_schema_evolution.db.t`.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
   process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
   starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python
@@ -53,7 +56,9 @@ holds the target credentials. Review the schema files anyway.
 
 The approval gates still apply whatever the files say: table and database drops are skipped and column drops fail
 without `--allow-drops`, format-version upgrades fail without `--allow-format-upgrade`, downgrades always fail, and
-`information_schema` is never dropped.
+`information_schema` is never dropped. Databases whose names start with `_schema_evolution` are never planned or
+dropped, also with `--allow-drops`. This is a rule of the tool, not of the catalog: anyone with write access to the
+catalog can still change or drop them.
 
 ### CLI arguments and environment
 

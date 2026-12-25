@@ -18,6 +18,16 @@ CATALOG_MANAGED_TABLE_PROPERTIES: frozenset[str] = frozenset({"location", "owner
 # The namespace 'location' and 'comment' are user-managed and stay in the diff.
 CATALOG_MANAGED_NAMESPACE_PROPERTIES: frozenset[str] = frozenset({"owner", "exists"})
 
+# Namespace names that start with this prefix are reserved for the tool, which may keep its own data in the target
+# catalog later. They are never planned (so never dropped), and the schema files cannot declare them.
+RESERVED_NAMESPACE_PREFIX = "_schema_evolution"
+
+
+def is_reserved_namespace(name: str) -> bool:
+    """Ignores letter case, so that no spelling is both refused in the schema files and dropped from the target."""
+    return name.lower().startswith(RESERVED_NAMESPACE_PREFIX)
+
+
 # Properties the engine writes as a default when it creates a table (Iceberg >= 1.4 pins the Parquet codec).
 # They are copied to the target on create, but diffed only when the schema files declare them: otherwise adopting
 # a table created by another tool would silently change how it is written.

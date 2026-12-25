@@ -14,7 +14,8 @@ import pytest
 import yaml
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
-from pyiceberg.types import StringType
+from pyiceberg.schema import Schema
+from pyiceberg.types import IntegerType, NestedField, StringType
 from sqlalchemy.engine import URL, make_url
 
 from iceberg_schema_evolution.main import main
@@ -456,6 +457,31 @@ def test_drop_column_protection(e2e_infrastructure, tmp_path, unique_db_name, ca
     # Verify column 'b' still exists (Validation that the drop was blocked)
     table = catalog_client.load_table(f"{unique_db_name}.safe_table")
     assert len(table.schema().fields) == 2
+
+
+@pytest.mark.e2e
+def test_apply_with_drops_keeps_a_reserved_namespace(e2e_infrastructure, tmp_path, unique_db_name, catalog_client):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    reserved_db = f"_schema_evolution_{unique_db_name}"
+    schema = Schema(NestedField(1, "id", IntegerType()))
+    for db in (reserved_db, unique_db_name):
+        catalog_client.create_namespace(db, properties={"team": "data"})
+        catalog_client.create_table(f"{db}.t", schema=schema)
+
+    try:
+        assert run_main_safe(build_cli_args(schemas_dir, e2e_infrastructure, allow_drops=True)) == 0
+
+        namespaces = catalog_client.list_namespaces()
+        assert (unique_db_name,) not in namespaces  # the ordinary orphan is dropped
+        assert (reserved_db,) in namespaces
+        assert catalog_client.load_namespace_properties(reserved_db)["team"] == "data"
+        assert catalog_client.list_tables(reserved_db) == [(reserved_db, "t")]
+    finally:
+        # The catalog is shared by the session, and the tool never drops this namespace.
+        if (reserved_db,) in catalog_client.list_namespaces():
+            catalog_client.drop_table(f"{reserved_db}.t")
+            catalog_client.drop_namespace(reserved_db)
 
 
 @pytest.mark.e2e

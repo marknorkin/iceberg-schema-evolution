@@ -407,6 +407,56 @@ def test_pipeline_sql_database_reserved_dbproperty_fails_before_spark(pipeline_a
     spark.assert_not_called()
 
 
+@pytest.mark.parametrize("ddl_format", ["sql", "yaml"])
+@pytest.mark.parametrize("kind", ["database", "table"])
+def test_main_refuses_a_reserved_database_before_spark(pipeline_args, monkeypatch, ddl_format, kind):
+    # given: the table file has no database file, and the error must still say that the name is reserved
+    files = {
+        ("sql", "database"): "CREATE DATABASE _schema_evolution",
+        ("sql", "table"): "CREATE TABLE _schema_evolution.t (id INT) USING iceberg",
+        ("yaml", "database"): "{kind: Database, database_name: _schema_evolution}",
+        ("yaml", "table"): "{kind: Table, database_name: _schema_evolution, table_name: t, format: iceberg, "
+        "columns: [{name: id, type: int}]}",
+    }
+    (Path(pipeline_args.schemas_dir) / f"object.{ddl_format}").write_text(files[ddl_format, kind])
+    pipeline_args.ddl_format = ddl_format
+
+    # when
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    # then
+    assert code == 1
+    assert "are reserved for this tool" in text
+    spark.assert_not_called()
+    target.assert_not_called()
+
+
+def test_main_refuses_a_table_in_a_nested_reserved_namespace_before_spark(pipeline_args, monkeypatch):
+    # given: 'db' is declared, so the loader finds a database for both tables
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    (schemas_dir / "a.sql").write_text("CREATE DATABASE db")
+    (schemas_dir / "b.sql").write_text("CREATE TABLE db.t (id INT) USING iceberg")
+    (schemas_dir / "c.sql").write_text("CREATE TABLE _schema_evolution.db.t (id INT) USING iceberg")
+    pipeline_args.ddl_format = "sql"
+
+    # when
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    # then
+    assert code == 1
+    assert "Table _schema_evolution.db.t: database names that start with" in text
+    spark.assert_not_called()
+    target.assert_not_called()
+
+
 def _run_dirs_seen_by(spark_factory):
     return [c.args[1] for c in spark_factory.call_args_list]
 
@@ -947,6 +997,35 @@ def test_a_successful_namespace_drop_removes_its_tables_and_reports_done(
         in text
     )
     assert (unique_db_name,) not in target.list_namespaces()
+
+
+def test_apply_with_drops_keeps_a_reserved_namespace(
+    pipeline_args,
+    monkeypatch,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+):
+    target = isolated_target_catalog
+    target.create_namespace("_schema_evolution", properties={"team": "data"})
+    target.create_table("_schema_evolution.t", schema=Schema(NestedField(1, "id", IntegerType())))
+
+    code, text, calls = _main_drops_namespace(
+        pipeline_args,
+        monkeypatch,
+        (isolated_source_catalog, target, isolated_spark_session),
+        unique_db_name,
+        [],
+        {},
+    )
+
+    assert code == 0
+    assert calls == 1  # the ordinary orphan
+    assert "_schema_evolution" not in text
+    assert target.list_namespaces() == [("_schema_evolution",)]
+    assert target.load_namespace_properties("_schema_evolution")["team"] == "data"
+    assert target.list_tables("_schema_evolution") == [("_schema_evolution", "t")]
 
 
 @pytest.mark.parametrize("interrupt", [SystemExit(143), KeyboardInterrupt()])

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
@@ -529,3 +531,37 @@ def test_check_partition_field_accepts_a_column_or_transform(field_sql):
 def test_check_partition_field_rejects_anything_else(field_sql):
     with pytest.raises(DisallowedDDLError, match=r"Table db\.t: partition field"):
         check_partition_field(field_sql, "Table db.t")
+
+
+@pytest.mark.parametrize(
+    "db", ["_schema_evolution", "_schema_evolution_lock", "_Schema_Evolution_X", "_SCHEMA_EVOLUTION"]
+)
+@pytest.mark.parametrize(
+    ("ddl", "name"),
+    [
+        ("CREATE DATABASE {db}", "Database {db}"),
+        ("CREATE SCHEMA IF NOT EXISTS `{db}`", "Database {db}"),
+        ("CREATE DATABASE cat.{db}", "Database cat.{db}"),
+        ("CREATE DATABASE {db}.child", "Database {db}.child"),
+        ("CREATE DATABASE {db}.a.b", "Database {db}.a.b"),
+        ("CREATE TABLE {db}.t (id INT) USING iceberg", "Table {db}.t"),
+        ("CREATE TABLE {db}.db.t (id INT) USING iceberg", "Table {db}.db.t"),
+        ("CREATE TABLE {db}.a.b.t (id INT) USING iceberg", "Table {db}.a.b.t"),
+        ("CREATE TABLE cat.`{db}`.t (id INT) USING iceberg", "Table cat.{db}.t"),
+    ],
+)
+def test_extract_iceberg_object_identifier_reserved_database_is_rejected(ddl, name, db):
+    with pytest.raises(ValueError, match=rf"^{re.escape(name.format(db=db))}: database names .* are reserved"):
+        extract_iceberg_object_identifier(ddl.format(db=db))
+
+
+@pytest.mark.parametrize("db", ["schema_evolution", "my_schema_evolution", "_schema_evolutio", "__schema_evolution"])
+def test_extract_iceberg_object_identifier_similar_database_name_is_accepted(db):
+    assert extract_iceberg_object_identifier(f"CREATE DATABASE {db}").db == db
+    assert extract_iceberg_object_identifier(f"CREATE TABLE {db}.t (id INT) USING iceberg").db == db
+
+
+@pytest.mark.parametrize("name", ["_schema_evolution", "sales._schema_evolution", "cat.sales._schema_evolution"])
+def test_extract_iceberg_object_identifier_a_table_name_is_not_reserved(name):
+    ddl = f"CREATE TABLE {name} (id INT) USING iceberg"
+    assert extract_iceberg_object_identifier(ddl).table == "_schema_evolution"

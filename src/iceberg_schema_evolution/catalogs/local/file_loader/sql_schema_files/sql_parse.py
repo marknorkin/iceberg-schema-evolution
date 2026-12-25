@@ -9,8 +9,10 @@ from sqlglot.tokens import Token, TokenType
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_NAMESPACE_PROPERTIES,
     CATALOG_MANAGED_TABLE_PROPERTIES,
+    RESERVED_NAMESPACE_PREFIX,
     IcebergIdentifier,
     IcebergSupportedObjectType,
+    is_reserved_namespace,
 )
 
 
@@ -47,6 +49,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             schema_name = name_parts[-1]
             catalog_name = name_parts[-2] if len(name_parts) > 1 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, None, IcebergSupportedObjectType.NAMESPACE)
+            _reject_reserved_namespace("Database", name_parts, name_parts)
             _reject_catalog_managed_namespace_properties(db_properties, identifier)
             _check_namespace_ddl(parsed, identifier)
             return identifier
@@ -55,6 +58,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             schema_name = name_parts[-2] if len(name_parts) > 1 else None
             catalog_name = name_parts[-3] if len(name_parts) > 2 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, table_name, IcebergSupportedObjectType.TABLE)
+            _reject_reserved_namespace("Table", name_parts, name_parts[:-1])
             _reject_catalog_managed_table_clauses(parsed, identifier)
             _check_table_ddl(parsed, identifier)
             return identifier
@@ -121,6 +125,16 @@ def _parse_property_list(properties_sql: str, clause: str, ddl_sql: str) -> dict
     if not entries or not all(type(p) is exp.Property and _is_property_entry(p) for p in entries):
         raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}")
     return _key_value_properties(parsed)
+
+
+def _reject_reserved_namespace(kind: str, name_parts: list[str], namespace_parts: list[str]) -> None:
+    # Every part, not only the database: Spark and PyIceberg read a first part that names no catalog as a namespace,
+    # so a.b.t can be the table t in the nested namespace a.b.
+    if any(is_reserved_namespace(part) for part in namespace_parts):
+        raise ValueError(
+            f"{kind} {'.'.join(name_parts)}: database names that start with '{RESERVED_NAMESPACE_PREFIX}' are "
+            f"reserved for this tool, in any letter case; use another name."
+        )
 
 
 def _reject_catalog_managed_namespace_properties(properties: dict[str, str], identifier: IcebergIdentifier) -> None:
