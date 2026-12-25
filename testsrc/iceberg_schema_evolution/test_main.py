@@ -751,6 +751,19 @@ def test_plan_file_shows_the_exists_property_of_a_namespace_that_loses_a_table(
     assert "already in sync" in console.export_text()
 
 
+def test_table_update_with_allow_drops_does_not_update_the_namespace(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    """Only a planned table drop adds 'exists' to the namespace, not the flag or another table change."""
+    _two_tables_to_update(isolated_target_catalog, Path(pipeline_args.schemas_dir), unique_db_name)
+    catalogs = (isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+    _run_fresh(_with_plan(pipeline_args, "apply"), console, *catalogs, allow_drops=True)
+
+    assert _columns(isolated_target_catalog, unique_db_name, "t1") == ["id", "data"]
+    assert isolated_target_catalog.load_namespace_properties(unique_db_name) == {"contact_team": "data-ops"}
+
+
 def test_plan_file_reviewed_without_drops_is_refused_with_drops(
     pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
 ):
