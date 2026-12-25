@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, NoSuchNamespaceError, NoSuchTableError
 from pyiceberg.schema import Schema
 from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
@@ -806,8 +806,11 @@ def test_a_failed_listing_keeps_the_namespace(
     tables,
 ):
     target = isolated_target_catalog
+    # The error of a namespace that another job deleted: it is a failure too, not a drop that is already complete.
     # Only the first listing fails: `drop_namespace` makes its own, which then finds an empty namespace.
-    listing = MagicMock(side_effect=[RuntimeError("listing failed"), *[[(unique_db_name, t) for t in tables]] * 5])
+    listing = MagicMock(
+        side_effect=[NoSuchNamespaceError("listing failed"), *[[(unique_db_name, t) for t in tables]] * 5]
+    )
 
     code, text, calls = _main_drops_namespace(
         pipeline_args,
@@ -851,7 +854,8 @@ def test_a_failed_child_drop_keeps_the_namespace(
             return real_drop(identifier)
         if dropped_before_error:
             real_drop(identifier)
-        raise RuntimeError("child drop failed")
+        # The error of a table that another job deleted: it is a failure too.
+        raise NoSuchTableError("child drop failed")
 
     code, text, calls = _main_drops_namespace(
         pipeline_args,
@@ -893,6 +897,28 @@ def test_sigterm_during_a_child_drop_keeps_the_namespace(
     assert f"Interrupted: DROP {unique_db_name}" in text
     assert "Terminated by SIGTERM." in text
     _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
+
+
+def test_ctrl_c_during_a_child_drop_keeps_the_namespace(
+    pipeline_args, console, isolated_source_catalog, isolated_target_catalog, unique_db_name, isolated_spark_session
+):
+    target = isolated_target_catalog
+    target.create_namespace(unique_db_name, properties={"owner_team": "data-ops"})
+    target.create_table(f"{unique_db_name}.t1", schema=Schema(NestedField(1, "id", IntegerType())))
+    interrupt = KeyboardInterrupt()
+
+    # main() does not catch KeyboardInterrupt, so this test calls the pipeline.
+    with (
+        patch.object(target, "drop_table", side_effect=interrupt),
+        patch.object(target, "drop_namespace", wraps=target.drop_namespace) as drop_namespace,
+        pytest.raises(KeyboardInterrupt) as raised,
+    ):
+        _run_pipeline(pipeline_args, console, isolated_source_catalog, target, isolated_spark_session, allow_drops=True)
+
+    assert raised.value is interrupt
+    text = console.export_text()
+    assert f"Interrupted: DROP {unique_db_name}" in text
+    _assert_namespace_drop_stopped(target, unique_db_name, text, drop_namespace.call_count)
 
 
 def test_a_successful_namespace_drop_removes_its_tables_and_reports_done(
