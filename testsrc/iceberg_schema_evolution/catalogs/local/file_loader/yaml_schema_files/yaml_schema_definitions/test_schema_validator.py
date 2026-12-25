@@ -327,3 +327,17 @@ def test_validate_rejects_line_breaks_in_names_types_and_partitions(content):
 
 def test_validate_table_accepts_comment_and_mixed_case_names():
     validate_yaml_schema(_table_yaml(table_name="Events_2024", comment="customer's events"))
+
+
+@pytest.mark.parametrize("db", ["_schema_evolution", "_schema_evolution_lock"])
+def test_validate_fails_on_a_reserved_database_name(db):
+    with pytest.raises(ValueError, match=rf"^Database {db}: database names .* are reserved"):
+        validate_yaml_schema({"kind": "Database", "database_name": db})
+    with pytest.raises(ValueError, match=rf"^Table {db}\.events: database names .* are reserved"):
+        validate_yaml_schema(_table_yaml(database_name=db))
+
+
+@pytest.mark.parametrize("db", ["schema_evolution", "my_schema_evolution", "__schema_evolution"])
+def test_validate_accepts_a_similar_database_name(db):
+    validate_yaml_schema({"kind": "Database", "database_name": db})
+    validate_yaml_schema(_table_yaml(database_name=db))

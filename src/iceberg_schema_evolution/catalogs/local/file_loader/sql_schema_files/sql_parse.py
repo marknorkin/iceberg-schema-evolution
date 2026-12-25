@@ -9,8 +9,10 @@ from sqlglot.tokens import Token, TokenType
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_NAMESPACE_PROPERTIES,
     CATALOG_MANAGED_TABLE_PROPERTIES,
+    RESERVED_NAMESPACE_PREFIX,
     IcebergIdentifier,
     IcebergSupportedObjectType,
+    is_reserved_namespace,
 )
 
 
@@ -47,6 +49,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             schema_name = name_parts[-1]
             catalog_name = name_parts[-2] if len(name_parts) > 1 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, None, IcebergSupportedObjectType.NAMESPACE)
+            _reject_reserved_namespace(identifier)
             _reject_catalog_managed_namespace_properties(db_properties, identifier)
             _check_namespace_ddl(parsed, identifier)
             return identifier
@@ -55,6 +58,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             schema_name = name_parts[-2] if len(name_parts) > 1 else None
             catalog_name = name_parts[-3] if len(name_parts) > 2 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, table_name, IcebergSupportedObjectType.TABLE)
+            _reject_reserved_namespace(identifier)
             _reject_catalog_managed_table_clauses(parsed, identifier)
             _check_table_ddl(parsed, identifier)
             return identifier
@@ -121,6 +125,16 @@ def _parse_property_list(properties_sql: str, clause: str, ddl_sql: str) -> dict
     if not entries or not all(type(p) is exp.Property and _is_property_entry(p) for p in entries):
         raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}")
     return _key_value_properties(parsed)
+
+
+def _reject_reserved_namespace(identifier: IcebergIdentifier) -> None:
+    # A table without a database name has none to check; the loader rejects it.
+    if identifier.db and is_reserved_namespace(identifier.db):
+        kind = "Table" if identifier.table else "Database"
+        raise ValueError(
+            f"{kind} {identifier.fully_qualified_name}: database names that start with "
+            f"'{RESERVED_NAMESPACE_PREFIX}' are reserved for this tool; use another name."
+        )
 
 
 def _reject_catalog_managed_namespace_properties(properties: dict[str, str], identifier: IcebergIdentifier) -> None:

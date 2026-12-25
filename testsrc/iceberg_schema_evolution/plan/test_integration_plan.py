@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from pyiceberg.schema import Schema
 from pyiceberg.types import IntegerType, NestedField, StringType
 
@@ -257,3 +259,27 @@ def test_plan_field_added_inside_struct_column_is_added_by_path(
     assert _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name).action == (
         PlanAction.NO_OP
     )
+
+
+def test_plan_never_contains_a_reserved_namespace(isolated_source_catalog, isolated_target_catalog, unique_db_name):
+    """
+    Scenario: The target has namespaces with the reserved prefix (with and without a table) and an ordinary orphan.
+    Result: Only the orphan is planned, and nothing is read from the reserved namespaces.
+    """
+    # given
+    target = isolated_target_catalog
+    reserved = ["_schema_evolution", "_schema_evolution_lock", "_Schema_Evolution_X"]
+    for db in [*reserved, unique_db_name]:
+        target.create_namespace(db, properties={"team": "data"})
+    target.create_table("_schema_evolution.t", schema=Schema(NestedField(1, "id", IntegerType())))
+
+    # when
+    with patch.object(
+        target, "load_namespace_properties", wraps=target.load_namespace_properties
+    ) as load_namespace_properties:
+        plans = build_evolution_plans(LoadedDDLs(databases={}), isolated_source_catalog, target)
+
+    # then
+    assert {(ns,) for ns in reserved} <= set(target.list_namespaces())
+    assert [(p.action, p.identifier.db, p.identifier.table) for p in plans] == [(PlanAction.DROP, unique_db_name, None)]
+    assert load_namespace_properties.call_count == 1

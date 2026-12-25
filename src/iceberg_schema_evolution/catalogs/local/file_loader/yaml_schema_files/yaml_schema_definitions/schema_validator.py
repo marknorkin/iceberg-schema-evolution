@@ -8,6 +8,8 @@ from jsonschema import validate
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_NAMESPACE_PROPERTIES,
     CATALOG_MANAGED_TABLE_PROPERTIES,
+    RESERVED_NAMESPACE_PREFIX,
+    is_reserved_namespace,
 )
 
 SCHEMA_DIR = Path(__file__).parent
@@ -40,10 +42,20 @@ def validate_yaml_schema(parsed_yaml_content: dict) -> None:
 
     validate(instance=parsed_yaml_content, schema=schemas[kind])
 
+    _reject_reserved_namespace(parsed_yaml_content)
     if kind == "TABLE":
         _reject_catalog_managed_table_properties(parsed_yaml_content)
     else:
         _reject_catalog_managed_namespace_properties(parsed_yaml_content)
+
+
+def _reject_reserved_namespace(parsed_yaml: dict) -> None:
+    db, table = parsed_yaml["database_name"], parsed_yaml.get("table_name")
+    if is_reserved_namespace(db):
+        raise ValueError(
+            f"{f'Table {db}.{table}' if table else f'Database {db}'}: database names that start with "
+            f"'{RESERVED_NAMESPACE_PREFIX}' are reserved for this tool; use another name."
+        )
 
 
 def _reject_catalog_managed_table_properties(table_yaml: dict) -> None:

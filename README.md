@@ -23,7 +23,7 @@ The tool calculates the difference between your local definitions and the target
 
 | Feature | Create | Update | Drop | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. |
+| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. Names that start with `_schema_evolution` (in any letter case) are reserved for the tool: it never drops these databases, and it rejects them in the schema files. |
 | **Properties** | ✅ | ✅ | ✅ | Can add, update, or remove DB properties (incl. `location`, `comment`). `owner` and `exists` are reserved: set by Spark / the catalog, never diffed, rejected in the schema files. |
 
 ### Table Operations
