@@ -435,6 +435,28 @@ def test_main_refuses_a_reserved_database_before_spark(pipeline_args, monkeypatc
     target.assert_not_called()
 
 
+def test_main_refuses_a_table_in_a_nested_reserved_namespace_before_spark(pipeline_args, monkeypatch):
+    # given: 'db' is declared, so the loader finds a database for both tables
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    (schemas_dir / "a.sql").write_text("CREATE DATABASE db")
+    (schemas_dir / "b.sql").write_text("CREATE TABLE db.t (id INT) USING iceberg")
+    (schemas_dir / "c.sql").write_text("CREATE TABLE _schema_evolution.db.t (id INT) USING iceberg")
+    pipeline_args.ddl_format = "sql"
+
+    # when
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    # then
+    assert code == 1
+    assert "Table _schema_evolution.db.t: database names that start with" in text
+    spark.assert_not_called()
+    target.assert_not_called()
+
+
 def _run_dirs_seen_by(spark_factory):
     return [c.args[1] for c in spark_factory.call_args_list]
 

@@ -41,7 +41,8 @@ The tool narrows what a schema file can do:
 - **Reserved properties.** Properties the catalog or the run owns (such as `location` and `owner`) are rejected in
   the schema files.
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
-  tool. A database or table file that uses one is rejected before Spark starts.
+  tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
+  such as `_schema_evolution.db.t`.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
   process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
   starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python

@@ -54,7 +54,7 @@ def _reject_reserved_namespace(parsed_yaml: dict) -> None:
     if is_reserved_namespace(db):
         raise ValueError(
             f"{f'Table {db}.{table}' if table else f'Database {db}'}: database names that start with "
-            f"'{RESERVED_NAMESPACE_PREFIX}' are reserved for this tool; use another name."
+            f"'{RESERVED_NAMESPACE_PREFIX}' are reserved for this tool, in any letter case; use another name."
         )
 
 
