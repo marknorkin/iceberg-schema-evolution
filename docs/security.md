@@ -1,7 +1,8 @@
 # Security model
 
 This page explains what the tool trusts, what it protects against, and how to run it with the least access. It
-describes the current release. To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+describes the current release, except where the text says "planned". To report a vulnerability, see
+[SECURITY.md](../SECURITY.md).
 
 ## How a run works
 
@@ -23,18 +24,21 @@ for the CI system.
 
 **Known limit.** For a dropped namespace, the saved plan holds the name and the properties of the namespace, but not its
 tables. So `apply --plan` with `--allow-drops` also drops a table that another job added after the review. On PyIceberg
-0.10.0 to 0.11.1 with a JDBC catalog, it can also drop a view. Do not drop a namespace with the tool if it can
-hold a view, or if another job can add an object to it.
+0.10.0 to 0.11.1 with a JDBC catalog, it can also drop a view. On 0.12.0, the view stays in the catalog, but the
+namespace loses its properties. The `dry-run` output also shows only the name of the namespace, so list its tables
+before you approve the drop. Do not drop a namespace with the tool if it can hold a view, or if another job can add an
+object to it.
 
 The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
-because any PyIceberg release can change them. The fix is an upgrade to the PyIceberg release that corrects the defect.
-[Accepted risks](#accepted-risks) lists the defects that are known today.
+because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can
+reduce a risk without removing it. [Accepted risks](#accepted-risks) lists the defects that are known today and what
+stays after the fixes.
 
 ## Trust boundaries
 
 | Input | Who controls it | How the tool treats it |
 |---|---|---|
-| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
+| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below). A table property can name a Python class ([Accepted risks](#accepted-risks)) |
 | CLI arguments and environment | the operator / the CI job definition | Trusted |
 | Target catalog (DB and object store) | the platform team | Trusted, also for the code that PyIceberg loads ([Accepted risks](#accepted-risks)); its names and values are shown as data |
 | Spark jars | Maven Central or your mirror | sha256 verified on download, and on every run from the pip install's cache; not on the Ivy opt-in (below) |
@@ -206,27 +210,34 @@ block them. The status is from 2026-12-25, with PyIceberg 0.12.0 as the latest r
 
 | Target | Who can use the risk | What can happen |
 |---|---|---|
-| JDBC (current) | Anyone who can edit table properties in the target catalog, or change the schema files | Some table properties name a Python class: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. PyIceberg imports the class and creates an object from it when it loads the table, writes to it or opens its files. The code runs in the `dry-run` or `apply` job, next to the job's credentials. |
+| JDBC (current) | Anyone who can edit table properties in the target catalog, or change the schema files | Some table properties name a Python class: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. PyIceberg imports the class and creates an object from it when it loads the table, writes to it or opens its files. The code runs in the `dry-run` or `apply` job, next to the job's credentials. Table properties such as `s3.endpoint` and `s3.proxy-uri` can also send the storage requests of `apply` to another host. These requests can contain a session token. |
 | REST (planned, not released) | Someone who controls the catalog server | The server's settings can name Python classes in the same way. The server can also change the catalog address or the login address, and so receive the job's secret at another host. |
 
-In both cases, Python must be able to import the class in the tool's environment.
+A class can run only if Python can import it in the tool's environment. The address change in the REST row does not need
+a class.
 
-**Status of the PyIceberg fixes** ([issue 3932](https://github.com/apache/iceberg-python/issues/3932)):
+**Status of the PyIceberg fixes** (issues [3931](https://github.com/apache/iceberg-python/issues/3931) and
+[3932](https://github.com/apache/iceberg-python/issues/3932)):
 
 - [PR 3951](https://github.com/apache/iceberg-python/pull/3951) makes PyIceberg check the type of a class before it
   creates an object. It is open.
 - [PR 3956](https://github.com/apache/iceberg-python/pull/3956) gives the catalog configuration priority over table
   properties when PyIceberg opens files. It is merged, but no release contains it. The tool does not set these class
-  names for the target, so this PR alone does not remove the JDBC risk.
+  names for the target, so this PR alone does not remove the JDBC risk. It stops a table property from replacing
+  `s3.endpoint`, which the tool sets. It does not stop `s3.proxy-uri`, which the tool does not set.
 - Neither PR stops a REST server from changing the catalog address or the login address. That part of the REST risk
   stays after both fixes.
+- After both fixes, PyIceberg still imports the module that a property names, and it still runs a class of the correct
+  type. Continue to limit who can change table properties and schema files.
 
 **What the team that runs the tool can do:**
 
 - Connect only to a catalog that you trust as much as the deploy job.
-- Limit who can change table properties in the target catalog.
+- Limit who can change table properties in the target catalog. Review each change to the schema files before a job with
+  credentials uses it.
 - Give each job only the access that it needs ([Least privilege](#least-privilege)), and use short-lived credentials.
-- Limit the outbound network of the job to the catalog, the login server and the object store.
+- Limit the outbound network of the job to the hosts that it needs: the catalog, the object store, the login server
+  (REST) and the other hosts in [Least privilege](#least-privilege).
 - Upgrade PyIceberg when a release contains the fixes.
 
 ## Least privilege
