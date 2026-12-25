@@ -253,7 +253,9 @@ file is a guard, not a script: the tool never executes anything from it. Before 
 changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
 stale`), if the plan was made for another target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
 other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
-version wrote it (no migration; run the dry-run again). After that check each table is
+version wrote it (no migration; run the dry-run again). One exception: with `--allow-drops`, `apply`
+also drops a table that another job added to a dropped namespace after the review
+([Known limit](docs/security.md#responsibilities)). After that check each table is
 committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
 meantime.
 
