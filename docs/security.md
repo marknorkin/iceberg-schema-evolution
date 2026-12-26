@@ -181,7 +181,9 @@ applies only its own recomputed one.
   from the file only shortened and with control characters made visible.
 - **All or nothing, then one transaction per table.** Any difference refuses the whole plan before the first change:
   other schema files (digest of every loaded file's path and bytes), another target, other flags, or any difference
-  in the planned objects (`Saved plan is stale`). Then each table is committed in its own PyIceberg transaction,
+  in the planned objects (`Saved plan is stale`). The tables of a dropped namespace are not in the plan,
+  so `apply` does not refuse the plan when another job adds a table there after the review
+  ([Known limit](#responsibilities)). Then each table is committed in its own PyIceberg transaction,
   built on the table as it was read for the plan. Schema and partition changes fail to commit if the table's schema
   or spec changed since that read. Property-only and format-version changes assert only the table's identity
   (PyIceberg adds no other requirement for them), and namespace property updates have no compare-and-swap, so a
@@ -322,7 +324,9 @@ workflow: a dry-run job, then an apply job behind a GitHub Environment with requ
 - **Apply the reviewed plan.** Without a plan file, `apply` recomputes the plan when it runs: if the target changed
   after the review, it does something other than what was reviewed. The example passes the dry-run's plan file to the
   apply job as an artifact (`PLAN_OUT`, then `PLAN`), so the apply refuses and changes nothing unless the plan is
-  still the reviewed one ([Plan files](#plan-files-are-a-guard-not-instructions)). The dry-run's job summary shows the
+  still the reviewed one ([Plan files](#plan-files-are-a-guard-not-instructions)). The plan does
+  not record every change. For example, with `--allow-drops`, `apply` also drops a table that another job added to a
+  dropped namespace after the review ([Known limit](#responsibilities)). The dry-run's job summary shows the
   plan digest; the apply prints the digest it matched. Both jobs pass the same flags (they are part of the plan) and
   run on the same commit (one workflow run).
 - **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.
