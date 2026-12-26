@@ -10,6 +10,7 @@ from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_TABLE_PROPERTIES,
     RESERVED_NAMESPACE_PREFIX,
     is_reserved_namespace,
+    reject_refused_table_properties,
 )
 
 SCHEMA_DIR = Path(__file__).parent
@@ -45,6 +46,10 @@ def validate_yaml_schema(parsed_yaml_content: dict) -> None:
     _reject_reserved_namespace(parsed_yaml_content)
     if kind == "TABLE":
         _reject_catalog_managed_table_properties(parsed_yaml_content)
+        reject_refused_table_properties(
+            f"{parsed_yaml_content['database_name']}.{parsed_yaml_content['table_name']}",
+            parsed_yaml_content.get("properties") or {},
+        )
     else:
         _reject_catalog_managed_namespace_properties(parsed_yaml_content)
 

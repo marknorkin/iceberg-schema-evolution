@@ -55,7 +55,7 @@ stays after the fixes.
 
 | Input | Who controls it | How the tool treats it |
 |---|---|---|
-| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below). A table property can name a Python class ([Accepted risks](#accepted-risks)) |
+| Schema files (`--schemas-dir`) | whoever can change the repository that holds them | Code-like input: restricted and checked, but review it like code (below) |
 | CLI arguments and environment | the operator / the CI job definition | Trusted |
 | Target catalog (DB and object store) | the platform team | Trusted, also for the code that PyIceberg loads ([Accepted risks](#accepted-risks)); its names and values are shown as data |
 | Spark jars | Maven Central or your mirror | sha256 verified on download, and on every run from the pip install's cache; not on the Ivy opt-in (below) |
@@ -81,6 +81,19 @@ The tool narrows what a schema file can do:
   local session, and `--spark-conf` cannot turn it back on.
 - **Reserved properties.** Properties the catalog or the run owns (such as `location` and `owner`) are rejected in
   the schema files.
+- **Refused table properties.** Some table properties make PyIceberg import a Python class, or send storage requests
+  to another host. These requests can contain a session token. The schema files cannot set these properties, in any
+  letter case. The tool exits with code 1 before it reads the target. Use the alternative:
+
+  | Property | Alternative |
+  |---|---|
+  | `py-io-impl`, `s3.retry-strategy-impl` | Set it for the target catalog in the PyIceberg configuration file, `.pyiceberg.yaml` |
+  | `write.py-location-provider.impl` | Set it on the table with another tool |
+  | `s3.endpoint` | Use `--s3-endpoint` (`S3_ENDPOINT` in Docker) |
+  | `s3.proxy-uri` | Set it for the target catalog in `.pyiceberg.yaml`, or route the traffic at the network level. PyArrow ignores `HTTP_PROXY` and `HTTPS_PROXY` for storage requests |
+
+  If the target table already has one of these properties, the tool does not show, change or remove it. PyIceberg
+  still reads it ([Accepted risks](#accepted-risks)).
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
@@ -230,7 +243,7 @@ block them. The status is from 2026-12-25, with PyIceberg 0.12.0 as the latest r
 
 | Target | Who can use the risk | What can happen |
 |---|---|---|
-| JDBC (current) | Anyone who can edit table properties in the target catalog, or change the schema files | Some table properties name a Python class: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. PyIceberg imports the class and creates an object from it when it loads the table, writes to it or opens its files. The code runs in the `dry-run` or `apply` job, next to the job's credentials. Table properties such as `s3.endpoint` and `s3.proxy-uri` can also send the storage requests of `apply` to another host. These requests can contain a session token. |
+| JDBC (current) | Anyone who can edit table properties in the target catalog. The schema files cannot set these properties ([Refused table properties](#schema-files-are-code-like-input)) | Some table properties name a Python class: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. PyIceberg imports the class and creates an object from it when it loads the table, writes to it or opens its files. The code runs in the `dry-run` or `apply` job, next to the job's credentials. Table properties such as `s3.endpoint` and `s3.proxy-uri` can also send the storage requests of `apply` to another host. These requests can contain a session token. |
 | REST (planned, not released) | Someone who controls the catalog server | The server's settings can name Python classes in the same way. The server can also change the catalog address or the login address, and so receive the job's secret at another host. |
 
 A class can run only if Python can import it in the tool's environment. The address change in the REST row does not need
@@ -248,7 +261,7 @@ a class.
 - Neither PR stops a REST server from changing the catalog address or the login address. That part of the REST risk
   stays after both fixes.
 - After both fixes, PyIceberg still imports the module that a property names, and it still runs a class of the correct
-  type. Continue to limit who can change table properties and schema files.
+  type. Continue to limit who can change table properties in the target catalog.
 
 **What the team that runs the tool can do:**
 

@@ -434,6 +434,10 @@ def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_sessi
     [
         ("CREATE TABLE db.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS"),
         ("CREATE TABLE db.t (id INT) USING parquet", "provider parquet"),
+        (
+            "CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('team'='x', 'S3.\\u0065ndpoint'='http://h')",
+            r"refused TBLPROPERTIES \['S3.endpoint'\]",
+        ),
         ("CREATE TABLE db.t (id INT) STORED AS PARQUET", "Hive SerDe"),
         ("CREATE EXTERNAL TABLE db.t (id INT) LOCATION 's3://b/t'", "EXTERNAL, LOCATION"),
         ("CREATE TABLE db.t (id INT DEFAULT 1) USING iceberg", "DEFAULT value on column id"),
@@ -508,6 +512,7 @@ def _fake_create_table(spec_fields: list[str], column) -> mock.Mock:
     for option in ("provider", "serde", "location", "collation"):
         getattr(spec, option).return_value = _empty_option()
     spec.external.return_value = False
+    spec.properties.return_value.keysIterator.return_value.hasNext.return_value = False
     spec.optionExpression.return_value.options.return_value = _FakeSeq([])
     spec.constraints.return_value = _FakeSeq([])
 

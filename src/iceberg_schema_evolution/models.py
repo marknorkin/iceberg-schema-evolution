@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -11,6 +12,35 @@ from pyiceberg.table.sorting import SortOrder
 # - owner: Spark stamps the OS user of the session; it differs between a laptop, CI and the Docker image.
 # Both are reserved by Spark (cannot be set via TBLPROPERTIES), so excluding them loses nothing user-defined.
 CATALOG_MANAGED_TABLE_PROPERTIES: frozenset[str] = frozenset({"location", "owner"})
+
+_CATALOG_CONFIGURATION = "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml)"
+
+# Table properties that make PyIceberg import a Python class, or send the storage requests (which can hold a session
+# token) to another host. The value is what to do instead. The schema files cannot set them. The diff never touches
+# them on the target, where another tool may have set them. Use is_refused_table_property: letter case is ignored.
+REFUSED_TABLE_PROPERTIES: dict[str, str] = {
+    "py-io-impl": f"{_CATALOG_CONFIGURATION}.",
+    "s3.retry-strategy-impl": f"{_CATALOG_CONFIGURATION}.",
+    "write.py-location-provider.impl": "Set it on the table with another tool.",
+    "s3.endpoint": "Use --s3-endpoint.",
+    # Not the proxy environment variables: PyArrow ignores them for storage requests.
+    "s3.proxy-uri": f"{_CATALOG_CONFIGURATION}, or route the traffic at the network level.",
+}
+
+
+def is_refused_table_property(key: str) -> bool:
+    return key.lower() in REFUSED_TABLE_PROPERTIES
+
+
+def reject_refused_table_properties(table_name: str, keys: Iterable[str]) -> None:
+    refused = sorted(k for k in keys if is_refused_table_property(k))
+    if refused:
+        advice = " ".join(f"'{k}': {REFUSED_TABLE_PROPERTIES[k.lower()]}" for k in refused)
+        raise ValueError(
+            f"Table {table_name}: properties {refused} are not allowed in the schema files, because they can load "
+            f"Python code or redirect storage requests. Remove them. {advice}"
+        )
+
 
 # The JDBC catalog lists a namespace only while it has a property or a table. PyIceberg stores this property for a
 # namespace created without properties. The planner adds it when a declared namespace loses a property or a table.
