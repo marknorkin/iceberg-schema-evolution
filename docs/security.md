@@ -41,10 +41,10 @@ object that it cannot read as a table, or a table without a stored UUID. Format 
   check before the first write, `apply` drops the new table. Stop the other jobs that write to the namespace first.
 - **Single tables.** For a table that is dropped from a declared namespace, the saved plan holds its schema and
   properties, but not its UUID. So `apply --plan` does not detect a new table with the same name and the same metadata.
-- **Nested namespaces.** The tool does not see the tables of a nested namespace such as `legacy.sub`. If the catalog
-  also holds `legacy`, the plan for `legacy` can say "no tables are visible". `apply` then deletes the properties of
-  `legacy` and reports success. The nested tables stay, so the catalog still lists `legacy`, and the next dry-run plans
-  the same drop again.
+- **Nested namespaces.** The tool does not see the tables of a nested namespace such as `legacy.sub`. The plan for the
+  parent namespace `legacy` can say "no tables are visible", also if the catalog holds only `legacy.sub`. `apply` then
+  deletes the properties of `legacy`, if it has any, and reports success. The nested tables stay, so the catalog still
+  lists `legacy`, and the next dry-run plans the same drop again.
 
 The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
 because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can
