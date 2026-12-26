@@ -62,7 +62,7 @@ def build_evolution_plans(
         plans.extend(table_plans)
 
     # --- PHASE B: SYNC REMOTE -> LOCAL (Drop Stale Databases) ---
-    for remote_db in existing_remote_dbs:
+    for remote_db in sorted(existing_remote_dbs):
         # Ignore system databases and the ones reserved for the tool, before their metadata is loaded
         if remote_db == "information_schema" or is_reserved_namespace(remote_db):
             continue

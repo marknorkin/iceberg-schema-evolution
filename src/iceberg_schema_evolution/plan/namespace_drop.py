@@ -24,7 +24,7 @@ def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[Namesp
     try:
         identifiers = sorted(catalog.list_tables(namespace))
     except Exception as e:
-        return [], [f"{namespace}: its tables cannot be listed ({type(e).__name__}: {e})"]
+        return [], [f"{namespace}: its tables cannot be listed ({_summary(e)})"]
 
     tables, errors = [], []
     for identifier in identifiers:
@@ -32,7 +32,7 @@ def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[Namesp
         try:
             metadata = catalog.load_table(identifier).metadata
         except Exception as e:  # any type: PyIceberg before 0.12 lists a view as a table, and fails with a KeyError
-            errors.append(f"{name}: cannot be read as a table ({type(e).__name__}: {e})")
+            errors.append(f"{name}: cannot be read as a table ({_summary(e)})")
             continue
         # Format v1 does not require a UUID. PyIceberg then makes a new random one on each load.
         if "table_uuid" not in metadata.model_fields_set:
@@ -67,6 +67,12 @@ def check_tables_are_unchanged(catalog: Catalog, plans: list[EvolutionPlan]) -> 
                 + "\n  ".join(errors or changed)
                 + "\nNothing was applied. Run dry-run again and review the new plan."
             )
+
+
+def _summary(error: Exception) -> str:
+    """The type and the first line. The next lines of a validation error quote the metadata file."""
+    first_line = str(error).partition("\n")[0]
+    return f"{type(error).__name__}: {first_line}"
 
 
 def _namespace_drops(plans: list[EvolutionPlan]) -> list[EvolutionPlan]:

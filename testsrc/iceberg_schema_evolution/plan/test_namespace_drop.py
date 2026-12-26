@@ -22,6 +22,7 @@ from iceberg_schema_evolution import main as main_module
 from iceberg_schema_evolution.plan import plan_file
 
 OLD = "legacy"  # a namespace that the schema files do not declare
+OLD_2 = "legacy_2"  # another one: apply drops it after OLD
 KEPT = "sales"  # a declared namespace, whose table 'customers' gets a new column in each run
 
 ID = NestedField(1, "id", LongType(), required=False)
@@ -59,18 +60,26 @@ class Tool:
         self.catalogs.append(catalog)
         return catalog
 
-    def create_old_namespace(self, *tables: str) -> None:
-        self.other.create_namespace(OLD, properties={"owner_team": "data-ops"})
+    def create_old_namespace(self, *tables: str, namespace: str = OLD) -> None:
+        self.other.create_namespace(namespace, properties={"owner_team": "data-ops"})
         for table in tables:
-            self.add_table(table)
+            self.add_table(table, namespace)
 
-    def add_table(self, name: str, **properties: str) -> None:
-        self.other.create_table(f"{OLD}.{name}", schema=SCHEMA, properties=properties)
+    def add_table(self, name: str, namespace: str = OLD, **properties: str) -> None:
+        self.other.create_table(f"{namespace}.{name}", schema=SCHEMA, properties=properties)
+
+    def metadata_file(self, name: str, namespace: str = OLD) -> Path:
+        location = self.other.load_table(f"{namespace}.{name}").metadata_location
+        return Path(location.removeprefix("file://"))
+
+    def add_table_without_metadata_file(self, name: str, namespace: str = OLD) -> None:
+        self.add_table(name, namespace)
+        self.metadata_file(name, namespace).unlink()
 
     def add_table_without_uuid(self, name: str) -> None:
         """A v1 table of an old writer: its metadata file has no table-uuid."""
         self.add_table(name, **{"format-version": "1"})
-        path = Path(self.other.load_table(f"{OLD}.{name}").metadata_location.removeprefix("file://"))
+        path = self.metadata_file(name)
         metadata = json.loads(path.read_text())
         assert metadata["format-version"] == 1
         del metadata["table-uuid"]
@@ -255,6 +264,23 @@ def test_a_table_that_changes_between_the_plan_and_the_first_write_stops_the_run
     assert tool.rows() == rows[0]
 
 
+@pytest.mark.parametrize("changed", [OLD, OLD_2])
+def test_a_change_in_one_namespace_stops_the_drop_of_every_namespace(tool, changed):
+    for namespace in (OLD, OLD_2):
+        tool.create_old_namespace("t1", namespace=namespace)
+    rows = []
+
+    def interfere():
+        tool.add_table("late", changed)
+        rows.append(tool.rows())
+
+    code, text = tool.run("apply", "--allow-drops", after_planning=interfere)
+
+    assert code == 1
+    assert f"The tables of namespace {changed} are not the planned ones" in text
+    assert tool.rows() == rows[0]
+
+
 def test_a_namespace_that_disappears_before_the_first_write_stops_the_run(tool):
     tool.create_old_namespace()
 
@@ -300,6 +326,7 @@ def test_without_allow_drops_a_new_table_does_not_make_the_saved_plan_stale(tool
 
 BLOCKERS = [
     pytest.param(Tool.add_view, "cannot be read as a table", id="view", marks=lists_views),
+    pytest.param(Tool.add_table_without_metadata_file, "cannot be read as a table (FileNotFoundError", id="no_file"),
     pytest.param(Tool.add_table_without_uuid, "has no stored table UUID", id="no_uuid"),
 ]
 
@@ -328,10 +355,10 @@ def test_an_object_without_an_identity_blocks_the_drop(tool, add_blocker, proble
 @pytest.mark.parametrize(("add_blocker", "problem"), BLOCKERS)
 def test_an_object_without_an_identity_blocks_a_plan_that_was_saved_before(tool, add_blocker, problem, tables):
     tool.create_old_namespace("blocker", *tables)
-    if add_blocker is Tool.add_view:  # the view is new; the table without a UUID replaces a table
+    if add_blocker is Tool.add_view:  # the view is new; the other blockers replace a table
         tool.other.drop_table(f"{OLD}.blocker")
     tool.save_plan("--allow-drops")
-    if add_blocker is Tool.add_table_without_uuid:
+    if add_blocker is not Tool.add_view:
         tool.other.drop_table(f"{OLD}.blocker")
     add_blocker(tool, "blocker")
     before = tool.rows()
@@ -355,6 +382,35 @@ def test_an_object_without_an_identity_is_a_warning_without_allow_drops(tool, ad
     assert "SKIPPED (Safety)" in text
     assert tool.updated()
     assert len(tool.other.list_tables(OLD)) == 2
+
+
+@pytest.mark.parametrize("blocked", [OLD, OLD_2])
+def test_one_blocked_namespace_blocks_the_drop_of_every_namespace(tool, blocked):
+    for namespace in (OLD, OLD_2):
+        tool.create_old_namespace("t1", namespace=namespace)
+    tool.add_table_without_metadata_file("blocker", blocked)
+    before = tool.rows()
+
+    for mode, flags in (("dry-run", ["--plan-out", str(tool.plan)]), ("apply", [])):
+        code, text = tool.run(mode, "--allow-drops", *flags)
+        assert code == 1
+        # The refusal itself, not the second read before the first write.
+        assert "Cannot drop a namespace that holds an object the tool cannot identify" in text
+        assert f"{blocked}.blocker: cannot be read" in text.split("CRITICAL FAILURE")[1]
+    assert not tool.plan.exists()
+    assert tool.rows() == before
+
+
+def test_an_invalid_metadata_file_is_reported_without_its_content(tool):
+    tool.create_old_namespace("t1")
+    tool.metadata_file("t1").write_text('{"properties": {"password": "from-the-file"}}')
+
+    code, text = tool.run("apply", "--allow-drops")
+
+    assert code == 1
+    assert text.count(f"{OLD}.t1: cannot be read as a table (") == 2  # in the plan and in the error
+    assert "from-the-file" not in text
+    assert "\\x0a" not in text
 
 
 def test_a_failed_listing_is_a_warning_without_allow_drops(tool):
@@ -433,3 +489,24 @@ def test_a_namespace_without_tables_that_disappears_during_the_run_is_a_failure(
 
     assert code == 1
     assert f"Failed: DROP {OLD} (tables dropped before that: -)" in text
+
+
+def test_a_table_dropped_from_another_namespace_does_not_hide_that_failure(tool):
+    """The first namespace disappears with its table. Another job deletes the second one, which has no tables."""
+    tool.create_old_namespace("t1")
+    tool.other.update_namespace_properties(OLD, removals={"owner_team"})
+    tool.create_old_namespace(namespace=OLD_2)
+    target = tool.open("target")
+    real_drop = target.drop_namespace
+
+    def drop_namespace(namespace):
+        if namespace == OLD_2:
+            tool.other.drop_namespace(OLD_2)
+        real_drop(namespace)
+
+    with patch.object(target, "drop_namespace", drop_namespace):
+        code, text = tool.run("apply", "--allow-drops", target=target)
+
+    assert code == 1
+    assert f"DROP {OLD}" in text.split("Applied (")[1].split("\n")[0]
+    assert f"Failed: DROP {OLD_2} (tables dropped before that: -)" in text

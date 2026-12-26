@@ -256,12 +256,13 @@ iceberg-schema-evolution ... --mode apply   --plan     plan.json jdbc ...   # sa
 file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses and
 changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
 stale`; with `--allow-drops`, this includes the tables inside a database to drop), if the plan was made for another
-target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
-other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
-version wrote it (no migration; run the dry-run again). After that check each table is
+target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with other flags (`--ddl-format`,
+`--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool version wrote it (no migration;
+run the dry-run again). After that check each table is
 committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
-meantime. The plan does not record every change. For example, with `--allow-drops`, `apply` also drops a table that
-another job added to a dropped namespace after the review ([Known limit](docs/security.md#responsibilities)).
+meantime. The plan does not record every change. For example, for a single table to drop, it does not hold the
+table UUID. So `apply` can drop a new table with the same name and the same metadata
+([Known limits](docs/security.md#responsibilities)).
 
 The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
 the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and

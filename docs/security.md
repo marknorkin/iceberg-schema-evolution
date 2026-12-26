@@ -41,6 +41,10 @@ object that it cannot read as a table, or a table without a stored UUID. Format 
   check before the first write, `apply` drops the new table. Stop the other jobs that write to the namespace first.
 - **Single tables.** For a table that is dropped from a declared namespace, the saved plan holds its schema and
   properties, but not its UUID. So `apply --plan` does not detect a new table with the same name and the same metadata.
+- **Nested namespaces.** The tool does not see the tables of a nested namespace such as `legacy.sub`. If the catalog
+  also holds `legacy`, the plan for `legacy` can say "no tables are visible". `apply` then deletes the properties of
+  `legacy` and reports success. The nested tables stay, so the catalog still lists `legacy`, and the next dry-run plans
+  the same drop again.
 
 The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
 because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can
@@ -181,9 +185,9 @@ applies only its own recomputed one.
   from the file only shortened and with control characters made visible.
 - **All or nothing, then one transaction per table.** Any difference refuses the whole plan before the first change:
   other schema files (digest of every loaded file's path and bytes), another target, other flags, or any difference
-  in the planned objects (`Saved plan is stale`). The tables of a dropped namespace are not in the plan,
-  so `apply` does not refuse the plan when another job adds a table there after the review
-  ([Known limit](#responsibilities)). Then each table is committed in its own PyIceberg transaction,
+  in the planned objects (`Saved plan is stale`). With `--allow-drops`, this includes the
+  tables of a dropped namespace. For a single table to drop, the plan does not hold the table UUID
+  ([Known limits](#responsibilities)). Then each table is committed in its own PyIceberg transaction,
   built on the table as it was read for the plan. Schema and partition changes fail to commit if the table's schema
   or spec changed since that read. Property-only and format-version changes assert only the table's identity
   (PyIceberg adds no other requirement for them), and namespace property updates have no compare-and-swap, so a
@@ -325,9 +329,9 @@ workflow: a dry-run job, then an apply job behind a GitHub Environment with requ
   after the review, it does something other than what was reviewed. The example passes the dry-run's plan file to the
   apply job as an artifact (`PLAN_OUT`, then `PLAN`), so the apply refuses and changes nothing unless the plan is
   still the reviewed one ([Plan files](#plan-files-are-a-guard-not-instructions)). The plan does
-  not record every change. For example, with `--allow-drops`, `apply` also drops a table that another job added to a
-  dropped namespace after the review ([Known limit](#responsibilities)). The dry-run's job summary shows the
-  plan digest; the apply prints the digest it matched. Both jobs pass the same flags (they are part of the plan) and
+  not record every change. For example, for a single table to drop, it does not hold the table UUID. So `apply` can drop a
+  new table with the same name and the same metadata ([Known limits](#responsibilities)). The dry-run's job
+  summary shows the plan digest; the apply prints the digest it matched. Both jobs pass the same flags (they are part of the plan) and
   run on the same commit (one workflow run).
 - **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.
 
