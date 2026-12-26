@@ -23,7 +23,7 @@ The tool calculates the difference between your local definitions and the target
 
 | Feature | Create | Update | Drop | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. Names that start with `_schema_evolution` (in any letter case) are reserved for the tool: it never drops these databases, and it rejects them in the schema files. |
+| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. A drop also removes the tables that the plan lists for the database (see Safety below). Names that start with `_schema_evolution` (in any letter case) are reserved for the tool: it never drops these databases, and it rejects them in the schema files. |
 | **Properties** | ✅ | ✅ | ✅ | Can add, update, or remove DB properties (incl. `location`, `comment`). `owner` and `exists` are reserved: set by Spark / the catalog, never diffed, rejected in the schema files. The plan can show `exists = true` for a database that loses a property or a table: the JDBC catalog lists a database only while it has a property or a table, so the tool adds `exists` to keep it listed. |
 
 ### Table Operations
@@ -46,6 +46,8 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
     If a table exists in the Target Catalog but is removed from your local YAML, the tool treats it as an "Orphan."
   * **Without `--allow-drops`:** The tool **Skips** the drop and logs a warning. The run is considered successful (Exit 0).
   * **With `--allow-drops`:** The table is permanently deleted.
+  * **Databases:** The dry-run lists the tables of each database to drop. `apply` drops only the listed tables. If a table is added, removed or replaced before the first change, `apply` changes nothing and exits 1. It also refuses the drop if the database holds an object that the tool cannot identify, for example a table whose metadata file is missing.
+  * **Known limits:** On PyIceberg 0.12, the tool cannot see a view, so the view stays but the database loses its properties. The tool also cannot detect a table that another job replaces while `apply` runs. Do not drop a database with the tool if it can hold a view, and stop other jobs that write to it first. See [docs/security.md](docs/security.md#responsibilities).
 
 2.  **Destructive Changes (Column Drops):**
     If a column exists in the Target Table but is removed from your local YAML, the tool treats it as a **Schema Violation**.
@@ -214,7 +216,9 @@ iceberg-schema-evolution \
 ```
 
 #### 3. Allow Drops
-By default, the tool **skips** dropping tables and columns found in the target but missing locally. To force removal:
+By default, the tool **skips** dropping databases and tables found in the target but missing locally, and it fails if a
+column is missing locally. To force removal (first read the limits for databases
+in Safety above):
 
 ```bash
 iceberg-schema-evolution ... --mode apply --allow-drops jdbc ...
@@ -251,12 +255,14 @@ iceberg-schema-evolution ... --mode apply   --plan     plan.json jdbc ...   # sa
 `apply --plan` still recomputes the plan, and it applies the recomputed plan only if it equals the saved one. A plan
 file is a guard, not a script: the tool never executes anything from it. Before any change, apply refuses and
 changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
-stale`), if the plan was made for another target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
-other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
-version wrote it (no migration; run the dry-run again). After that check each table is
+stale`; with `--allow-drops`, this includes the tables inside a database to drop), if the plan was made for another
+target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with other flags (`--ddl-format`,
+`--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool version wrote it (no migration;
+run the dry-run again). After that check each table is
 committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
-meantime. The plan does not record every change. For example, with `--allow-drops`, `apply` also drops a table that
-another job added to a dropped namespace after the review ([Known limit](docs/security.md#responsibilities)).
+meantime. The plan does not record every change. For example, for a single table to drop, it does not hold the
+table UUID. So `apply` can drop a new table with the same name and the same metadata
+([Known limits](docs/security.md#responsibilities)).
 
 The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
 the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and
