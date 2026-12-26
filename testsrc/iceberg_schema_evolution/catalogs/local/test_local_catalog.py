@@ -436,7 +436,7 @@ def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_sessi
         ("CREATE TABLE db.t (id INT) USING parquet", "provider parquet"),
         (
             "CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('team'='x', 'S3.\\u0065ndpoint'='http://h')",
-            r"refused TBLPROPERTIES \['S3.endpoint'\]",
+            r"refused TBLPROPERTIES \['S3\.endpoint'\] \('S3\.endpoint': Use --s3-endpoint\.\)",
         ),
         ("CREATE TABLE db.t (id INT) STORED AS PARQUET", "Hive SerDe"),
         ("CREATE EXTERNAL TABLE db.t (id INT) LOCATION 's3://b/t'", "EXTERNAL, LOCATION"),

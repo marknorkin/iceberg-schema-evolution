@@ -32,13 +32,16 @@ def is_refused_table_property(key: str) -> bool:
     return key.lower() in REFUSED_TABLE_PROPERTIES
 
 
+def refused_table_properties_advice(refused: Iterable[str]) -> str:
+    return " ".join(f"'{k}': {REFUSED_TABLE_PROPERTIES[k.lower()]}" for k in refused)
+
+
 def reject_refused_table_properties(table_name: str, keys: Iterable[str]) -> None:
     refused = sorted(k for k in keys if is_refused_table_property(k))
     if refused:
-        advice = " ".join(f"'{k}': {REFUSED_TABLE_PROPERTIES[k.lower()]}" for k in refused)
         raise ValueError(
             f"Table {table_name}: properties {refused} are not allowed in the schema files, because they can load "
-            f"Python code or redirect storage requests. Remove them. {advice}"
+            f"Python code or redirect storage requests. Remove them. {refused_table_properties_advice(refused)}"
         )
 
 

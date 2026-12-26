@@ -92,8 +92,20 @@ The tool narrows what a schema file can do:
   | `s3.endpoint` | Use `--s3-endpoint` (`S3_ENDPOINT` in Docker) |
   | `s3.proxy-uri` | Set it for the target catalog in `.pyiceberg.yaml`, or route the traffic at the network level. PyArrow ignores `HTTP_PROXY` and `HTTPS_PROXY` for storage requests |
 
-  If the target table already has one of these properties, the tool does not show, change or remove it. PyIceberg
-  still reads it ([Accepted risks](#accepted-risks)).
+  For the properties that you set in `.pyiceberg.yaml`:
+
+  - PyIceberg looks for the file in the directory in `PYICEBERG_HOME`, then in the home directory, then in the current
+    directory.
+  - In Docker, mount the file and set `PYICEBERG_HOME` to its directory. This works for each UID that can read the
+    file. With a UID other than the default one, PyIceberg can ignore a file in `/home/app` without a message.
+  - Put the properties under `catalog:`, in the entry with the name from `--target-catalog-name`
+    (`TARGET_CATALOG_NAME` in Docker).
+  - Python must be able to import the class, for example through `PYTHONPATH`.
+
+  If the target table already has one of these properties, the tool does not change or remove it, and the dry-run
+  output does not list it. PyIceberg still reads it ([Accepted risks](#accepted-risks)). A saved plan can contain its
+  value, for example when the plan updates or drops the table. A proxy URL can contain a password, so do not store one
+  in a table property.
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.

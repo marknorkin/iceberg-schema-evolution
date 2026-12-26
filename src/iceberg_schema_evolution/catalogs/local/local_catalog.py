@@ -22,7 +22,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     DisallowedDDLError,
 )
 from iceberg_schema_evolution.jars import JarError, cached_jars, resolve_local_jars
-from iceberg_schema_evolution.models import is_refused_table_property
+from iceberg_schema_evolution.models import is_refused_table_property, refused_table_properties_advice
 
 logger = logging.getLogger(__name__)
 
@@ -462,7 +462,8 @@ def _table_spec_problems(spec) -> list[str]:
         while keys.hasNext():
             if is_refused_table_property(key := keys.next()):
                 refused.append(key)
-        return f"the refused TBLPROPERTIES {sorted(refused)}" if refused else None
+        refused.sort()
+        return f"the refused TBLPROPERTIES {refused} ({refused_table_properties_advice(refused)})" if refused else None
 
     rules = {
         "properties": refused_properties,
