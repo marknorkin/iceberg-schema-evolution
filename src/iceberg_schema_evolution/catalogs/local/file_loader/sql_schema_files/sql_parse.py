@@ -13,6 +13,7 @@ from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergSupportedObjectType,
     is_reserved_namespace,
+    reject_refused_table_properties,
 )
 
 
@@ -60,6 +61,7 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             identifier = IcebergIdentifier(catalog_name, schema_name, table_name, IcebergSupportedObjectType.TABLE)
             _reject_reserved_namespace("Table", name_parts, name_parts[:-1])
             _reject_catalog_managed_table_clauses(parsed, identifier)
+            reject_refused_table_properties(identifier.fully_qualified_name, _key_value_properties(parsed))
             _check_table_ddl(parsed, identifier)
             return identifier
         # Fallback for things that aren't supported (Index, Role, Sequence etc)

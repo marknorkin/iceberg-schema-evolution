@@ -1,10 +1,11 @@
+import pytest
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
 
-from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import REFUSED_TABLE_PROPERTIES, IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.table_diff import calculate_table_diff, describe_type
 
 
@@ -221,6 +222,18 @@ def test_catalog_managed_properties_only_on_target_are_not_removed():
     # then
     assert diff.has_changes is False
     assert diff.properties_to_remove == []
+
+
+@pytest.mark.parametrize("prop", [*REFUSED_TABLE_PROPERTIES, "Py-IO-Impl", "S3.Endpoint"])
+def test_refused_properties_are_never_set_changed_or_removed(prop):
+    schema = Schema(NestedField(1, "id", IntegerType()))
+    without = create_table_meta(schema=schema)
+    with_a = create_table_meta(schema=schema, properties={prop: "a"})
+    with_b = create_table_meta(schema=schema, properties={prop: "b"})
+
+    for current, desired in ((without, with_a), (with_a, with_b), (with_a, without)):
+        diff = calculate_table_diff(current, desired)
+        assert (diff.has_changes, diff.properties_to_set, diff.properties_to_remove) == (False, {}, [])
 
 
 def test_partitioning_change():
