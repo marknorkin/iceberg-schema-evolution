@@ -25,13 +25,14 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
-from iceberg_schema_evolution.models import IcebergMetadata
+from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 # Bump on any change to what the file holds or how it is rendered. Files of another version are refused.
-PLAN_FILE_FORMAT_VERSION = 2  # 2: changes.add_nested_columns (1: v0.3.0)
+# 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP.
+PLAN_FILE_FORMAT_VERSION = 3
 # A plan file is read before anything else is done: refuse a huge one rather than parse it.
 MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
 
@@ -167,7 +168,7 @@ def build_plan_document(context: PlanContext, plans: list[EvolutionPlan]) -> dic
         "schemas_digest": context.schemas_digest,
         "target": context.target,
         "options": context.options,
-        "plans": sorted((_plan_entry(p) for p in plans), key=_canonical),
+        "plans": sorted((_plan_entry(p, context.options["allow_drops"]) for p in plans), key=_canonical),
     }
     return {**body, "digest": _digest(body)}
 
@@ -185,7 +186,7 @@ def _digest(body: dict[str, Any]) -> str:
     return _DIGEST_PREFIX + hashlib.sha256(_canonical(body).encode("ascii")).hexdigest()
 
 
-def _plan_entry(plan: EvolutionPlan) -> dict[str, Any]:
+def _plan_entry(plan: EvolutionPlan, allow_drops: bool) -> dict[str, Any]:
     ident = plan.identifier
     entry: dict[str, Any] = {
         "object": {"type": ident.type.value, "database": ident.db, "table": ident.table},
@@ -200,6 +201,9 @@ def _plan_entry(plan: EvolutionPlan) -> dict[str, Any]:
             entry["changes"] = _table_diff(plan.table_diff) if plan.table_diff else _database_diff(plan.database_diff)
         case PlanAction.DROP:
             entry["current"] = _metadata(plan.current_metadata)
+            # Without --allow-drops the namespace is skipped, so a change to its tables does not make the plan stale.
+            if allow_drops and ident.type == IcebergSupportedObjectType.NAMESPACE:
+                entry["tables"] = [{"name": t.name, "uuid": t.uuid} for t in plan.namespace_tables]
     return entry
 
 

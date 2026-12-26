@@ -22,6 +22,7 @@ from iceberg_schema_evolution.models import (
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff, calculate_database_diff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, calculate_table_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
+from iceberg_schema_evolution.plan.namespace_drop import read_namespace_tables
 
 
 def build_evolution_plans(
@@ -70,6 +71,7 @@ def build_evolution_plans(
             # The DB exists in Target but not in Local YAML -> add to plan for Dropping
             ident = IcebergIdentifier(catalog=None, db=remote_db, table=None, type=IcebergSupportedObjectType.NAMESPACE)
             current_meta = extract_full_metadata(target_catalog, ident)
+            tables, errors = read_namespace_tables(target_catalog, remote_db)
 
             plans.append(
                 EvolutionPlan(
@@ -77,6 +79,8 @@ def build_evolution_plans(
                     action=PlanAction.DROP,
                     current_metadata=current_meta,
                     desired_metadata=None,  # No desired state for a drop
+                    namespace_tables=tables,
+                    errors=errors,
                 )
             )
 
