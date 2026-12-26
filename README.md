@@ -8,7 +8,7 @@ A declarative schema evolution tool for Apache Iceberg tables. This utility auto
 
 * **Declarative Schema Management:** Define your desired state in local files (YAML or SQL).
 * **Dry-Run Capability:** Preview changes with a rich visual diff before applying them.
-* **Reviewed Plans:** `dry-run --plan-out` saves the plan; `apply --plan` applies it only if it is still exactly what was reviewed, and otherwise changes nothing.
+* **Reviewed Plans:** `dry-run --plan-out` saves the plan; `apply --plan` applies it only if it is still exactly what was reviewed, and otherwise changes nothing ([details and limits](#6-apply-exactly-the-reviewed-plan-plan-files)).
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
@@ -253,11 +253,10 @@ file is a guard, not a script: the tool never executes anything from it. Before 
 changes **nothing** if the schema files or the target's databases and tables changed since the dry-run (`Saved plan is
 stale`), if the plan was made for another target catalog (catalog name, URI, warehouse, S3 endpoint or region) or with
 other flags (`--ddl-format`, `--allow-drops`, `--allow-format-upgrade`, `--max-format-version`), or if another tool
-version wrote it (no migration; run the dry-run again). One exception: with `--allow-drops`, `apply`
-also drops a table that another job added to a dropped namespace after the review
-([Known limit](docs/security.md#responsibilities)). After that check each table is
+version wrote it (no migration; run the dry-run again). After that check each table is
 committed in its own transaction, whose commit fails if that table's schema or partition spec changed in the
-meantime.
+meantime. The plan does not record every change. For example, with `--allow-drops`, `apply` also drops a table that
+another job added to a dropped namespace after the review ([Known limit](docs/security.md#responsibilities)).
 
 The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
 the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and
