@@ -29,6 +29,7 @@ class Image:
     tag: str
     digest: str
     full: bool = False  # runs every script; the others run the compatibility subset
+    short_tokens: bool = False
 
     @property
     def reference(self) -> str:
@@ -42,6 +43,8 @@ FIXTURE = Image(
 POLARIS = Image(
     "polaris-1.10.0", "polaris", "1.10.0", "995bc8a05662032b966fb8de4e4fc0c20e08e10eb7cc0f48ee98eb9b1994c101", True
 )
+# Only for the script that waits until a token expires.
+POLARIS_SHORT_TOKENS = Image("polaris-1.10.0-short-tokens", "polaris", "1.10.0", POLARIS.digest, short_tokens=True)
 IMAGES = (
     FIXTURE,
     # A development build of Iceberg's main branch (revision 810f7d3), not a release.
@@ -108,7 +111,7 @@ def _http(method: str, url: str, body: Any = None, headers: dict[str, str] | Non
 
 
 @contextmanager
-def running(image: Image, *, short_tokens: bool = False):
+def running(image: Image):
     """The server, its S3 store, the recording proxy and the storage listener."""
     from testcontainers.core.container import DockerContainer
     from testcontainers.core.network import Network
@@ -124,7 +127,7 @@ def running(image: Image, *, short_tokens: bool = False):
             .waiting_for(HttpWaitStrategy(9090, "/").for_status_code(200).with_startup_timeout(120))
         )
         server = DockerContainer(image.reference).with_network(network)
-        for key, value in _environment(image, short_tokens).items():
+        for key, value in _environment(image).items():
             server = server.with_env(key, value)
         if image.kind == "polaris":
             ready = HttpWaitStrategy(8182, "/q/health/ready").for_status_code(200)
@@ -142,7 +145,7 @@ def running(image: Image, *, short_tokens: bool = False):
                 yield started
 
 
-def _environment(image: Image, short_tokens: bool) -> dict[str, str]:
+def _environment(image: Image) -> dict[str, str]:
     aws = {"AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": S3_KEY, "AWS_SECRET_ACCESS_KEY": S3_SECRET}
     if image.kind == "fixture":
         return aws | {
@@ -155,7 +158,7 @@ def _environment(image: Image, short_tokens: bool) -> dict[str, str]:
         "POLARIS_BOOTSTRAP_CREDENTIALS": f"{REALM},{ROOT_ID},{ROOT_SECRET}",
         "polaris.realm-context.realms": REALM,
     }
-    if short_tokens:
+    if image.short_tokens:
         settings["polaris.authentication.token-broker.max-token-generation"] = f"PT{SHORT_TOKEN_SECONDS}S"
     return settings
 

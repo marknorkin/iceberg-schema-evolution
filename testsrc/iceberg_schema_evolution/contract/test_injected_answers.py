@@ -6,6 +6,7 @@ These scripts record behaviour, also where it is not what a caller would want.
 
 import json
 import logging
+import time
 
 import pytest
 
@@ -128,12 +129,22 @@ def test_the_exception_of_each_status_of_a_commit(recorder):
 
 
 def test_the_status_is_not_in_the_message(recorder):
-    """The status is only on the cause (`exc.__cause__.response.status_code`)."""
+    """With the standard error body or none, the status is only on `exc.__cause__.response.status_code`."""
     client = catalog(recorder)
     recorder.inject("GET", "/tables", error(429))
     with pytest.raises(Exception) as raised:
         client.list_tables("db")
     assert "429" not in str(raised.value)
+
+
+def test_an_error_body_of_another_shape_is_in_the_message(recorder):
+    """A gateway can send such a body. The message then holds the status and the whole body."""
+    client = catalog(recorder)
+    recorder.inject("GET", "/tables", Reply(429, {"m": "from-the-gateway"}))
+    with pytest.raises(Exception) as raised:
+        client.list_tables("db")
+    assert type(raised.value).__name__ == "TooManyRequestsError"
+    assert "429" in str(raised.value) and "from-the-gateway" in str(raised.value)
 
 
 def test_a_connection_that_breaks_during_a_write(recorder):
@@ -258,15 +269,24 @@ STORES = {
 
 
 @pytest.mark.parametrize("store", STORES)
-def test_a_load_and_a_schema_commit_send_no_storage_request(recorder, storage, store):
+def test_catalog_operations_send_no_storage_request(recorder, storage, store):
     location, config = STORES[store]
     answer = table_answer(location, config(storage.uri))
     serve_table(recorder, answer)
-    table = catalog(recorder).load_table("db.t")
+    recorder.inject("POST", "/tables$", Reply(200, answer))
+    recorder.inject("DELETE", "/tables/t", Reply(204))
+    client = catalog(recorder)
+    client.create_table("db.t", schema())
+    client.create_table("db.t", schema(), location=location)
+    table = client.load_table("db.t")
     add_columns(table)
+    table.update_spec().add_identity("name").commit()
     with table.transaction() as transaction:
         transaction.set_properties(owner="team")
-    assert len(recorder.calls("POST", "/tables/t$")) == 2
+    client.drop_table("db.t")
+    assert len(recorder.calls("POST", "/tables$")) == 2
+    assert len(recorder.calls("POST", "/tables/t$")) == 3
+    assert len(recorder.calls("DELETE")) == 1
     assert storage.exchanges == []
 
     # The listener does see this client: a read of the metadata file reaches it.
@@ -320,17 +340,32 @@ def test_noop_sends_no_credential_and_the_default_does(recorder):
     assert recorder.exchanges[-1]["credential_sent"]
 
 
-def test_a_table_token_stays_on_the_session_with_noop(recorder):
-    """After a commit with a token from the table's config, later calls for other objects send that token too."""
+@pytest.mark.parametrize(
+    ("mode", "commit", "later"),
+    [
+        ("noop", "Bearer sentinel-table", "Bearer sentinel-table"),
+        ("static", "Bearer sentinel", "Bearer sentinel"),
+        ("legacy", "Bearer sentinel", "Bearer sentinel"),
+        ("oauth2", "Bearer sentinel", "Bearer sentinel"),
+    ],
+)
+def test_the_token_of_a_table(recorder, mode, commit, later):
+    """
+    With noop, the token from a table's config stays on the session: later calls for other objects send it too.
+    In the other modes the catalog's credential replaces it, also for the commit on that table.
+    """
+    _logins(recorder)
     serve_table(recorder, table_answer(config={"token": "sentinel-table"}))
     recorder.inject("GET", "/other/tables", Reply(200, {"identifiers": []}))
-    client = catalog(recorder)
+    client = catalog(recorder, **_credential_settings(recorder, mode))
     table = client.load_table("db.t")
     client.list_tables("other")
-    assert not recorder.exchanges[-1]["credential_sent"]
+    assert recorder.authorizations[-1] == (None if mode == "noop" else "Bearer sentinel")
     add_columns(table)
+    assert recorder.exchanges[-1]["method"] == "POST"
+    assert recorder.authorizations[-1] == commit
     client.list_tables("other")
-    assert recorder.exchanges[-1]["credential_sent"]
+    assert recorder.authorizations[-1] == later
 
 
 def _logins(recorder, expires_in=3600):
@@ -341,6 +376,10 @@ def _logins(recorder, expires_in=3600):
 
 def _credential_settings(recorder, mode):
     url = f"{recorder.uri}/token"
+    if mode == "noop":
+        return {}
+    if mode == "static":
+        return {"auth": None, "token": "sentinel"}
     if mode == "legacy":
         return {"auth": None, "credential": "id:sentinel", "oauth2-server-uri": url}
     return {"auth": {"type": "oauth2", "oauth2": {"client_id": "id", "client_secret": "sentinel", "token_url": url}}}
@@ -377,7 +416,31 @@ def test_oauth2_logs_in_again_before_the_token_expires(recorder):
         assert len(recorder.calls("POST", "/token")) == extra
 
 
+def test_oauth2_renews_a_cached_token(recorder):
+    """A token of 61 seconds is reused for one second, and then renewed."""
+    recorder.inject("GET", "/tables", Reply(200, {"identifiers": []}))
+    _logins(recorder, 61)
+    client = catalog(recorder, **_credential_settings(recorder, "oauth2"))
+    client.list_tables("db")
+    recorder.exchanges.clear()
+    client.list_tables("db")
+    assert not recorder.calls("POST", "/token")
+    time.sleep(1.1)
+    client.list_tables("db")
+    assert len(recorder.calls("POST", "/token")) == 1
+
+
 @pytest.mark.parametrize(("mode", "expected"), [("legacy", "OAuthError"), ("oauth2", "HTTPError")])
 def test_a_rejected_login(recorder, mode, expected):
     recorder.inject("POST", "/token", Reply(401, {"error": "invalid_client"}))
     assert outcome(lambda: catalog(recorder, **_credential_settings(recorder, mode))) == f"{expected} (HTTP 401)"
+
+
+def test_a_rejected_oauth2_login_has_its_status_on_the_exception(recorder):
+    """`requests.HTTPError` has no cause, and its message shows the token URL."""
+    recorder.inject("POST", "/token", Reply(401, {"error": "invalid_client"}))
+    with pytest.raises(Exception) as raised:
+        catalog(recorder, **_credential_settings(recorder, "oauth2"))
+    assert raised.value.__cause__ is None
+    assert raised.value.response.status_code == 401
+    assert f"{recorder.uri}/token" in str(raised.value)

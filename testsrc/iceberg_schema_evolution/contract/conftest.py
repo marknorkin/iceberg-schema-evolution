@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from .recorder import Recorder, assert_no_secret, normalize, write_trace
+from .recorder import Recorder, assert_no_secret, normalize, sanitize, write_trace
 
 EXPECTED = Path(__file__).parent / "expected"
 TRACES = Path(__file__).resolve().parents[3] / "docs" / "catalogs" / "traces"
@@ -34,6 +34,7 @@ def observe(server, request):
 
     def check(results: dict) -> None:
         results = json.loads(normalize(json.dumps(results)))
+        assert sanitize(results) == results
         assert_no_secret(json.dumps(results), server.secrets)
         file = EXPECTED / f"{server.image.name}.json"
         known = json.loads(file.read_text()) if file.exists() else {}

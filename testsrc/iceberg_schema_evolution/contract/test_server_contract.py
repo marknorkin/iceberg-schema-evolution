@@ -11,7 +11,7 @@ import time
 import pytest
 
 from .recorder import is_sensitive_key
-from .servers import FIXTURE, IMAGES, POLARIS, SHORT_TOKEN_SECONDS, oauth2, running
+from .servers import FIXTURE, IMAGES, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, oauth2, running
 from .support import (
     add_columns,
     needs_pyiceberg_0_12,
@@ -140,11 +140,66 @@ def test_server_added_keys(server, observe):
         "location": loaded.location(),
         "schema equals the request": loaded.schema().as_struct() == schema().as_struct(),
         "sort order": str(loaded.sort_order().fields),
-        "config keys": sorted(k for k in loaded.config if not is_sensitive_key(k)),
+        "config keys": sorted(k for k in loaded.config if not is_sensitive_key(k) and k != "s3.endpoint"),
+        "config names the storage endpoint": "s3.endpoint" in loaded.config,
         "sensitive config entries": sum(map(is_sensitive_key, loaded.config)),
         "effective prefix": catalog.properties.get("prefix"),
         "effective uri is the configured one": catalog.uri == server.proxy.uri,
         "effective warehouse": catalog.properties.get("warehouse"),
+    }
+    observe(seen)
+
+
+@main_servers
+def test_declared_location(server, observe):
+    """A namespace location that the client sets, at the default path and at another one."""
+    catalog = server.catalog()
+    base = "s3://contract/warehouse"
+    seen = {}
+    for label, name, location in (
+        ("default path", "loc1", f"{base}/loc1"),
+        ("default path with a slash", "loc2", f"{base}/loc2/"),
+        ("other path", "loc3", f"{base}/elsewhere"),
+    ):
+        created = outcome(lambda: catalog.create_namespace(name, {"location": location}))
+        stored = catalog.load_namespace_properties(name)["location"] if created == "ok" else None
+        if created != "ok":
+            catalog.create_namespace(name)
+        updated = outcome(lambda: catalog.update_namespace_properties(name, updates={"location": location}))
+        seen[label] = {
+            "declared": location,
+            "create": created,
+            "stored": stored,
+            "update": updated,
+            "stored after the update": catalog.load_namespace_properties(name)["location"],
+        }
+    observe(seen)
+
+
+@main_servers
+def test_remove_added_table_properties(server, observe):
+    """Can a client remove or set the properties that the server adds, and do they come back?"""
+    catalog = server.catalog()
+    catalog.create_namespace("own")
+    catalog.create_table("own.t", schema())
+    seen = {}
+    for key in ("created-at", "write.parquet.compression-codec"):
+        table = catalog.load_table("own.t")
+        before = key in table.properties
+        removed = outcome(lambda: table.transaction().remove_properties(key).commit_transaction())
+        gone = key not in catalog.load_table("own.t").properties
+        catalog.load_table("own.t").transaction().set_properties(other=key).commit_transaction()
+        seen[key] = {
+            "added": before,
+            "remove": removed,
+            "gone": gone,
+            "back after a later commit": key in catalog.load_table("own.t").properties,
+        }
+    catalog.load_table("own.t").transaction().set_properties({"created-at": "mine"}).commit_transaction()
+    catalog.create_table("own.set", schema(), properties={"created-at": "mine"})
+    seen["created-at set by the client"] = {
+        "in a commit": catalog.load_table("own.t").properties["created-at"],
+        "in a create": catalog.load_table("own.set").properties["created-at"],
     }
     observe(seen)
 
@@ -157,7 +212,11 @@ def test_storage(server, observe):
     catalog.create_table("store.t", schema())
     table = catalog.load_table("store.t")
     add_columns(table)
+    table.update_spec().add_identity("name").commit()
+    table.transaction().set_properties(owner="team").commit_transaction()
     catalog.list_tables("store")
+    catalog.create_table("store.dropped", schema())
+    catalog.drop_table("store.dropped")
     requests = [f"{e['method']} {e['path']}" for e in server.storage.exchanges]
     assert requests == []
     # The listener does see this client: a read of the metadata file reaches it.
@@ -173,14 +232,32 @@ def test_namespace_property_updates(server, observe):
     updates = {
         "set": (set(), {"new": "1"}),
         "remove": ({"owner"}, {}),
+        "remove two": ({"owner", "second"}, {}),
         "set and remove in one request": ({"owner"}, {"new": "1"}),
+        "set, and remove a missing key": ({"missing"}, {"new": "1"}),
     }
     seen = {}
     for n, (label, (removals, changes)) in enumerate(updates.items()):
         namespace = f"props{n}"
-        catalog.create_namespace(namespace, {"owner": "team"})
-        result = outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes))
-        seen[label] = {"result": result, "properties": catalog.load_namespace_properties(namespace)}
+        catalog.create_namespace(namespace, {"owner": "team", "second": "2"})
+        steps = [outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes))]
+        steps.append(catalog.load_namespace_properties(namespace))
+        # The same request again: does a second run repair the namespace?
+        steps.append(outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes)))
+        steps.append(catalog.load_namespace_properties(namespace))
+        # What a new diff would send after that: the sets are done, so only the removals are left.
+        left = removals & set(catalog.load_namespace_properties(namespace))
+        steps.append(outcome(lambda: catalog.update_namespace_properties(namespace, left)) if left else "nothing left")
+        steps.append(catalog.load_namespace_properties(namespace))
+        names = (
+            "result",
+            "properties",
+            "again",
+            "properties after again",
+            "only the removals",
+            "properties at the end",
+        )
+        seen[label] = dict(zip(names, steps, strict=True))
     # The same request without PyIceberg.
     catalog.create_namespace("props_raw", {"owner": "team"})
     status, _ = server.raw("POST", "namespaces/props_raw/properties", {"removals": ["owner"], "updates": {"new": "1"}})
@@ -223,15 +300,23 @@ def test_delegation_header(server, observe):
     catalog.create_namespace("deleg")
     catalog.create_table("deleg.t", schema())
     seen = {}
+    forms = {
+        "not set": None,
+        "vending": "vended-credentials",
+        "signing": "remote-signing",
+        "vending and signing": "vended-credentials,remote-signing",
+        "none": "none",
+        "empty": "",
+    }
     logins = {"metadata rights only": {}}
     if server.engine[0]:
         logins["data rights"] = {"auth": oauth2(f"{server.proxy.uri}/v1/oauth/tokens", *server.engine)}
     for rights, login in logins.items():
-        for form in (None, "vended-credentials", "remote-signing", "vended-credentials,remote-signing", "none", ""):
+        for label, form in forms.items():
             client = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form})
             tables = []
             result = outcome(lambda: tables.append(client.load_table("deleg.t")))
-            seen[f"{rights}: {'not set' if form is None else form or 'empty'}"] = {
+            seen[f"{rights}: {label}"] = {
                 "header sent": server.proxy.exchanges[-1]["headers"].get("X-Iceberg-Access-Delegation"),
                 "load": result,
                 "create": outcome(lambda: client.create_table("deleg.t2", schema())),
@@ -433,7 +518,7 @@ def test_auth_modes(server, observe):
                 "oauth2-server-uri": other_host,
             },
             "credential, no issuer set": {**no_auth, "credential": credential, "scope": scope},
-            "token": {**no_auth, "token": server.token()},
+            "static token": {**no_auth, "token": server.token()},
             "none": {"auth": {"type": "noop"}},
             "oauth2, wrong secret": {"auth": oauth2(same_host, secret="sentinel-wrong")},
             "credential, wrong secret": {
@@ -442,7 +527,7 @@ def test_auth_modes(server, observe):
                 "scope": scope,
                 "oauth2-server-uri": same_host,
             },
-            "token, not valid": {**no_auth, "token": "sentinel-wrong"},
+            "static token, not valid": {**no_auth, "token": "sentinel-wrong"},
         }
         seen = {}
         for name, settings in modes.items():
@@ -488,30 +573,24 @@ def test_denied(server, observe):
     observe(seen)
 
 
-@pytest.mark.xdist_group("polaris-short-tokens")
-def test_long_pause():
-    """The token expires during a pause."""
-    with running(POLARIS, short_tokens=True) as server:
-        issuer = f"{server.proxy.uri}/v1/oauth/tokens"
-        clients = {
-            "oauth2": server.catalog(auth=oauth2(issuer)),
-            "credential": server.catalog(
-                auth=None,
-                credential="contract-root:sentinel-root-client-secret",
-                scope="PRINCIPAL_ROLE:ALL",
-                **{"oauth2-server-uri": issuer},
-            ),
-            "token": server.catalog(auth=None, token=server.token()),
-        }
-        time.sleep(SHORT_TOKEN_SECONDS + 2)
-        seen = {}
-        for name, client in clients.items():
-            server.proxy.exchanges.clear()
-            result = outcome(lambda: client.create_namespace(f"after_{name}"))
-            seen[name] = (result, len(server.proxy.calls("POST", "/namespaces$")))
-    # (result, how often PyIceberg sent the write)
-    assert seen == {
-        "oauth2": ("ok", 1),
-        "credential": ("ok", 2),
-        "token": ("UnauthorizedError (HTTP 401)", 2),
+@pytest.mark.parametrize("server", _params([POLARIS_SHORT_TOKENS]), indirect=True)
+def test_long_pause(server, observe):
+    """The token expires during a pause, and then PyIceberg writes."""
+    issuer = f"{server.proxy.uri}/v1/oauth/tokens"
+    clients = {
+        "oauth2": server.catalog(auth=oauth2(issuer)),
+        "legacy credential": server.catalog(
+            auth=None,
+            credential="contract-root:sentinel-root-client-secret",
+            scope="PRINCIPAL_ROLE:ALL",
+            **{"oauth2-server-uri": issuer},
+        ),
+        "static token": server.catalog(auth=None, token=server.token()),
     }
+    time.sleep(SHORT_TOKEN_SECONDS + 2)
+    seen = {}
+    for name, client in clients.items():
+        before = len(server.proxy.calls("POST", "/namespaces$"))
+        result = outcome(lambda: client.create_namespace(f"after {name}"))
+        seen[name] = {"write": result, "sent": len(server.proxy.calls("POST", "/namespaces$")) - before}
+    observe(seen)

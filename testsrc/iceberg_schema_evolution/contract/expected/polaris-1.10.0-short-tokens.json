@@ -1,0 +1,16 @@
+{
+  "long_pause": {
+    "legacy credential": {
+      "sent": 2,
+      "write": "ok"
+    },
+    "oauth2": {
+      "sent": 1,
+      "write": "ok"
+    },
+    "static token": {
+      "sent": 2,
+      "write": "UnauthorizedError (HTTP 401)"
+    }
+  }
+}

@@ -17,6 +17,29 @@
     "commit": "ok",
     "last-column-id": 6
   },
+  "declared_location": {
+    "default path": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc1",
+      "stored": "s3://contract/warehouse/loc1",
+      "stored after the update": "s3://contract/warehouse/loc1",
+      "update": "ok"
+    },
+    "default path with a slash": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc2/",
+      "stored": "s3://contract/warehouse/loc2/",
+      "stored after the update": "s3://contract/warehouse/loc2/",
+      "update": "ok"
+    },
+    "other path": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/elsewhere",
+      "stored": "s3://contract/warehouse/elsewhere",
+      "stored after the update": "s3://contract/warehouse/elsewhere",
+      "update": "ok"
+    }
+  },
   "delegation_header": {
     "metadata rights only: empty": {
       "commit": "ok",
@@ -39,21 +62,21 @@
       "load": "ok",
       "sensitive config entries": 0
     },
-    "metadata rights only: remote-signing": {
+    "metadata rights only: signing": {
       "commit": "ok",
       "create": "ok",
       "header sent": "remote-signing",
       "load": "ok",
       "sensitive config entries": 0
     },
-    "metadata rights only: vended-credentials": {
+    "metadata rights only: vending": {
       "commit": "ok",
       "create": "ok",
       "header sent": "vended-credentials",
       "load": "ok",
       "sensitive config entries": 0
     },
-    "metadata rights only: vended-credentials,remote-signing": {
+    "metadata rights only: vending and signing": {
       "commit": "ok",
       "create": "ok",
       "header sent": "vended-credentials,remote-signing",
@@ -227,23 +250,76 @@
   },
   "namespace_property_updates": {
     "remove": {
+      "again": "ok",
+      "only the removals": "nothing left",
       "properties": {
-        "location": "s3://contract/warehouse/props1"
+        "location": "s3://contract/warehouse/props1",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props1",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props1",
+        "second": "2"
+      },
+      "result": "ok"
+    },
+    "remove two": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props2"
       },
       "result": "ok"
     },
     "set": {
+      "again": "ok",
+      "only the removals": "nothing left",
       "properties": {
         "location": "s3://contract/warehouse/props0",
         "new": "1",
-        "owner": "team"
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props0",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props0",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
       },
       "result": "ok"
     },
     "set and remove in one request": {
+      "again": "ok",
+      "only the removals": "nothing left",
       "properties": {
-        "location": "s3://contract/warehouse/props2",
-        "new": "1"
+        "location": "s3://contract/warehouse/props3",
+        "new": "1",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props3",
+        "new": "1",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props3",
+        "new": "1",
+        "second": "2"
       },
       "result": "ok"
     },
@@ -253,6 +329,29 @@
         "new": "1"
       },
       "status": 200
+    },
+    "set, and remove a missing key": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props4",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props4",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props4",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "result": "ok"
     }
   },
   "operations": {
@@ -273,8 +372,27 @@
     "load_view": "ok",
     "update_namespace_properties": "ok"
   },
+  "remove_added_table_properties": {
+    "created-at": {
+      "added": false,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "KeyError"
+    },
+    "created-at set by the client": {
+      "in a commit": "mine",
+      "in a create": "mine"
+    },
+    "write.parquet.compression-codec": {
+      "added": true,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "ok"
+    }
+  },
   "server_added_keys": {
     "config keys": [],
+    "config names the storage endpoint": false,
     "create a table after that": "ok",
     "create answer equals load": true,
     "effective prefix": null,

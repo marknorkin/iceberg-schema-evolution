@@ -118,6 +118,10 @@ test = [
 requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist]
+# Evidence for maintainers (docs/catalogs/compatibility-record.md), 1 MB that no user of the package needs.
+exclude = ["docs/catalogs/traces"]
+
 [tool.hatch.version]
 source = "vcs"
 # No git metadata (e.g. `docker build .`, whose context has no .git): pass SETUPTOOLS_SCM_PRETEND_VERSION.

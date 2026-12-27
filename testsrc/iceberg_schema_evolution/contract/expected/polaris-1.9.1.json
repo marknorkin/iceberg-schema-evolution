@@ -50,13 +50,36 @@
       "load and commit": "HTTPError (HTTP 401)",
       "separate issuer used": false
     },
-    "token": {
+    "static token": {
       "load and commit": "ok",
       "separate issuer used": false
     },
-    "token, not valid": {
+    "static token, not valid": {
       "load and commit": "UnauthorizedError (HTTP 401)",
       "separate issuer used": false
+    }
+  },
+  "declared_location": {
+    "default path": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc1",
+      "stored": "s3://contract/warehouse/loc1/",
+      "stored after the update": "s3://contract/warehouse/loc1/",
+      "update": "ok"
+    },
+    "default path with a slash": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc2/",
+      "stored": "s3://contract/warehouse/loc2/",
+      "stored after the update": "s3://contract/warehouse/loc2/",
+      "update": "ok"
+    },
+    "other path": {
+      "create": "BadRequestError (HTTP 400)",
+      "declared": "s3://contract/warehouse/elsewhere",
+      "stored": null,
+      "stored after the update": "s3://contract/warehouse/loc3/",
+      "update": "BadRequestError (HTTP 400)"
     }
   },
   "denied": {
@@ -100,24 +123,78 @@
   },
   "namespace_property_updates": {
     "remove": {
+      "again": "ok",
+      "only the removals": "nothing left",
       "properties": {
-        "location": "s3://contract/warehouse/props1/"
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "result": "ok"
+    },
+    "remove two": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props2/"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props2/"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props2/"
       },
       "result": "ok"
     },
     "set": {
+      "again": "ok",
+      "only the removals": "nothing left",
       "properties": {
         "location": "s3://contract/warehouse/props0/",
         "new": "1",
-        "owner": "team"
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props0/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props0/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
       },
       "result": "ok"
     },
     "set and remove in one request": {
+      "again": "RESTError (HTTP 409)",
+      "only the removals": "ok",
       "properties": {
-        "location": "s3://contract/warehouse/props2/",
+        "location": "s3://contract/warehouse/props3/",
         "new": "1",
-        "owner": "team"
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props3/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props3/",
+        "new": "1",
+        "second": "2"
       },
       "result": "RESTError (HTTP 409)"
     },
@@ -128,6 +205,29 @@
         "owner": "team"
       },
       "status": 409
+    },
+    "set, and remove a missing key": {
+      "again": "RESTError (HTTP 409)",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "result": "RESTError (HTTP 409)"
     }
   },
   "operations": {
@@ -148,12 +248,30 @@
     "load_view": "ok",
     "update_namespace_properties": "RESTError (HTTP 409)"
   },
+  "remove_added_table_properties": {
+    "created-at": {
+      "added": true,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "ok"
+    },
+    "created-at set by the client": {
+      "in a commit": "mine",
+      "in a create": "mine"
+    },
+    "write.parquet.compression-codec": {
+      "added": true,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "ok"
+    }
+  },
   "server_added_keys": {
     "config keys": [
       "client.region",
-      "s3.endpoint",
       "s3.path-style-access"
     ],
+    "config names the storage endpoint": true,
     "create a table after that": "ok",
     "create answer equals load": true,
     "effective prefix": "contract",

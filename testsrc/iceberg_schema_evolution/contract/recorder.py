@@ -45,15 +45,20 @@ def is_sensitive_key(key: str) -> bool:
     return False
 
 
+def _is_hidden_key(key: str) -> bool:
+    return is_sensitive_key(key) or is_refused_table_property(key)
+
+
 def sanitize(value: Any) -> Any:
     """A copy of a JSON value without sensitive entries. Their number is shown, never their keys or values."""
     if isinstance(value, dict):
-        kept = {k: sanitize(v) for k, v in value.items() if not (is_sensitive_key(k) or is_refused_table_property(k))}
+        kept = {k: sanitize(v) for k, v in value.items() if not _is_hidden_key(k)}
         if omitted := len(value) - len(kept):
             kept["<sensitive entries omitted>"] = omitted
         return kept
     if isinstance(value, list):
-        return [sanitize(item) for item in value]
+        # An item can be a property key, as in the removals of an update.
+        return [OMITTED if isinstance(i, str) and _is_hidden_key(i) else sanitize(i) for i in value]
     if isinstance(value, str) and (_CREDENTIAL_URL.search(value) or _JWT.search(value)):
         return OMITTED
     return value
@@ -142,6 +147,8 @@ class Recorder:
     # Changes a JSON answer of the upstream: (method, path, body) -> body
     rewrite: Callable[[str, str, Any], Any] | None = None
     exchanges: list[dict] = field(default_factory=list)
+    # The raw Authorization header of each request, for a script that compares them. Never published.
+    authorizations: list[str | None] = field(default_factory=list)
 
     def inject(self, method: str, path: str, reply, times: int | None = None) -> Rule:
         """Answer requests that match with `reply`. The newest rule wins."""
@@ -204,6 +211,7 @@ def _handler_for(recorder: Recorder) -> type[BaseHTTPRequestHandler]:
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             reply, raw, source = recorder.answer(self.command, self.path, self.headers, body)
             token_call = is_token_path(self.path)
+            recorder.authorizations.append(self.headers["Authorization"])
             recorder.exchanges.append(
                 {
                     "method": self.command,
