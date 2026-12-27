@@ -27,9 +27,21 @@ CLI="iceberg-schema-evolution"
 # ---------------------------------------------------------------------------
 # Arbitrary UID (e.g. OpenShift): the JVM's login fails for a UID with no passwd
 # entry, so add one. Same approach as Apache Spark's Kubernetes entrypoint.
+# Only group 0 can write /etc/passwd. Without an entry, a run from environment
+# variables stops here. Given arguments may not need the JVM (--help, bash), so
+# they only get the message.
 # ---------------------------------------------------------------------------
-if ! whoami >/dev/null 2>&1 && [[ -w /etc/passwd ]]; then
-    echo "app-$(id -u):x:$(id -u):$(id -g):arbitrary uid:/tmp:/usr/sbin/nologin" >> /etc/passwd
+if ! whoami >/dev/null 2>&1; then
+    if [[ -w /etc/passwd ]]; then
+        echo "app-$(id -u):x:$(id -u):$(id -g):arbitrary uid:/tmp:/usr/sbin/nologin" >> /etc/passwd
+    else
+        {
+            echo "❌ ERROR: UID $(id -u) has no entry in /etc/passwd, and the entrypoint cannot add one. Spark cannot start."
+            echo "   • Add group 0 to the container user: 'docker run --group-add 0', or 'supplementalGroups: [0]' in Kubernetes."
+            echo "   • If the root filesystem is read-only, run the container as UID 1000."
+        } >&2
+        [[ $# -gt 0 ]] || exit 1
+    fi
 fi
 
 # ---------------------------------------------------------------------------

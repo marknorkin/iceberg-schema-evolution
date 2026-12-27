@@ -190,7 +190,8 @@ ENV MODE="dry-run" \
     SCHEMAS_DIR="/schemas" \
     S3_REGION="us-east-1"
 
-# Non-root (UID 1000). Arbitrary UIDs (OpenShift, GID 0) work too: the JVM's login needs a
+# Non-root (UID 1000). Another UID works only if group 0 is one of its groups: its primary group (OpenShift) or
+# a supplementary one (`docker run --user UID:GID --group-add 0`). The JVM's login needs a
 # passwd entry, so the entrypoint adds one at startup. This is the same approach as Apache Spark's
 # own Kubernetes entrypoint, and it's why /etc/passwd is group-0 writable. Nothing is written to
 # $HOME. With readOnlyRootFilesystem, mount a writable emptyDir at /tmp; arbitrary UIDs also

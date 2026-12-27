@@ -170,6 +170,10 @@ def test_example_workflow_is_hardened_and_applies_the_reviewed_plan():
     uploads = [s for s in jobs["dry-run"]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
     downloads = [s for s in jobs["apply"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
     assert uploads[0]["with"]["name"] == downloads[0]["with"]["name"]
+    # The image has no passwd entry for the runner's UID, and only group 0 can add one. CI runs the same flags.
+    user_flags = '--user "$(id -u):$(id -g)" --group-add 0'
+    assert user_flags in dry_run
+    assert user_flags in (REPO / ".github" / "workflows" / "ci.yaml").read_text()
     # The flags are part of the plan: both jobs pass the same ones.
     for flag in ("ALLOW_DROPS", "ALLOW_FORMAT_UPGRADE"):
         assert f"-e {flag}" in dry_run and f"-e {flag}" in apply

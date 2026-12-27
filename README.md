@@ -358,8 +358,14 @@ docker buildx build --build-context dist=./dist --build-context jars=./approved-
   --build-arg SPARK_LINE=3.5 -t schema-evolution:X.Y.Z-spark3.5 .
 ```
 
-The image runs as UID 1000. Arbitrary UIDs (OpenShift) are supported too. With `readOnlyRootFilesystem`, mount a
-writable `emptyDir` at `/tmp`.
+The image runs as UID 1000. Another UID works if group 0 is one of its groups, because the entrypoint must add the UID
+to `/etc/passwd`, which only group 0 can write:
+
+* Docker: add `--group-add 0`, for example `docker run --user "$(id -u):$(id -g)" --group-add 0 ...`.
+* Kubernetes: set `supplementalGroups: [0]` in the pod's `securityContext`.
+* OpenShift: no change is necessary. Its arbitrary UIDs have group 0 as their primary group.
+
+With `readOnlyRootFilesystem`, use UID 1000 and mount a writable `emptyDir` at `/tmp`.
 
 ## 📁 Project Structure
 
