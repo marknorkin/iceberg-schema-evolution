@@ -1,6 +1,7 @@
 """The workflows pin uv to the same version as the Docker image, and Dependabot bumps neither: keep them equal."""
 
 import re
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -275,3 +276,12 @@ def test_only_platform_jobs_build_and_only_the_index_is_signed():
         "push-to-registry": True,
         "create-storage-record": False,
     }
+
+
+def test_the_canary_runs_the_shared_test_task():
+    """The task holds the only marker expression. It keeps the REST catalog servers out of CI."""
+    tasks = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["taskipy"]["tasks"]
+    assert tasks["test"] == "pytest -m 'not e2e and not contract'"
+    canary = yaml.safe_load((REPO / ".github" / "workflows" / "upstream-canary.yaml").read_text())
+    steps = {step.get("name"): step.get("run") for step in canary["jobs"]["newest-deps"]["steps"]}
+    assert steps["Unit and integration tests"] == "uv run --no-sync task test --no-cov"

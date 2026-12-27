@@ -1,0 +1,62 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces",
+      "request": {
+        "namespace": [
+          "after legacy credential"
+        ],
+        "properties": {}
+      },
+      "response": {
+        "error": {
+          "code": 401,
+          "message": "Failed to verify the token",
+          "type": "NotAuthorizedException"
+        }
+      },
+      "status": 401
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/oauth/tokens",
+      "request": "<omitted>",
+      "response": "<omitted>",
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces",
+      "request": {
+        "namespace": [
+          "after legacy credential"
+        ],
+        "properties": {}
+      },
+      "response": {
+        "namespace": [
+          "after legacy credential"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/after legacy credential/"
+        }
+      },
+      "status": 200
+    }
+  ],
+  "server": "polaris-1.10.0-short-tokens",
+  "shows": "The token expired. PyIceberg sends the create, gets 401, logs in and sends the create again."
+}

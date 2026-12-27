@@ -90,7 +90,7 @@ jobs:
           uv run --no-sync iceberg-schema-evolution --version
 
       - name: Unit and integration tests
-        run: uv run --no-sync pytest -m "not e2e" --no-cov
+        run: uv run --no-sync task test --no-cov
 
   audit:
     # Always audits; any advisory (runtime or dev/test) fails it and opens the issue.

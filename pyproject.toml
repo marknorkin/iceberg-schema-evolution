@@ -153,7 +153,8 @@ testpaths = [
     "testsrc/iceberg_schema_evolution"
 ]
 markers = [
-    'e2e: marks tests as slow end-to-end scenarios (deselect with "-m \"not e2e\"")'
+    'e2e: marks tests as slow end-to-end scenarios (deselect with "-m \"not e2e\"")',
+    'contract: runs PyIceberg against REST catalog servers in containers',
 ]
 # No live logging (log_cli): its handler suspends/resumes output capture on every record, from whatever thread
 # logs, and pytest's capture is not thread-safe. py4j's finalizer thread logging during a test corrupted capsys
@@ -175,10 +176,14 @@ filterwarnings = [
 
 [tool.taskipy.tasks]
 # The standard unit+integration test suite (Fast)
-test = "pytest -m 'not e2e'"
+test = "pytest -m 'not e2e and not contract'"
 
 # The E2E suite (Robust, Serial)
 e2e = "pytest -m e2e -n0 --cov-fail-under=60"
+
+# How REST catalog servers behave with PyIceberg (docs/catalogs/compatibility-record.md). Each server runs in its own
+# worker. Needs Docker, not run in CI.
+contract = "pytest -m contract -n4 --dist loadgroup --no-cov"
 
 [tool.coverage.report]
 precision = 2

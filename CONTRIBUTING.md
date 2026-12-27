@@ -24,6 +24,7 @@ uv run pre-commit install         # optional: ruff fix + format on every commit
 uv run ruff check . && uv run ruff format --check .
 uv run task test                  # unit + integration, with the coverage gate
 uv run task e2e                   # needs Docker; run it when you change apply, catalog or CLI code
+uv run task contract              # needs Docker; run it when you change testsrc/.../contract or bump PyIceberg
 ```
 
 To run a single test, pass `--no-cov`, or the run fails the coverage gate (`-n0` turns off parallel workers):

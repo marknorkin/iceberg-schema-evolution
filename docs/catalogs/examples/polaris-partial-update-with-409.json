@@ -1,0 +1,159 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/props3/properties",
+      "request": {
+        "removals": [
+          "owner"
+        ],
+        "updates": {
+          "new": "1"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 409,
+          "message": "Concurrent modification of namespace: props3",
+          "type": "CommitConflictException"
+        }
+      },
+      "status": 409
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/props3",
+      "request": null,
+      "response": {
+        "namespace": [
+          "props3"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/props3/",
+          "new": "1",
+          "owner": "team",
+          "second": "2"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/props3/properties",
+      "request": {
+        "removals": [
+          "owner"
+        ],
+        "updates": {
+          "new": "1"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 409,
+          "message": "Concurrent modification of namespace: props3",
+          "type": "CommitConflictException"
+        }
+      },
+      "status": 409
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/props3",
+      "request": null,
+      "response": {
+        "namespace": [
+          "props3"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/props3/",
+          "new": "1",
+          "owner": "team",
+          "second": "2"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/props3",
+      "request": null,
+      "response": {
+        "namespace": [
+          "props3"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/props3/",
+          "new": "1",
+          "owner": "team",
+          "second": "2"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/props3/properties",
+      "request": {
+        "removals": [
+          "owner"
+        ],
+        "updates": {}
+      },
+      "response": {
+        "missing": [],
+        "removed": [
+          "owner"
+        ],
+        "updated": []
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/props3",
+      "request": null,
+      "response": {
+        "namespace": [
+          "props3"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/props3/",
+          "new": "1",
+          "second": "2"
+        }
+      },
+      "status": 200
+    }
+  ],
+  "server": "polaris-1.10.0",
+  "shows": "Polaris answers 409, but the next read shows that it applied the set. The same request fails again. A request with only the removal works."
+}

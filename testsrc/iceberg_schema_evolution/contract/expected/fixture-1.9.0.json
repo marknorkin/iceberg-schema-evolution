@@ -1,0 +1,20 @@
+{
+  "add_schema_without_last_column_id": {
+    "add-schema fields sent": [
+      [
+        "action",
+        "schema"
+      ]
+    ],
+    "columns": [
+      "id",
+      "name",
+      "address.city",
+      "address.street",
+      "address",
+      "total"
+    ],
+    "commit": "ok",
+    "last-column-id": 6
+  }
+}

@@ -1,0 +1,719 @@
+{
+  "add_schema_without_last_column_id": {
+    "add-schema fields sent": [
+      [
+        "action",
+        "schema"
+      ]
+    ],
+    "columns": [
+      "id",
+      "name",
+      "address.city",
+      "address.street",
+      "address",
+      "total"
+    ],
+    "commit": "ok",
+    "last-column-id": 6
+  },
+  "auth_modes": {
+    "credential, no issuer set": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": false
+    },
+    "credential, same-host issuer": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": false
+    },
+    "credential, separate issuer": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": true
+    },
+    "credential, wrong secret": {
+      "commit": "not attempted",
+      "connect": "OAuthError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
+      "separate issuer used": false
+    },
+    "none": {
+      "commit": "not attempted",
+      "connect": "UnauthorizedError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
+      "separate issuer used": false
+    },
+    "oauth2, same-host issuer": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": false
+    },
+    "oauth2, separate issuer": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": true
+    },
+    "oauth2, wrong secret": {
+      "commit": "not attempted",
+      "connect": "HTTPError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
+      "separate issuer used": false
+    },
+    "static token": {
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
+      "separate issuer used": false
+    },
+    "static token, not valid": {
+      "commit": "not attempted",
+      "connect": "UnauthorizedError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
+      "separate issuer used": false
+    }
+  },
+  "declared_location": {
+    "default path": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc1",
+      "stored": "s3://contract/warehouse/loc1/",
+      "stored after the update": "s3://contract/warehouse/loc1/",
+      "update": "ok"
+    },
+    "default path with a slash": {
+      "create": "ok",
+      "declared": "s3://contract/warehouse/loc2/",
+      "stored": "s3://contract/warehouse/loc2/",
+      "stored after the update": "s3://contract/warehouse/loc2/",
+      "update": "ok"
+    },
+    "other path": {
+      "create": "BadRequestError (HTTP 400)",
+      "declared": "s3://contract/warehouse/elsewhere",
+      "stored": null,
+      "stored after the update": "s3://contract/warehouse/loc3/",
+      "update": "BadRequestError (HTTP 400)"
+    }
+  },
+  "delegation_header": {
+    "data rights: empty": {
+      "header sent": "",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
+    },
+    "data rights: none": {
+      "header sent": "none",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
+    },
+    "data rights: not set": {
+      "header sent": "vended-credentials",
+      "load": "BadRequestError (HTTP 400)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
+    },
+    "data rights: signing": {
+      "header sent": "remote-signing",
+      "load": "BadRequestError (HTTP 400)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
+    },
+    "data rights: vending": {
+      "header sent": "vended-credentials",
+      "load": "BadRequestError (HTTP 400)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
+    },
+    "data rights: vending and signing": {
+      "header sent": "vended-credentials,remote-signing",
+      "load": "BadRequestError (HTTP 400)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
+    },
+    "metadata rights only: empty": {
+      "header sent": "",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
+    },
+    "metadata rights only: none": {
+      "header sent": "none",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
+    },
+    "metadata rights only: not set": {
+      "header sent": "vended-credentials",
+      "load": "ForbiddenError (HTTP 403)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
+    },
+    "metadata rights only: signing": {
+      "header sent": "remote-signing",
+      "load": "ForbiddenError (HTTP 403)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
+    },
+    "metadata rights only: vending": {
+      "header sent": "vended-credentials",
+      "load": "ForbiddenError (HTTP 403)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
+    },
+    "metadata rights only: vending and signing": {
+      "header sent": "vended-credentials,remote-signing",
+      "load": "ForbiddenError (HTTP 403)",
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
+    }
+  },
+  "denied": {
+    "create_table": "ForbiddenError (HTTP 403)",
+    "drop_namespace": "ForbiddenError (HTTP 403)",
+    "drop_table": "ForbiddenError (HTTP 403)",
+    "drop_view": "ForbiddenError (HTTP 403)",
+    "list_namespaces": "ForbiddenError (HTTP 403)",
+    "list_tables": "ForbiddenError (HTTP 403)",
+    "list_views": "ForbiddenError (HTTP 403)",
+    "load_table": "ForbiddenError (HTTP 403)",
+    "load_view": "ForbiddenError (HTTP 403)",
+    "start": "ok",
+    "table unchanged": true
+  },
+  "failures": {
+    "columns after the refused commit": [
+      "id",
+      "name",
+      "address.city",
+      "address",
+      "x"
+    ],
+    "commit on a dropped table": "RESTError (HTTP 404)",
+    "commit on a stale schema": "CommitFailedException (HTTP 409)",
+    "create existing namespace": "NamespaceAlreadyExistsError (HTTP 409)",
+    "create existing table": "TableAlreadyExistsError (HTTP 409)",
+    "create table in a missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "drop missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "drop missing table": "NoSuchTableError (HTTP 404)",
+    "drop namespace with a table": "NamespaceNotEmptyError (HTTP 409)",
+    "empty property update": "ok",
+    "list tables of a missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "list views of a missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "load missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "load missing table": "NoSuchTableError (HTTP 404)",
+    "load missing view": "NoSuchViewError (HTTP 404)",
+    "remove a property that is not set": "ok",
+    "set and remove the same key": "RESTError (HTTP 422)",
+    "update missing namespace": "NoSuchNamespaceError (HTTP 404)"
+  },
+  "format_version_3": {
+    "add a column": "ok",
+    "columns and properties": [
+      [
+        "id",
+        "x"
+      ],
+      "b"
+    ],
+    "create with PyIceberg": "ok",
+    "create without PyIceberg": 200,
+    "drop": "ok",
+    "format version": 3,
+    "format version of the PyIceberg table": 3,
+    "load": "ok",
+    "set a property": "ok",
+    "upgrade a v2 table": "ValueError"
+  },
+  "listings_and_names": {
+    "name with dot": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop table": "ok",
+      "listing": [
+        [
+          "na.me",
+          "na.me"
+        ]
+      ],
+      "load table": "ok"
+    },
+    "name with nested": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop parent": "NamespaceNotEmptyError (HTTP 409)",
+      "drop table": "ok",
+      "listing": [
+        [
+          "page1",
+          "child",
+          "child"
+        ]
+      ],
+      "load table": "ok",
+      "load table after that": "ok",
+      "parent listing shows it": true,
+      "top level listing shows it": false
+    },
+    "name with percent": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop table": "ok",
+      "listing": [
+        [
+          "na%2Fme",
+          "na%2Fme"
+        ]
+      ],
+      "load table": "ok"
+    },
+    "name with slash": {
+      "create namespace": "BadRequestError (HTTP 400)",
+      "create table": "BadRequestError (HTTP 400)",
+      "drop namespace": "NoSuchNamespaceError (HTTP 404)",
+      "drop table": "NoSuchTableError (HTTP 404)",
+      "listing": "NoSuchNamespaceError (HTTP 404)",
+      "load table": "NoSuchTableError (HTTP 404)"
+    },
+    "name with space": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop table": "ok",
+      "listing": [
+        [
+          "na me",
+          "t space"
+        ]
+      ],
+      "load table": "ok"
+    },
+    "name with unicode": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop table": "ok",
+      "listing": [
+        [
+          "n\u00e1m\u00e9",
+          "n\u00e1m\u00e9"
+        ]
+      ],
+      "load table": "ok"
+    },
+    "name with upper case": {
+      "create namespace": "ok",
+      "create table": "ok",
+      "drop namespace": "ok",
+      "drop table": "ok",
+      "listing": [
+        [
+          "NaMe",
+          "NaMe"
+        ]
+      ],
+      "load table": "ok"
+    },
+    "namespaces, page size 1": {
+      "more than one page": true,
+      "returned": [
+        [
+          "page0"
+        ],
+        [
+          "page1"
+        ],
+        [
+          "page2"
+        ]
+      ],
+      "server respects the size": true
+    },
+    "tables, page size 1": {
+      "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "t0"
+        ],
+        [
+          "page0",
+          "t1"
+        ],
+        [
+          "page0",
+          "t2"
+        ]
+      ],
+      "server respects the size": true
+    },
+    "views, page size 1": {
+      "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "v0"
+        ],
+        [
+          "page0",
+          "v1"
+        ],
+        [
+          "page0",
+          "v2"
+        ]
+      ],
+      "server respects the size": true
+    }
+  },
+  "metadata_cleanup": {
+    "commit with denied storage": "ok",
+    "commits": [
+      "ok",
+      "ok",
+      "ok"
+    ],
+    "committed": "denied",
+    "denied storage requests": [
+      "HEAD 403"
+    ],
+    "storage requests": [
+      "HEAD 404",
+      "HEAD 404"
+    ],
+    "warning": true
+  },
+  "namespace_property_updates": {
+    "remove": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props1/",
+        "second": "2"
+      },
+      "result": "ok"
+    },
+    "remove two": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props2/"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props2/"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props2/"
+      },
+      "result": "ok"
+    },
+    "set": {
+      "again": "ok",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props0/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props0/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props0/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "result": "ok"
+    },
+    "set and remove in one request": {
+      "again": "RESTError (HTTP 409)",
+      "only the removals": "ok",
+      "properties": {
+        "location": "s3://contract/warehouse/props3/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props3/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props3/",
+        "new": "1",
+        "second": "2"
+      },
+      "result": "RESTError (HTTP 409)"
+    },
+    "set and remove without PyIceberg": {
+      "properties": {
+        "location": "s3://contract/warehouse/props_raw/",
+        "new": "1",
+        "owner": "team"
+      },
+      "status": 409
+    },
+    "set, and remove a missing key": {
+      "again": "RESTError (HTTP 409)",
+      "only the removals": "nothing left",
+      "properties": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties after again": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "properties at the end": {
+        "location": "s3://contract/warehouse/props4/",
+        "new": "1",
+        "owner": "team",
+        "second": "2"
+      },
+      "result": "RESTError (HTTP 409)"
+    },
+    "three runs with a location without a slash": {
+      "at the end": {
+        "location": "s3://contract/warehouse/runs/",
+        "new": "1"
+      },
+      "run 1": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location",
+          "new"
+        ]
+      },
+      "run 2": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location"
+        ]
+      },
+      "run 3": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location"
+        ]
+      },
+      "the removal in its own request": "ok"
+    }
+  },
+  "operations": {
+    "commit_properties": "ok",
+    "commit_schema": "ok",
+    "commit_spec": "ok",
+    "create_namespace": "ok",
+    "create_table": "ok",
+    "create_view": "ok",
+    "drop_namespace": "ok",
+    "drop_table": "ok",
+    "drop_view": "ok",
+    "list_namespaces": "ok",
+    "list_tables": "ok",
+    "list_views": "ok",
+    "load_namespace_properties": "ok",
+    "load_table": "ok",
+    "load_view": "ok",
+    "update_namespace_properties": "RESTError (HTTP 409)"
+  },
+  "remove_added_table_properties": {
+    "created-at": {
+      "added": true,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "ok"
+    },
+    "created-at set by the client": {
+      "in a commit": "mine",
+      "in a create": "mine"
+    },
+    "write.parquet.compression-codec": {
+      "added": true,
+      "back after a later commit": false,
+      "gone": true,
+      "remove": "ok"
+    }
+  },
+  "server_added_keys": {
+    "config keys": [
+      "client.region",
+      "s3.path-style-access"
+    ],
+    "config names the storage endpoint": true,
+    "create a table after that": "ok",
+    "create answer equals load": true,
+    "effective prefix": "contract",
+    "effective uri is the configured one": true,
+    "effective warehouse": "contract",
+    "format version": 2,
+    "location": "s3://contract/warehouse/added/t",
+    "namespace": {
+      "location": "s3://contract/warehouse/added/",
+      "owner-team": "a"
+    },
+    "namespace after that": {
+      "owner-team": "a"
+    },
+    "namespace keys that change between reads": [],
+    "namespace without properties": {
+      "location": "s3://contract/warehouse/empty/"
+    },
+    "remove namespace location": "ok",
+    "schema equals the request": true,
+    "sensitive config entries": 0,
+    "sort order": "[]",
+    "table keys that change between reads": [],
+    "table keys that change with a commit": [],
+    "table properties": {
+      "<sensitive or endpoint>": 0,
+      "created-at": "<time>",
+      "mine": "1",
+      "write.parquet.compression-codec": "zstd"
+    },
+    "table properties after a commit": {
+      "<sensitive or endpoint>": 0,
+      "created-at": "<time>",
+      "mine": "1",
+      "write.parquet.compression-codec": "zstd"
+    }
+  },
+  "sort_order": {
+    "after the update": [
+      1
+    ],
+    "create": [
+      2
+    ],
+    "update": "ok"
+  },
+  "storage": {
+    "scheme": "s3",
+    "storage requests": []
+  },
+  "views": {
+    "drop a missing view": "NoSuchViewError (HTTP 404)",
+    "drop namespace that holds only the view": "NamespaceNotEmptyError (HTTP 409)",
+    "drop the empty namespace": "ok",
+    "drop the view": "ok",
+    "empty listing": [],
+    "list": [
+      [
+        "views",
+        "v"
+      ]
+    ],
+    "load": "ok",
+    "load the view as a table": "NoSuchTableError (HTTP 404)",
+    "stable uuid": true,
+    "tables list shows the view": false,
+    "view after that": "ok"
+  }
+}

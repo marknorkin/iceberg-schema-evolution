@@ -1,0 +1,52 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {},
+      "method": "POST",
+      "path": "/v1/oauth/tokens",
+      "request": "<omitted>",
+      "response": "<omitted>",
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": "vended-credentials"
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/deleg/tables/t",
+      "request": null,
+      "response": {
+        "error": {
+          "code": 403,
+          "message": "Principal 'root' with activated PrincipalRoles '[service_admin]' and activated grants via '[service_admin, catalog_admin]' is not authorized for op LOAD_TABLE_WITH_READ_DELEGATION",
+          "type": "ForbiddenException"
+        }
+      },
+      "status": 403
+    },
+    {
+      "credential_sent": true,
+      "headers": {},
+      "method": "POST",
+      "path": "/v1/oauth/tokens",
+      "request": "<omitted>",
+      "response": "<omitted>",
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/deleg/tables/t",
+      "request": null,
+      "response": "<table, not shown>",
+      "status": 200
+    }
+  ],
+  "server": "polaris-1.10.0",
+  "shows": "A principal with only metadata rights loads a table: 403 with the default header of PyIceberg, 200 with an empty one."
+}
