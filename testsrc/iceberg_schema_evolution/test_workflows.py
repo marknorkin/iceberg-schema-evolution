@@ -4,7 +4,6 @@ import re
 import tomllib
 from pathlib import Path
 
-import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -279,42 +278,10 @@ def test_only_platform_jobs_build_and_only_the_index_is_signed():
     }
 
 
-def _container_contract_commands(script: str) -> list[str]:
-    """The commands of a script that could start the REST catalog servers."""
-    commands = [c for c in script.replace("\\\n", " ").splitlines() if not c.lstrip().startswith("#")]
-    safe = re.compile(r"""\bnot contract\b|\s-m\s*(e2e|"e2e"|'e2e')(\s|$)""")
-    return [c for c in commands if "task contract" in c or (re.search(r"\bpytest\b", c) and not safe.search(c))]
-
-
-@pytest.mark.parametrize(
-    ("script", "found"),
-    [
-        ("pytest", True),
-        ("uv run pytest -q --no-cov", True),
-        ('pytest -m "not e2e"', True),
-        ('pytest -q -m "not e2e"', True),
-        ('pytest -q \\\n  -m "not e2e"', True),
-        ('pytest -m "e2e or contract"', True),
-        ("python -m pytest -m contract", True),
-        ("uv run task contract", True),
-        ("pytest -m e2e -n0", False),
-        ('pytest -q \\\n  -m "not e2e and not contract"', False),
-        ("uv run task test", False),
-    ],
-)
-def test_a_command_that_starts_the_container_contract_scripts_is_found(script, found):
-    assert bool(_container_contract_commands(script)) == found
-
-
-def test_no_workflow_runs_the_container_contract_scripts():
-    """Without a marker that excludes them, pytest starts every REST catalog server."""
-    scripts = []
-    for path in WORKFLOWS_AND_ACTIONS:
-        document = yaml.safe_load(path.read_text())
-        groups = [document["runs"]] if "runs" in document else document["jobs"].values()
-        scripts += [(path.name, step["run"]) for group in groups for step in group.get("steps", []) if "run" in step]
+def test_the_canary_runs_the_shared_test_task():
+    """The task holds the only marker expression. It keeps the REST catalog servers out of CI."""
     tasks = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["taskipy"]["tasks"]
-    scripts += [(f"task {name}", command) for name, command in tasks.items() if name != "contract"]
-
-    assert any("pytest" in script for _, script in scripts)
-    assert {name: found for name, script in scripts if (found := _container_contract_commands(script))} == {}
+    assert tasks["test"] == "pytest -m 'not e2e and not contract'"
+    canary = yaml.safe_load((REPO / ".github" / "workflows" / "upstream-canary.yaml").read_text())
+    steps = {step.get("name"): step.get("run") for step in canary["jobs"]["newest-deps"]["steps"]}
+    assert steps["Unit and integration tests"] == "uv run --no-sync task test --no-cov"

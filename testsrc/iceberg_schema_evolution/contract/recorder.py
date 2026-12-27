@@ -31,7 +31,8 @@ HOP_BY_HOP = {"connection", "transfer-encoding", "content-length", "host", "keep
 OMITTED = "<omitted>"
 
 _CREDENTIAL_URL = re.compile(r"://[^/\s\"']*@|[?&](X-Amz-(Signature|Credential|Security-Token)|sig|signature)=", re.I)
-# Each JWT starts with this text: it is Base64 for `{"`. A part of a token is hidden too.
+# A cautious guess: each JWT starts with this text (Base64 for `{"`). It finds a cut-off token too, but it also hides
+# ordinary text such as `MickeyJones`. That is acceptable for these test files.
 _JWT_START = "eyJ"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _LOOPBACK_PORT = re.compile(r"(127\.0\.0\.1|localhost):\d+")
@@ -101,11 +102,12 @@ def normalize(text: str) -> str:
     return _MILLIS.sub("0", _LOOPBACK_PORT.sub(r"\1:<port>", text))
 
 
-def _sort_unordered(value: Any) -> Any:
-    """Sort the property keys that PyIceberg takes from a set. Other lists, such as schema fields, keep their order."""
-    if isinstance(value, dict):
-        return {k: sorted(v) if k == "removals" else _sort_unordered(v) for k, v in value.items()}
-    return [_sort_unordered(item) for item in value] if isinstance(value, list) else value
+def _sort_removals(exchange: dict) -> dict:
+    """Sort the removals of a namespace update: PyIceberg takes them from a set. Everything else keeps its order."""
+    request = exchange["request"]
+    if not isinstance(request, dict) or not isinstance(request.get("removals"), list):
+        return exchange
+    return {**exchange, "request": {**request, "removals": sorted(request["removals"])}}
 
 
 def example_of(exchange: dict) -> dict:
@@ -118,7 +120,7 @@ def example_of(exchange: dict) -> dict:
             shown[side] = "<table, not shown>"
         elif isinstance(body, dict) and isinstance(body.get("error"), dict):
             shown[side] = {"error": {k: v for k, v in body["error"].items() if k != "stack"}}
-    return _sort_unordered(shown)
+    return _sort_removals(shown)
 
 
 def _check_fields(exchanges: list[dict], allowed: set[str]) -> None:
@@ -146,7 +148,7 @@ def write_trace(path: Path, exchanges: list[dict], secrets: set[str]) -> None:
             if shown.setdefault(exchange["path"], exchange["response"]) is not exchange["response"]:
                 if shown[exchange["path"]] == exchange["response"]:
                     exchange = {**exchange, "response": "<same as the first answer>"}
-        lines.append(json.dumps(_sort_unordered(exchange), sort_keys=True) + "\n")
+        lines.append(json.dumps(_sort_removals(exchange), sort_keys=True) + "\n")
     text = "".join(lines)
     assert_no_secret(text, secrets)
     path.parent.mkdir(parents=True, exist_ok=True)

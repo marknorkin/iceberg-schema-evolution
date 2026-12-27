@@ -176,6 +176,23 @@ def test_an_example_shows_only_what_it_needs():
     assert second["response"] == "<table, not shown>"
 
 
+def test_only_the_removals_of_a_namespace_update_are_sorted(tmp_path):
+    requests = [
+        {"removals": ["b", "a"], "updates": {"removals": "team"}},
+        {"namespace": ["n"], "properties": {"removals": "team"}},
+        {"removals": "team"},
+        {"updates": [{"action": "remove-properties", "removals": ["b", "a"]}]},
+    ]
+    expected = [{**requests[0], "removals": ["a", "b"]}, *requests[1:]]
+    exchanges = [_exchange(request=r, response={"removals": ["b", "a"]}) for r in requests]
+    write_trace(tmp_path / "trace.jsonl", exchanges, set())
+    written = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text().splitlines()]
+    shown = json.loads(render_example("why", "server", exchanges, set()))["exchanges"]
+    for result in (written, shown):
+        assert [e["request"] for e in result] == expected
+        assert all(e["response"] == {"removals": ["b", "a"]} for e in result)
+
+
 def _assert_clean(text: str) -> None:
     assert_no_secret(text, {"sentinel", "contract-root"})
 
