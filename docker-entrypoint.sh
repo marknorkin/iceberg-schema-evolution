@@ -26,12 +26,12 @@ CLI="iceberg-schema-evolution"
 
 # ---------------------------------------------------------------------------
 # Add a passwd entry for an arbitrary UID, or say why Spark cannot start (README.md, "Container user").
-# Given arguments may not need Spark (--help, bash), so they only get the message.
+# Given arguments may not need Spark (bash), so they only get the message. --help and --version never need it.
 # ---------------------------------------------------------------------------
 if ! whoami >/dev/null 2>&1; then
     if [[ -w /etc/passwd ]]; then
         echo "app-$(id -u):x:$(id -u):$(id -g):arbitrary uid:/tmp:/usr/sbin/nologin" >> /etc/passwd
-    else
+    elif [[ ! "${1:-}" =~ ^(-h|--help|--version)$ ]]; then
         {
             echo "❌ ERROR: UID $(id -u) has no entry in /etc/passwd, and the entrypoint cannot add one. Spark cannot start."
             echo "   • Run the container as UID 1000, the default user of the image."

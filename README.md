@@ -366,7 +366,8 @@ docker buildx build --build-context dist=./dist --build-context jars=./approved-
 
 ### Container user
 
-Use the default user of the image, UID 1000, if you can. The directory for a plan file must then be writable by UID 1000.
+Use the default user of the image, UID 1000, if you can. The directory for a plan file must then be writable by UID 1000,
+or by a group that you add with `--group-add`.
 With `readOnlyRootFilesystem`, use UID 1000 and mount a writable `emptyDir` at `/tmp`.
 
 Spark needs an entry in `/etc/passwd` for the UID of the container. For another UID, the entrypoint adds the entry, but

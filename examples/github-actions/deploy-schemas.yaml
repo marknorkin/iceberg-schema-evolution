@@ -73,11 +73,11 @@ jobs:
 
       - name: Dry run
         # The flags are part of the plan: apply must run with the same ones, so set them here too.
-        # -m 777: the container runs as UID 1000 and must write the plan file into a directory the runner user owns.
-        # Every local user can write to that directory, which matters on a shared self-hosted runner.
+        # --group-add: the container (UID 1000) writes the plan file through the runner's group. On a self-hosted runner,
+        # use a dedicated group that is not group 0: each member of the group can replace the plan file.
         run: |
-          mkdir -m 777 "$RUNNER_TEMP/plan"
-          docker run --rm \
+          mkdir -m 770 "$RUNNER_TEMP/plan"
+          docker run --rm --group-add "$(id -g)" \
             -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
             -v "$RUNNER_TEMP/plan:/plan" \
             -e MODE=dry-run -e PLAN_OUT=/plan/plan.json \
