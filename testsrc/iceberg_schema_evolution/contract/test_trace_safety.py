@@ -123,11 +123,15 @@ def test_a_trace_holds_no_credential(tmp_path):
     "leak",
     ["sentinel-client", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln", "http://user:pw@host/", "http://h/?sig=abc"],
 )
-def test_a_trace_with_a_credential_in_an_ordinary_field_is_not_written(tmp_path, leak):
+def test_traffic_with_a_credential_in_an_ordinary_field_is_not_written(tmp_path, leak):
     file = tmp_path / "trace.jsonl"
     with pytest.raises(AssertionError) as raised:
         write_trace(file, [_exchange(response={"message": leak})], SENTINELS)
     assert not file.exists()
+    assert leak not in str(raised.value)
+
+    with pytest.raises(AssertionError) as raised:
+        render_example("why", "server", [_exchange(response={"message": leak})], SENTINELS)
     assert leak not in str(raised.value)
 
 
