@@ -378,6 +378,29 @@ jobs:
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
 
+      # Writes a plan file as the user of examples/github-actions/deploy-schemas.yaml, then as another UID with group 0.
+      # Another UID without group 0 must fail. The target is an empty SQLite catalog.
+      - name: Dry run per container user (no network)
+        run: |
+          mkdir -m 770 "$RUNNER_TEMP/plan"
+          dry_run() {
+            docker run --rm --network none --group-add "$(id -g)" "$@" \
+              -v "$PWD/src/resources/schemas_yaml:/schemas:ro" -v "$RUNNER_TEMP/plan:/plan" \
+              -e MODE=dry-run -e PLAN_OUT=/plan/plan.json -e NO_COLOR=1 \
+              -e TARGET_CATALOG_NAME=ci -e JDBC_URI=sqlite:////tmp/target.db \
+              -e WAREHOUSE=s3://ci/warehouse -e S3_ENDPOINT=http://127.0.0.1:9 \
+              schema-evolution:ci
+          }
+          dry_run
+          grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
+          rm -f "$RUNNER_TEMP/plan/plan.json"
+          dry_run --user 12345:12345 --group-add 0 --security-opt no-new-privileges
+          grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
+          if dry_run --user 12345:12345 2> error.txt; then echo "expected a failure without group 0"; exit 1; fi
+          grep "UID 12345 has no entry in /etc/passwd" error.txt
+          docker run --rm --network none --user 12345:12345 schema-evolution:ci --version 2> error.txt
+          if grep "no entry in /etc/passwd" error.txt; then echo "unexpected message for --version"; exit 1; fi
+
       - name: Set up Trivy
         id: trivy
         uses: $/.github/actions/setup-trivy

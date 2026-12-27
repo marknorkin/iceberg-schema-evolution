@@ -25,11 +25,21 @@ set -euo pipefail
 CLI="iceberg-schema-evolution"
 
 # ---------------------------------------------------------------------------
-# Arbitrary UID (e.g. OpenShift): the JVM's login fails for a UID with no passwd
-# entry, so add one. Same approach as Apache Spark's Kubernetes entrypoint.
+# Add a passwd entry for an arbitrary UID, or say why Spark cannot start (README.md, "Container user").
+# Given arguments may not need Spark (bash), so they only get the message. --help and --version never need it.
 # ---------------------------------------------------------------------------
-if ! whoami >/dev/null 2>&1 && [[ -w /etc/passwd ]]; then
-    echo "app-$(id -u):x:$(id -u):$(id -g):arbitrary uid:/tmp:/usr/sbin/nologin" >> /etc/passwd
+if ! whoami >/dev/null 2>&1; then
+    if [[ -w /etc/passwd ]]; then
+        echo "app-$(id -u):x:$(id -u):$(id -g):arbitrary uid:/tmp:/usr/sbin/nologin" >> /etc/passwd
+    elif [[ ! "${1:-}" =~ ^(-h|--help|--version)$ ]]; then
+        {
+            echo "❌ ERROR: UID $(id -u) has no entry in /etc/passwd, and the entrypoint cannot add one. Spark cannot start."
+            echo "   • Run the container as UID 1000, the default user of the image."
+            echo "   • If you need another UID, see 'Container user' in README.md. For Docker, the flags are:"
+            echo "     --group-add 0 --security-opt no-new-privileges"
+        } >&2
+        [[ $# -gt 0 ]] || exit 1
+    fi
 fi
 
 # ---------------------------------------------------------------------------
