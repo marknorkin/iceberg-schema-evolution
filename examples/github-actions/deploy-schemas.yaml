@@ -73,11 +73,11 @@ jobs:
 
       - name: Dry run
         # The flags are part of the plan: apply must run with the same ones, so set them here too.
-        # --user: the container writes the plan file into a directory the runner user owns.
-        # --group-add 0: the image has no passwd entry for the runner's UID. Only group 0 can add one, and Spark needs it.
+        # -m 777: the container runs as UID 1000 and must write the plan file into a directory the runner user owns.
+        # Every local user can write to that directory, which matters on a shared self-hosted runner.
         run: |
-          mkdir -p "$RUNNER_TEMP/plan"
-          docker run --rm --user "$(id -u):$(id -g)" --group-add 0 \
+          mkdir -m 777 "$RUNNER_TEMP/plan"
+          docker run --rm \
             -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
             -v "$RUNNER_TEMP/plan:/plan" \
             -e MODE=dry-run -e PLAN_OUT=/plan/plan.json \

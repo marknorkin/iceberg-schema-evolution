@@ -378,13 +378,10 @@ jobs:
           grep -q "Spark line ${SPARK}: supported" version.txt
           ! grep -q WARNING version.txt
 
-      # A dry-run writes a plan file as a UID that the image has no passwd entry for. The SQLite target is empty, so
-      # the run needs neither a database server nor an object store. The first run has the user flags of
-      # examples/github-actions/deploy-schemas.yaml. The second has a fixed UID, because a self-hosted runner's UID can
-      # be in the image. Without group 0 the entrypoint must refuse to start.
-      - name: Dry run as a UID without a passwd entry (no network)
+      # Writes a plan file as the user of examples/github-actions/deploy-schemas.yaml, then as another UID with group 0.
+      # Another UID without group 0 must fail. The target is an empty SQLite catalog.
+      - name: Dry run per container user (no network)
         run: |
-          id
           mkdir -m 777 "$RUNNER_TEMP/plan"
           dry_run() {
             docker run --rm --network none "$@" \
@@ -394,10 +391,10 @@ jobs:
               -e WAREHOUSE=s3://ci/warehouse -e S3_ENDPOINT=http://127.0.0.1:9 \
               schema-evolution:ci
           }
-          dry_run --user "$(id -u):$(id -g)" --group-add 0
+          dry_run
           grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
           rm -f "$RUNNER_TEMP/plan/plan.json"
-          dry_run --user 12345:12345 --group-add 0
+          dry_run --user 12345:12345 --group-add 0 --security-opt no-new-privileges
           grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
           if dry_run --user 12345:12345 2> error.txt; then echo "expected a failure without group 0"; exit 1; fi
           grep "UID 12345 has no entry in /etc/passwd" error.txt
