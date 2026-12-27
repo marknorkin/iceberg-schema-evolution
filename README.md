@@ -364,8 +364,24 @@ docker buildx build --build-context dist=./dist --build-context jars=./approved-
   --build-arg SPARK_LINE=3.5 -t schema-evolution:X.Y.Z-spark3.5 .
 ```
 
-The image runs as UID 1000. Arbitrary UIDs (OpenShift) are supported too. With `readOnlyRootFilesystem`, mount a
-writable `emptyDir` at `/tmp`.
+### Container user
+
+Use the default user of the image, UID 1000, if you can. The directory for a plan file must then be writable by UID 1000,
+or by a group that you add with `--group-add`.
+With `readOnlyRootFilesystem`, use UID 1000 and mount a writable `emptyDir` at `/tmp`.
+
+Spark needs an entry in `/etc/passwd` for the UID of the container. For another UID, the entrypoint adds the entry, but
+only group 0 can write that file.
+
+**Caution:** a process with group 0 can also add a root user to `/etc/passwd` and use `su` to become root in the
+container. Block privilege escalation when you add group 0:
+
+* Docker: `docker run --user "$(id -u):$(id -g)" --group-add 0 --security-opt no-new-privileges ...`
+* Kubernetes: set `supplementalGroups: [0]` for the pod and `allowPrivilegeEscalation: false` for the container.
+* OpenShift: arbitrary UIDs already have group 0 as their primary group. Set `allowPrivilegeEscalation: false`.
+
+To use another UID without group 0, mount a read-only passwd file that has an entry for the UID:
+`-v "$PWD/passwd:/etc/passwd:ro"`.
 
 ## 📁 Project Structure
 

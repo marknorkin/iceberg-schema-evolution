@@ -190,11 +190,8 @@ ENV MODE="dry-run" \
     SCHEMAS_DIR="/schemas" \
     S3_REGION="us-east-1"
 
-# Non-root (UID 1000). Arbitrary UIDs (OpenShift, GID 0) work too: the JVM's login needs a
-# passwd entry, so the entrypoint adds one at startup. This is the same approach as Apache Spark's
-# own Kubernetes entrypoint, and it's why /etc/passwd is group-0 writable. Nothing is written to
-# $HOME. With readOnlyRootFilesystem, mount a writable emptyDir at /tmp; arbitrary UIDs also
-# need /etc/passwd writable, so use UID 1000 in that case.
+# Non-root (UID 1000). /etc/passwd is group-0 writable so that the entrypoint can add an entry for another UID
+# (README.md, "Container user"). Nothing is written to $HOME.
 # No package installer at runtime: the base image's pip (and on python:3.11 its setuptools and wheel) is removed, so
 # its vendored copies of urllib3, msgpack, setuptools and the like don't ship (or show up in scans). Nothing at
 # runtime installs packages; to extend the image, install with uv into /opt/venv (`uv pip install --python
