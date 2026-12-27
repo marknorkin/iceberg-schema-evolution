@@ -16,3 +16,5 @@ junit-report.xml
 *junit-report.xml
 *.coverage
 coverage/
+# Full transcripts of `task contract`
+contract-traces/

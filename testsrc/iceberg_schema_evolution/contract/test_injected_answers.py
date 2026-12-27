@@ -11,7 +11,7 @@ import time
 import pytest
 
 from .recorder import Reply, error
-from .support import NO_AUTH, add_columns, needs_pyiceberg_0_12, outcome, schema
+from .support import NO_AUTH, add_columns, changed_keys, needs_pyiceberg_0_12, outcome, schema, steps
 
 pytestmark = needs_pyiceberg_0_12
 
@@ -416,16 +416,19 @@ def test_oauth2_logs_in_again_before_the_token_expires(recorder):
         assert len(recorder.calls("POST", "/token")) == extra
 
 
-def test_oauth2_renews_a_cached_token(recorder):
-    """A token of 61 seconds is reused for one second, and then renewed."""
+def test_oauth2_renews_a_cached_token(recorder, monkeypatch):
+    """A token of one hour is reused for 59 minutes, and then renewed. The test moves the clock."""
+    clock, ahead = time.monotonic, [0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + ahead[0])
     recorder.inject("GET", "/tables", Reply(200, {"identifiers": []}))
-    _logins(recorder, 61)
+    _logins(recorder, 3600)
     client = catalog(recorder, **_credential_settings(recorder, "oauth2"))
     client.list_tables("db")
     recorder.exchanges.clear()
+    ahead[0] = 3000
     client.list_tables("db")
     assert not recorder.calls("POST", "/token")
-    time.sleep(1.1)
+    ahead[0] = 3541
     client.list_tables("db")
     assert len(recorder.calls("POST", "/token")) == 1
 
@@ -444,3 +447,19 @@ def test_a_rejected_oauth2_login_has_its_status_on_the_exception(recorder):
     assert raised.value.__cause__ is None
     assert raised.value.response.status_code == 401
     assert f"{recorder.uri}/token" in str(raised.value)
+
+
+def test_changed_keys_sees_every_kind_of_change():
+    assert changed_keys({"same": "1", "gone": "1", "other": "1"}, {"same": "1", "new": "1", "other": "2"}) == [
+        "gone",
+        "new",
+        "other",
+    ]
+
+
+def test_steps_stop_after_a_failure():
+    assert steps(first=lambda: None, second=lambda: {}["x"], third=lambda: None) == {
+        "first": "ok",
+        "second": "KeyError",
+        "third": "not attempted",
+    }

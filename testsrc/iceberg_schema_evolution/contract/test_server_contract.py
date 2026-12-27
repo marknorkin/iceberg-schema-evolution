@@ -6,6 +6,7 @@ state what happens, not what should happen. `CONTRACT_RECORD=1` replaces the res
 """
 
 import logging
+import re
 import time
 
 import pytest
@@ -14,9 +15,11 @@ from .recorder import is_sensitive_key
 from .servers import FIXTURE, IMAGES, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, oauth2, running
 from .support import (
     add_columns,
+    changed_keys,
     needs_pyiceberg_0_12,
     outcome,
     schema,
+    steps,
     view_version,
 )
 
@@ -121,11 +124,12 @@ def test_server_added_keys(server, observe):
     time.sleep(2)
     second = catalog.load_namespace_properties("added")
     again = catalog.load_table("added.t")
+    reads = dict(loaded.properties), dict(again.properties)  # before the commit replaces the metadata of `again`
     add_columns(again)
     after = catalog.load_table("added.t")
     seen = {
         "namespace": first,
-        "namespace keys that change between reads": sorted(k for k in second if second[k] != first.get(k)),
+        "namespace keys that change between reads": changed_keys(first, second),
         "namespace without properties": catalog.load_namespace_properties("empty"),
         "remove namespace location": outcome(lambda: catalog.update_namespace_properties("added", {"location"})),
         "namespace after that": catalog.load_namespace_properties("added"),
@@ -133,9 +137,8 @@ def test_server_added_keys(server, observe):
         "table properties": shown(loaded.properties),
         "create answer equals load": created.properties == loaded.properties,
         "table properties after a commit": shown(after.properties),
-        "table keys that change between reads": sorted(
-            k for k in again.properties if again.properties[k] != loaded.properties.get(k)
-        ),
+        "table keys that change between reads": changed_keys(*reads),
+        "table keys that change with a commit": changed_keys(reads[1], dict(after.properties)),
         "format version": loaded.metadata.format_version,
         "location": loaded.location(),
         "schema equals the request": loaded.schema().as_struct() == schema().as_struct(),
@@ -240,15 +243,18 @@ def test_namespace_property_updates(server, observe):
     for n, (label, (removals, changes)) in enumerate(updates.items()):
         namespace = f"props{n}"
         catalog.create_namespace(namespace, {"owner": "team", "second": "2"})
-        steps = [outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes))]
-        steps.append(catalog.load_namespace_properties(namespace))
+        start = len(server.proxy.exchanges)
+        results = [outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes))]
+        results.append(catalog.load_namespace_properties(namespace))
         # The same request again: does a second run repair the namespace?
-        steps.append(outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes)))
-        steps.append(catalog.load_namespace_properties(namespace))
+        results.append(outcome(lambda: catalog.update_namespace_properties(namespace, removals, changes)))
+        results.append(catalog.load_namespace_properties(namespace))
         # What a new diff would send after that: the sets are done, so only the removals are left.
         left = removals & set(catalog.load_namespace_properties(namespace))
-        steps.append(outcome(lambda: catalog.update_namespace_properties(namespace, left)) if left else "nothing left")
-        steps.append(catalog.load_namespace_properties(namespace))
+        results.append(
+            outcome(lambda: catalog.update_namespace_properties(namespace, left)) if left else "nothing left"
+        )
+        results.append(catalog.load_namespace_properties(namespace))
         names = (
             "result",
             "properties",
@@ -257,7 +263,16 @@ def test_namespace_property_updates(server, observe):
             "only the removals",
             "properties at the end",
         )
-        seen[label] = dict(zip(names, steps, strict=True))
+        seen[label] = dict(zip(names, results, strict=True))
+        if label == "set and remove in one request":
+            observe.example(
+                "polaris-1.10.0",
+                "polaris-partial-update-with-409",
+                "Polaris answers 409, but the next read shows that it applied the set. The same request fails again. "
+                "A request with only the removal works.",
+                server.proxy.exchanges[start:],
+            )
+    seen["three runs with a location without a slash"] = _three_runs(server, catalog, observe)
     # The same request without PyIceberg.
     catalog.create_namespace("props_raw", {"owner": "team"})
     status, _ = server.raw("POST", "namespaces/props_raw/properties", {"removals": ["owner"], "updates": {"new": "1"}})
@@ -266,6 +281,35 @@ def test_namespace_property_updates(server, observe):
         "properties": catalog.load_namespace_properties("props_raw"),
     }
     observe(seen)
+
+
+def _three_runs(server, catalog, observe) -> dict:
+    """What a tool does that sends each new diff in one request."""
+    location = "s3://contract/warehouse/runs"
+    catalog.create_namespace("runs", {"location": location, "team": "a"})
+    declared = {"location": location, "new": "1"}
+    start = len(server.proxy.exchanges)
+    seen = {}
+    for run in ("run 1", "run 2", "run 3"):
+        stored = catalog.load_namespace_properties("runs")
+        sets = {k: v for k, v in declared.items() if stored.get(k) != v}
+        removals = stored.keys() - declared.keys()
+        result = "no difference"
+        if sets or removals:
+            result = outcome(lambda: catalog.update_namespace_properties("runs", removals, sets))
+        seen[run] = {"set": sorted(sets), "remove": sorted(removals), "result": result}
+    observe.example(
+        "polaris-1.10.0",
+        "polaris-location-never-converges",
+        "The declared location has no slash at the end. Polaris stores it with one, so each new diff sets it again "
+        "next to the removal, and each request gets 409.",
+        server.proxy.exchanges[start:],
+    )
+    stored = catalog.load_namespace_properties("runs")
+    if removals := stored.keys() - declared.keys():
+        seen["the removal in its own request"] = outcome(lambda: catalog.update_namespace_properties("runs", removals))
+    seen["at the end"] = catalog.load_namespace_properties("runs")
+    return seen
 
 
 @full_servers
@@ -308,6 +352,7 @@ def test_delegation_header(server, observe):
         "none": "none",
         "empty": "",
     }
+    loads = []
     logins = {"metadata rights only": {}}
     if server.engine[0]:
         logins["data rights"] = {"auth": oauth2(f"{server.proxy.uri}/v1/oauth/tokens", *server.engine)}
@@ -315,15 +360,28 @@ def test_delegation_header(server, observe):
         for label, form in forms.items():
             client = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form})
             tables = []
+            start = len(server.proxy.exchanges)
             result = outcome(lambda: tables.append(client.load_table("deleg.t")))
+            if rights == "metadata rights only" and label in ("not set", "empty"):
+                loads += server.proxy.exchanges[start:]
             seen[f"{rights}: {label}"] = {
                 "header sent": server.proxy.exchanges[-1]["headers"].get("X-Iceberg-Access-Delegation"),
                 "load": result,
-                "create": outcome(lambda: client.create_table("deleg.t2", schema())),
-                "commit": outcome(lambda: add_columns(client.load_table("deleg.t2"))),
+                "write": steps(
+                    create=lambda: client.create_table("deleg.t2", schema()),
+                    load=lambda: tables.append(client.load_table("deleg.t2")),
+                    commit=lambda: add_columns(tables[-1]),
+                ),
                 "sensitive config entries": sum(map(is_sensitive_key, tables[0].config)) if tables else None,
             }
             outcome(lambda: catalog.drop_table("deleg.t2"))
+    observe.example(
+        "polaris-1.10.0",
+        "polaris-default-delegation-denied",
+        "A principal with only metadata rights loads a table: 403 with the default header of PyIceberg, 200 with an "
+        "empty one.",
+        loads,
+    )
     observe(seen)
 
 
@@ -396,12 +454,12 @@ def test_listings_and_names(server, observe):
         ("tables", lambda: catalog.list_tables("page0"), "/tables\\?"),
         ("views", lambda: catalog.list_views("page0"), "/views\\?"),
     ):
-        server.proxy.exchanges.clear()
+        start = len(server.proxy.exchanges)
         listed = call()
-        answers = [e["response"] for e in server.proxy.calls("GET", path)]
+        answers = [e["response"] for e in server.proxy.exchanges[start:] if re.search(path, e["path"])]
         largest = max(len(a.get("identifiers", a.get("namespaces", []))) for a in answers)
         seen[f"{kind}, page size 1"] = {
-            "listed": len(listed),
+            "returned": sorted(listed),  # a missing or repeated name shows here
             "more than one page": len(answers) > 1,
             "server respects the size": largest == 1,
         }
@@ -417,19 +475,27 @@ def test_listings_and_names(server, observe):
     client = server.catalog()
     for label, namespace in names.items():
         identifier = (*namespace, f"t {label}" if label == "space" else namespace[-1])
-        steps = {
+        results = {
             "create namespace": outcome(lambda: client.create_namespace(namespace)),
             "create table": outcome(lambda: client.create_table(identifier, schema())),
             "load table": outcome(lambda: client.load_table(identifier)),
             "listing": _listing(client, namespace),
         }
         if label == "nested":
-            steps["top level listing shows it"] = namespace in client.list_namespaces()
-            steps["parent listing shows it"] = namespace in client.list_namespaces("page1")
-            steps["drop parent"] = outcome(lambda: client.drop_namespace("page1"))
-        steps["drop table"] = outcome(lambda: client.drop_table(identifier))
-        steps["drop namespace"] = outcome(lambda: client.drop_namespace(namespace))
-        seen[f"name with {label}"] = steps
+            results["top level listing shows it"] = namespace in client.list_namespaces()
+            results["parent listing shows it"] = namespace in client.list_namespaces("page1")
+            start = len(server.proxy.exchanges)
+            results["drop parent"] = outcome(lambda: client.drop_namespace("page1"))
+            results["load table after that"] = outcome(lambda: client.load_table(identifier))
+            observe.example(
+                "fixture-1.10.1",
+                "fixture-drops-parent-of-a-namespace",
+                "The fixture drops a namespace that still holds a nested namespace with a table. The table stays.",
+                server.proxy.exchanges[start:],
+            )
+        results["drop table"] = outcome(lambda: client.drop_table(identifier))
+        results["drop namespace"] = outcome(lambda: client.drop_namespace(namespace))
+        seen[f"name with {label}"] = results
     observe(seen)
 
 
@@ -532,18 +598,22 @@ def test_auth_modes(server, observe):
         seen = {}
         for name, settings in modes.items():
             issuer.exchanges.clear()
-            seen[name] = {
-                "load and commit": outcome(lambda: _write(server.catalog(**settings), name)),
-                "separate issuer used": bool(issuer.exchanges),
-            }
+            seen[name] = {**_write(server, settings, name), "separate issuer used": bool(issuer.exchanges)}
     server.secrets.add("sentinel-wrong")
     observe(seen)
 
 
-def _write(catalog, name) -> None:
+def _write(server, settings, name) -> dict[str, str]:
+    """Each step on its own: a role can be able to create a table and not to load it."""
     namespace = "auth" + "".join(c for c in name if c.isalnum())
-    catalog.create_namespace(namespace)
-    add_columns(catalog.create_table(f"{namespace}.t", schema()))
+    made = []
+    return steps(
+        connect=lambda: made.append(server.catalog(**settings)),
+        create_namespace=lambda: made[0].create_namespace(namespace),
+        create_table=lambda: made[0].create_table(f"{namespace}.t", schema()),
+        load=lambda: made.append(made[0].load_table(f"{namespace}.t")),
+        commit=lambda: add_columns(made[1]),
+    )
 
 
 @pytest.mark.parametrize("server", _params(i for i in IMAGES if i.kind == "polaris"), indirect=True)
@@ -590,7 +660,15 @@ def test_long_pause(server, observe):
     time.sleep(SHORT_TOKEN_SECONDS + 2)
     seen = {}
     for name, client in clients.items():
+        start = len(server.proxy.exchanges)
         before = len(server.proxy.calls("POST", "/namespaces$"))
         result = outcome(lambda: client.create_namespace(f"after {name}"))
         seen[name] = {"write": result, "sent": len(server.proxy.calls("POST", "/namespaces$")) - before}
+        if name == "legacy credential":
+            observe.example(
+                "polaris-1.10.0-short-tokens",
+                "pyiceberg-repeats-a-write-after-401",
+                "The token expired. PyIceberg sends the create, gets 401, logs in and sends the create again.",
+                server.proxy.exchanges[start:],
+            )
     observe(seen)

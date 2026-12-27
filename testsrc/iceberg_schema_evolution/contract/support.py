@@ -52,3 +52,17 @@ def add_columns(table) -> None:
     with table.update_schema() as update:
         update.add_column("total", LongType())
         update.add_column(("address", "street"), StringType())
+
+
+def changed_keys(first: dict, second: dict) -> list[str]:
+    """The keys that were added, removed or changed between two reads."""
+    return sorted(k for k in first.keys() | second.keys() if first.get(k) != second.get(k))
+
+
+def steps(**calls) -> dict[str, str]:
+    """The outcome of each call, in order. After a failure, the later calls are 'not attempted'."""
+    seen: dict[str, str] = {}
+    for name, call in calls.items():
+        failed = any(result != "ok" for result in seen.values())
+        seen[name.replace("_", " ")] = "not attempted" if failed else outcome(call)
+    return seen

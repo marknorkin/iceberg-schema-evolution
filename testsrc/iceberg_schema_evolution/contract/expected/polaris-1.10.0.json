@@ -19,43 +19,83 @@
   },
   "auth_modes": {
     "credential, no issuer set": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": false
     },
     "credential, same-host issuer": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": false
     },
     "credential, separate issuer": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": true
     },
     "credential, wrong secret": {
-      "load and commit": "OAuthError (HTTP 401)",
+      "commit": "not attempted",
+      "connect": "OAuthError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
       "separate issuer used": false
     },
     "none": {
-      "load and commit": "UnauthorizedError (HTTP 401)",
+      "commit": "not attempted",
+      "connect": "UnauthorizedError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
       "separate issuer used": false
     },
     "oauth2, same-host issuer": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": false
     },
     "oauth2, separate issuer": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": true
     },
     "oauth2, wrong secret": {
-      "load and commit": "HTTPError (HTTP 401)",
+      "commit": "not attempted",
+      "connect": "HTTPError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
       "separate issuer used": false
     },
     "static token": {
-      "load and commit": "ok",
+      "commit": "ok",
+      "connect": "ok",
+      "create namespace": "ok",
+      "create table": "ok",
+      "load": "ok",
       "separate issuer used": false
     },
     "static token, not valid": {
-      "load and commit": "UnauthorizedError (HTTP 401)",
+      "commit": "not attempted",
+      "connect": "UnauthorizedError (HTTP 401)",
+      "create namespace": "not attempted",
+      "create table": "not attempted",
+      "load": "not attempted",
       "separate issuer used": false
     }
   },
@@ -84,88 +124,124 @@
   },
   "delegation_header": {
     "data rights: empty": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "data rights: none": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "none",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "data rights: not set": {
-      "commit": "BadRequestError (HTTP 400)",
-      "create": "BadRequestError (HTTP 400)",
       "header sent": "vended-credentials",
       "load": "BadRequestError (HTTP 400)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
     },
     "data rights: signing": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "BadRequestError (HTTP 400)",
       "header sent": "remote-signing",
       "load": "BadRequestError (HTTP 400)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
     },
     "data rights: vending": {
-      "commit": "BadRequestError (HTTP 400)",
-      "create": "BadRequestError (HTTP 400)",
       "header sent": "vended-credentials",
       "load": "BadRequestError (HTTP 400)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
     },
     "data rights: vending and signing": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "BadRequestError (HTTP 400)",
       "header sent": "vended-credentials,remote-signing",
       "load": "BadRequestError (HTTP 400)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "BadRequestError (HTTP 400)",
+        "load": "not attempted"
+      }
     },
     "metadata rights only: empty": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: none": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "none",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: not set": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "ForbiddenError (HTTP 403)",
       "header sent": "vended-credentials",
       "load": "ForbiddenError (HTTP 403)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
     },
     "metadata rights only: signing": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "ForbiddenError (HTTP 403)",
       "header sent": "remote-signing",
       "load": "ForbiddenError (HTTP 403)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
     },
     "metadata rights only: vending": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "ForbiddenError (HTTP 403)",
       "header sent": "vended-credentials",
       "load": "ForbiddenError (HTTP 403)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
     },
     "metadata rights only: vending and signing": {
-      "commit": "NoSuchTableError (HTTP 404)",
-      "create": "ForbiddenError (HTTP 403)",
       "header sent": "vended-credentials,remote-signing",
       "load": "ForbiddenError (HTTP 403)",
-      "sensitive config entries": null
+      "sensitive config entries": null,
+      "write": {
+        "commit": "not attempted",
+        "create": "ForbiddenError (HTTP 403)",
+        "load": "not attempted"
+      }
     }
   },
   "denied": {
@@ -253,6 +329,7 @@
         ]
       ],
       "load table": "ok",
+      "load table after that": "ok",
       "parent listing shows it": true,
       "top level listing shows it": false
     },
@@ -317,18 +394,54 @@
       "load table": "ok"
     },
     "namespaces, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0"
+        ],
+        [
+          "page1"
+        ],
+        [
+          "page2"
+        ]
+      ],
       "server respects the size": true
     },
     "tables, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "t0"
+        ],
+        [
+          "page0",
+          "t1"
+        ],
+        [
+          "page0",
+          "t2"
+        ]
+      ],
       "server respects the size": true
     },
     "views, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "v0"
+        ],
+        [
+          "page0",
+          "v1"
+        ],
+        [
+          "page0",
+          "v2"
+        ]
+      ],
       "server respects the size": true
     }
   },
@@ -456,6 +569,41 @@
         "second": "2"
       },
       "result": "RESTError (HTTP 409)"
+    },
+    "three runs with a location without a slash": {
+      "at the end": {
+        "location": "s3://contract/warehouse/runs/",
+        "new": "1"
+      },
+      "run 1": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location",
+          "new"
+        ]
+      },
+      "run 2": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location"
+        ]
+      },
+      "run 3": {
+        "remove": [
+          "team"
+        ],
+        "result": "RESTError (HTTP 409)",
+        "set": [
+          "location"
+        ]
+      },
+      "the removal in its own request": "ok"
     }
   },
   "operations": {
@@ -523,6 +671,7 @@
     "sensitive config entries": 0,
     "sort order": "[]",
     "table keys that change between reads": [],
+    "table keys that change with a commit": [],
     "table properties": {
       "<sensitive or endpoint>": 0,
       "created-at": "<time>",

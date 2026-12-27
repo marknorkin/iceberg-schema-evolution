@@ -42,46 +42,64 @@
   },
   "delegation_header": {
     "metadata rights only: empty": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: none": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "none",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: not set": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "vended-credentials",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: signing": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "remote-signing",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: vending": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "vended-credentials",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     },
     "metadata rights only: vending and signing": {
-      "commit": "ok",
-      "create": "ok",
       "header sent": "vended-credentials,remote-signing",
       "load": "ok",
-      "sensitive config entries": 0
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "ok",
+        "create": "ok",
+        "load": "ok"
+      }
     }
   },
   "failures": {
@@ -157,6 +175,7 @@
         ]
       ],
       "load table": "ok",
+      "load table after that": "ok",
       "parent listing shows it": true,
       "top level listing shows it": false
     },
@@ -216,18 +235,54 @@
       "load table": "ok"
     },
     "namespaces, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0"
+        ],
+        [
+          "page1"
+        ],
+        [
+          "page2"
+        ]
+      ],
       "server respects the size": true
     },
     "tables, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "t0"
+        ],
+        [
+          "page0",
+          "t1"
+        ],
+        [
+          "page0",
+          "t2"
+        ]
+      ],
       "server respects the size": true
     },
     "views, page size 1": {
-      "listed": 3,
       "more than one page": true,
+      "returned": [
+        [
+          "page0",
+          "v0"
+        ],
+        [
+          "page0",
+          "v1"
+        ],
+        [
+          "page0",
+          "v2"
+        ]
+      ],
       "server respects the size": true
     }
   },
@@ -352,6 +407,31 @@
         "second": "2"
       },
       "result": "ok"
+    },
+    "three runs with a location without a slash": {
+      "at the end": {
+        "location": "s3://contract/warehouse/runs",
+        "new": "1"
+      },
+      "run 1": {
+        "remove": [
+          "team"
+        ],
+        "result": "ok",
+        "set": [
+          "new"
+        ]
+      },
+      "run 2": {
+        "remove": [],
+        "result": "no difference",
+        "set": []
+      },
+      "run 3": {
+        "remove": [],
+        "result": "no difference",
+        "set": []
+      }
     }
   },
   "operations": {
@@ -417,6 +497,7 @@
     "sensitive config entries": 0,
     "sort order": "[]",
     "table keys that change between reads": [],
+    "table keys that change with a commit": [],
     "table properties": {
       "<sensitive or endpoint>": 0,
       "mine": "1",

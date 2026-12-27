@@ -1,0 +1,28 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": false,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "DELETE",
+      "path": "/v1/namespaces/page1",
+      "request": null,
+      "response": null,
+      "status": 200
+    },
+    {
+      "credential_sent": false,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/namespaces/page1%1Fchild/tables/child",
+      "request": null,
+      "response": "<table, not shown>",
+      "status": 200
+    }
+  ],
+  "server": "fixture-1.10.1",
+  "shows": "The fixture drops a namespace that still holds a nested namespace with a table. The table stays."
+}

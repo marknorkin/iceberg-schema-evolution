@@ -1,0 +1,138 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/runs",
+      "request": null,
+      "response": {
+        "namespace": [
+          "runs"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/runs/",
+          "team": "a"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/runs/properties",
+      "request": {
+        "removals": [
+          "team"
+        ],
+        "updates": {
+          "location": "s3://contract/warehouse/runs",
+          "new": "1"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 409,
+          "message": "Concurrent modification of namespace: runs",
+          "type": "CommitConflictException"
+        }
+      },
+      "status": 409
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/runs",
+      "request": null,
+      "response": {
+        "namespace": [
+          "runs"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/runs/",
+          "new": "1",
+          "team": "a"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/runs/properties",
+      "request": {
+        "removals": [
+          "team"
+        ],
+        "updates": {
+          "location": "s3://contract/warehouse/runs"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 409,
+          "message": "Concurrent modification of namespace: runs",
+          "type": "CommitConflictException"
+        }
+      },
+      "status": 409
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/contract/namespaces/runs",
+      "request": null,
+      "response": {
+        "namespace": [
+          "runs"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/runs/",
+          "new": "1",
+          "team": "a"
+        }
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/contract/namespaces/runs/properties",
+      "request": {
+        "removals": [
+          "team"
+        ],
+        "updates": {
+          "location": "s3://contract/warehouse/runs"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 409,
+          "message": "Concurrent modification of namespace: runs",
+          "type": "CommitConflictException"
+        }
+      },
+      "status": 409
+    }
+  ],
+  "server": "polaris-1.10.0",
+  "shows": "The declared location has no slash at the end. Polaris stores it with one, so each new diff sets it again next to the removal, and each request gets 409."
+}

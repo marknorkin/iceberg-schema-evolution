@@ -275,3 +275,9 @@ def test_only_platform_jobs_build_and_only_the_index_is_signed():
         "push-to-registry": True,
         "create-storage-record": False,
     }
+
+
+def test_no_workflow_runs_the_container_contract_scripts():
+    """`pytest -m "not e2e"` alone would start every REST catalog server."""
+    markers = [m for w in WORKFLOWS for m in re.findall(r"""pytest -m ["']([^"']+)["']""", w.read_text())]
+    assert markers and set(markers) == {"not e2e and not contract"}

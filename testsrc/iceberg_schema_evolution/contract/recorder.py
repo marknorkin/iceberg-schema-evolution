@@ -24,6 +24,9 @@ SENSITIVE_WORDS = {"password", "passwd", "secret", "token", "credential", "crede
 SENSITIVE_PAIRS = {("api", "key"), ("access", "key"), ("private", "key")}
 # The only request headers that a trace shows.
 SHOWN_REQUEST_HEADERS = ("X-Iceberg-Access-Delegation", "Polaris-Realm")
+# Exactly these fields may reach a file. A new field needs a rule here and a check in test_trace_safety.py.
+TRACE_FIELDS = {"method", "path", "credential_sent", "headers", "request", "status", "response", "source"}
+EXAMPLE_FIELDS = TRACE_FIELDS - {"source"}
 HOP_BY_HOP = {"connection", "transfer-encoding", "content-length", "host", "keep-alive", "accept-encoding"}
 OMITTED = "<omitted>"
 
@@ -36,7 +39,13 @@ _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z?")
 
 
 def is_sensitive_key(key: str) -> bool:
-    """True for a key whose value must not be published. Each word between '.', '-', '_' or camelCase humps counts."""
+    """
+    True for a key whose value must not be published.
+
+    The words between '.', '-' and '_' count, as for a catalog property. Traces also need a rule for HTTP fields such
+    as `clientSecret` and `pageToken`, so here the parts of a camelCase word count too. That extra rule is only for
+    traces: do not copy it into a check of catalog properties.
+    """
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", key)
     for text in (key, spaced):
         words = [word.lower() for word in re.split(r"[.\-_]", text)]
@@ -91,8 +100,43 @@ def normalize(text: str) -> str:
     return _MILLIS.sub("0", _LOOPBACK_PORT.sub(r"\1:<port>", text))
 
 
+def _sort_unordered(value: Any) -> Any:
+    """Sort the property keys that PyIceberg takes from a set. Other lists, such as schema fields, keep their order."""
+    if isinstance(value, dict):
+        return {k: sorted(v) if k == "removals" else _sort_unordered(v) for k, v in value.items()}
+    return [_sort_unordered(item) for item in value] if isinstance(value, list) else value
+
+
+def example_of(exchange: dict) -> dict:
+    """The part of an exchange that shows a behaviour: no table metadata, no server stack trace, no realm."""
+    shown = {k: exchange[k] for k in EXAMPLE_FIELDS}
+    shown["headers"] = {k: v for k, v in exchange["headers"].items() if k == "X-Iceberg-Access-Delegation"}
+    for side in ("request", "response"):
+        body = shown[side]
+        if isinstance(body, dict) and ("metadata" in body or "schema" in body):
+            shown[side] = "<table, not shown>"
+        elif isinstance(body, dict) and isinstance(body.get("error"), dict):
+            shown[side] = {"error": {k: v for k, v in body["error"].items() if k != "stack"}}
+    return _sort_unordered(shown)
+
+
+def _check_fields(exchanges: list[dict], allowed: set[str]) -> None:
+    for exchange in exchanges:
+        if set(exchange) != allowed or not set(exchange["headers"]) <= set(SHOWN_REQUEST_HEADERS):
+            raise AssertionError("an exchange holds a field or a header that a trace may not show")
+
+
+def render_example(shows: str, server: str, exchanges: list[dict], secrets: set[str]) -> str:
+    chosen = [example_of(e) for e in exchanges if "/v1/config" not in e["path"]]
+    _check_fields(chosen, EXAMPLE_FIELDS)
+    text = json.dumps({"shows": shows, "server": server, "exchanges": chosen}, indent=2, sort_keys=True) + "\n"
+    assert_no_secret(text, secrets)
+    return normalize(text)
+
+
 def write_trace(path: Path, exchanges: list[dict], secrets: set[str]) -> None:
     """Write one sanitized exchange per line. Refuses to write if a known credential is still in the text."""
+    _check_fields(exchanges, TRACE_FIELDS)
     shown: dict[str, Any] = {}
     lines = []
     for exchange in exchanges:
@@ -101,7 +145,7 @@ def write_trace(path: Path, exchanges: list[dict], secrets: set[str]) -> None:
             if shown.setdefault(exchange["path"], exchange["response"]) is not exchange["response"]:
                 if shown[exchange["path"]] == exchange["response"]:
                     exchange = {**exchange, "response": "<same as the first answer>"}
-        lines.append(json.dumps(exchange, sort_keys=True) + "\n")
+        lines.append(json.dumps(_sort_unordered(exchange), sort_keys=True) + "\n")
     text = "".join(lines)
     assert_no_secret(text, secrets)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,6 +167,7 @@ class Reply:
     close: bool = False
     forward: bool = False
     length: int | None = None  # the Content-Length of an answer to HEAD
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 def error(status: int, kind: str = "InjectedException") -> Reply:
@@ -230,6 +275,8 @@ def _handler_for(recorder: Recorder) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 self.send_response(reply.status)
+                for name, value in reply.headers.items():
+                    self.send_header(name, value)
                 if raw:
                     self.send_header("Content-Type", "application/json")
                 if reply.status != 204:

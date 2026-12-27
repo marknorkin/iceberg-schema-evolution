@@ -22,27 +22,36 @@ The fixture has no published tag for Iceberg 1.11 or 1.12. [`servers.py`](../../
 
 ## How the evidence is made
 
-- **Real server:** the container scripts in [`test_server_contract.py`](../../testsrc/iceberg_schema_evolution/contract/test_server_contract.py). The results are in [`expected/`](../../testsrc/iceberg_schema_evolution/contract/expected/), one file for each server. The sanitized HTTP traffic is in [`traces/`](traces/), one file for each script.
+- **Real server:** the container scripts in [`test_server_contract.py`](../../testsrc/iceberg_schema_evolution/contract/test_server_contract.py). The results are in [`expected/`](../../testsrc/iceberg_schema_evolution/contract/expected/), one file for each server. [`examples/`](examples/) shows the HTTP requests and answers behind a few findings.
 - **Injected:** a local proxy gives an answer that a real server does not give on demand, such as 429. The scripts are in [`test_injected_answers.py`](../../testsrc/iceberg_schema_evolution/contract/test_injected_answers.py). They show what PyIceberg does. They do not show that a server gives this answer.
 
 A script passes when the behaviour is the same as recorded. A recorded failure is therefore a passing script.
 
-Run the container scripts with `uv run task contract`. They need Docker. CI does not run them, so CI does not detect a change in a server. On Rancher Desktop, set `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`. CI runs the injected scripts and the trace checks in `uv run task test`.
+Run the container scripts with `uv run task contract`. They need Docker. CI does not run them, so CI does not detect a change in a server. On Rancher Desktop, set `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`. CI runs the injected scripts and the checks of the published files in `uv run task test`.
 
-To record again, run `CONTRACT_RECORD=1 uv run task contract`. Then review the difference in Git.
+Each run compares the servers with the results and the examples. It also writes the full HTTP transcripts to `contract-traces/`, which Git ignores.
 
-**What the traces leave out:** the `Authorization`, `Cookie` and `Set-Cookie` headers, the bodies of token requests and responses, and each sensitive property. All credentials are synthetic. [`test_trace_safety.py`](../../testsrc/iceberg_schema_evolution/contract/test_trace_safety.py) checks these rules, also on the published traces and results.
+### Refresh and retire
+
+- **Refresh** the results and the examples when you add a server version, change a script, or raise the PyIceberg version. Run `CONTRACT_RECORD=1 uv run task contract`. Then review the difference in Git and update this page.
+- **Add an example** only if it explains a design decision. It shows only the fields that the behaviour needs. Do not commit full transcripts.
+- **Remove a server** from `servers.py`, with its results and examples, when the tool will not support that version. Keep the oldest fixture that the `add-schema` check needs.
+- **Replace a script with a product test** when the REST backend handles the behaviour. The product test shows what the tool does with the answer. Then remove the example if it no longer explains an open decision.
+
+**What the examples and transcripts leave out:** the `Authorization`, `Cookie` and `Set-Cookie` headers, the bodies of token requests and responses, and each sensitive property. All credentials are synthetic. [`test_trace_safety.py`](../../testsrc/iceberg_schema_evolution/contract/test_trace_safety.py) checks these rules, also on the published examples and results.
 
 ## Findings that need a decision
 
 1. **Polaris changes a namespace partly and then answers 409.** One request sets a property and removes another one. Polaris 1.9.1 and 1.10.0 apply the set, skip the removal and answer 409 "Concurrent modification". No other client was active. The same request without PyIceberg gives the same result. So a 409 for a namespace update does not mean that nothing changed.
    - The same happens if the request removes a key that does not exist.
    - The same request again gives 409 again, and the key to remove stays. A repeated request never converges.
-   - A request that only sets keys, or only removes keys, works. After the 409, a request with only the removal repairs the namespace. A new diff gives this request, because the set is already done.
-   - The metadata store is not the cause. A manual check with Polaris 1.10.0 on Postgres 17 gave the same results for the first request and the repeated request. No script in this repository covers Postgres.
-2. **The default delegation header needs data rights on Polaris.** PyIceberg sends `X-Iceberg-Access-Delegation: vended-credentials` when the header is not set. Polaris then refuses to load or create a table (403) for a principal that has only metadata rights. An empty header value works.
+   - A request that only sets keys, or only removes keys, works. After the 409, a request with only the removal repairs the namespace. A new diff gives this request if Polaris stored each set value as declared.
+   - **One case never converges.** The namespace declares a `location` without a `/` at the end, and a property must go. Polaris stores the `location` with a `/`, so each new diff sets it again next to the removal. Three runs gave 409 three times. The removal in its own request works.
+   - The in-memory store and Postgres 17 both gave the 409, for the first request and for the repeated request. The check with Postgres was manual, with Polaris 1.10.0. No script in this repository covers it.
+   - Examples: [`polaris-partial-update-with-409.json`](examples/polaris-partial-update-with-409.json) and [`polaris-location-never-converges.json`](examples/polaris-location-never-converges.json).
+2. **The default delegation header needs data rights on Polaris.** PyIceberg sends `X-Iceberg-Access-Delegation: vended-credentials` when the header is not set. Polaris then refuses to load or create a table (403) for a principal that has only metadata rights. An empty header value works. Example: [`polaris-default-delegation-denied.json`](examples/polaris-default-delegation-denied.json).
 3. **With `noop`, a token of one table stays on the session.** If a table's `config` holds a `token`, PyIceberg sends it with a commit, and then with every later request, also for other objects. The other modes (`token`, `credential` and `oauth2`) always send the credential of the catalog. They never send the token of the table, also not for a commit on that table. (Injected.)
-4. **PyIceberg repeats a write after 401 or 419.** It repeats each call once, also creates, commits and drops. It repeats no call for another status. (Injected; real server for 401.)
+4. **PyIceberg repeats a write after 401 or 419.** It repeats each call once, also creates, commits and drops. It repeats no call for another status. (Injected; real server for 401.) Example: [`pyiceberg-repeats-a-write-after-401.json`](examples/pyiceberg-repeats-a-write-after-401.json).
 5. **PyIceberg sets no timeout.** A server that never answers blocks the caller. (Injected.)
 
 No script saw a storage request that was not expected.
@@ -56,14 +65,14 @@ No script saw a storage request that was not expected.
 | Authentication modes that work | `none` on the fixture. On Polaris: `token`, `credential` and `oauth2`, the last two with an issuer on the same host and on a separate address. No mode is disabled. See the limits in item 2 below. |
 | Exception and status of each failure | See [Exceptions](#exceptions). |
 | View listing, and a namespace drop with a view | Both servers list views. Both refuse to drop a namespace that holds a view (409), and the view stays. |
-| Oldest fixture that accepts `add-schema` without `last-column-id` | 1.8.1, the oldest published tag. The floor is 1.8.1 or older. |
+| Oldest fixture that accepts `add-schema` without `last-column-id` | 1.8.1 is the oldest verified fixture version. It is also the oldest published tag. |
 
 ## Checklist
 
 | # | Item | Result | Evidence |
 |---|---|---|---|
-| 1 | Every operation through the public `RestCatalog` class | Works on both servers, with one exception: finding 1. No script uses a private PyIceberg name. A test checks this. | `operations`, `test_the_scripts_use_only_the_public_pyiceberg_api` |
-| 2 | OAuth flows, issuers, token refresh, rejected credential | Both flows work with both issuers. After a pause longer than the life of the token, `oauth2` and `credential` continue. A static `token` fails with `UnauthorizedError`. If the server rejects a token before it expires, `credential` logs in again, but `oauth2` repeats the call with the same token and fails (injected). `oauth2` renews a token 60 seconds before it expires (injected). A wrong secret raises `OAuthError` for `credential` and `requests.HTTPError` for `oauth2`. **Limits:** the pause uses tokens that live 4 seconds, so `oauth2` logs in before every call. Only the injected script shows the renewal of a cached token. The separate issuer is the token endpoint of the same Polaris at another port. No external identity provider was tested. | `auth_modes`, `long_pause`, `test_a_token_that_the_server_rejects_once`, `test_oauth2_renews_a_cached_token` |
+| 1 | Every operation through the public `RestCatalog` class | Works on both servers, with one exception: finding 1. No script uses a private name of the PyIceberg catalog, table, transaction or file classes. A test checks this. | `operations`, `test_the_scripts_use_only_the_public_pyiceberg_api` |
+| 2 | OAuth flows, issuers, token refresh, rejected credential | Both flows work with both issuers: connect, create, load and commit each succeed. After a pause longer than the life of the token, `oauth2` and `credential` continue. A static `token` fails with `UnauthorizedError`. If the server rejects a token before it expires, `credential` logs in again, but `oauth2` repeats the call with the same token and fails (injected). `oauth2` renews a token 60 seconds before it expires (injected). A wrong secret raises `OAuthError` for `credential` and `requests.HTTPError` for `oauth2`. **Limits:** the pause uses tokens that live 4 seconds, so `oauth2` logs in before every call. Only the injected script shows the renewal of a cached token. The separate issuer is the token endpoint of the same Polaris at another port. No external identity provider was tested. | `auth_modes`, `long_pause`, `test_a_token_that_the_server_rejects_once`, `test_oauth2_renews_a_cached_token` |
 | 3 | Effective URI, `prefix` and `warehouse` | Readable from `catalog.uri` and `catalog.properties`. Polaris sets the `prefix`. A changed URI and `warehouse` are injected. | `server_added_keys`, `test_the_effective_settings_are_public` |
 | 4 | Storage requests | None, with S3 on real servers and with S3, GCS and Azure locations (injected). Both kinds of evidence cover: create a table, load it, commit a schema, a partition spec and a property, and drop a table. The injected script also creates a table with a declared location. A control read proves that the listener sees the storage client. The exception is the cleanup in item 13. | `storage`, `test_catalog_operations_send_no_storage_request` |
 | 5 | Forms of the delegation header | The fixture accepts all forms. Polaris accepts an empty value and `none`. The value `none` is not in the REST specification. Other forms give 403 without data rights. With data rights they give 400 here, because the test Polaris has no token service (STS) for storage. So this record does not show a successful delegation. | `delegation_header` |
@@ -71,7 +80,7 @@ No script saw a storage request that was not expected.
 | 7 | Format version 3 | PyIceberg can load, create, change and drop a v3 table, because the server writes the metadata. An upgrade from v2 to v3 raises `ValueError` before a request. | `format_version_3` |
 | 8 | Namespace properties | Absent, null and empty properties load as an empty dictionary (injected). A 406 for an update raises `RESTError` (injected). An update without changes succeeds. | `test_namespace_properties`, `failures` |
 | 9 | Missing or denied endpoints | A call for an endpoint that the server does not list raises `NotImplementedError` without a request. `list_views` returns an empty list instead (injected). Polaris answers 403 for each denied operation: `ForbiddenError`. The catalog object itself can be created without any right. | `denied`, `test_missing_endpoints` |
-| 10 | Pages and names | Both servers split a listing into pages, and PyIceberg reads all pages. See [Names](#names). | `listings_and_names` |
+| 10 | Pages and names | Both servers split a listing into pages. PyIceberg reads all pages and returns each name once. See [Names](#names). | `listings_and_names` |
 | 11 | Sort order | Create and update both work through the public API. | `sort_order` |
 | 12 | Keys that servers add | See [Keys that servers add](#keys-that-servers-add). | `server_added_keys`, `declared_location`, `remove_added_table_properties` |
 | 13 | Cleanup with `write.metadata.delete-after-commit.enabled` | After a commit, PyIceberg sends a `HEAD` for each old metadata file. The file was gone (404), so no `DELETE` followed. If the storage denies the request, PyIceberg logs a warning and the commit succeeds. For Azure without the `adlfs` package, it gives a Python `UserWarning` instead (injected). | `metadata_cleanup`, `test_metadata_cleanup_on_azure_without_its_package` |
@@ -111,7 +120,7 @@ A create and an update give the same results.
 | `%` in a name | Works | As for `/` | Works |
 | Nested namespace | Works. **A drop of the parent succeeds while the child still holds a table.** | Works. Refuses a drop of the parent (409). | Works. Refuses a drop of the parent (409). |
 
-A listing of the top level does not show nested namespaces. A listing of the parent shows them.
+A listing of the top level does not show nested namespaces. A listing of the parent shows them. After the fixture drops the parent, the table in the child still loads. Example: [`fixture-drops-parent-of-a-namespace.json`](examples/fixture-drops-parent-of-a-namespace.json).
 
 ## Exceptions
 
