@@ -24,9 +24,9 @@ from iceberg_schema_evolution.main import (
     main,
     run_schema_evolution_pipeline,
 )
-from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import REFUSED_TABLE_PROPERTIES, IcebergIdentifier, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan import plan_file
-from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
+from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 from iceberg_schema_evolution.plan.plan_file import PlanFileError, StalePlanError
 
@@ -457,6 +457,108 @@ def test_main_refuses_a_reserved_database_before_spark(pipeline_args, monkeypatc
     target.assert_not_called()
 
 
+def _advice(prop: str) -> str:
+    return {
+        "py-io-impl": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml).",
+        "s3.retry-strategy-impl": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml).",
+        "write.py-location-provider.impl": "Set it on the table with another tool.",
+        "s3.endpoint": "Use --s3-endpoint.",
+        "s3.proxy-uri": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml), or route the traffic at the "
+        "network level.",
+    }[prop]
+
+
+@pytest.mark.parametrize("ddl_format", ["sql", "yaml"])
+@pytest.mark.parametrize("change_case", [str.lower, str.title])
+@pytest.mark.parametrize("prop", REFUSED_TABLE_PROPERTIES)
+def test_main_refuses_an_unsafe_table_property_before_spark(
+    pipeline_args, monkeypatch, tmp_path, ddl_format, change_case, prop
+):
+    # given: a class that PyIceberg could import; its module leaves a file behind when it is imported
+    (tmp_path / "planted_module.py").write_text(
+        "import pathlib\npathlib.Path(__file__).with_name('imported').touch()\nclass Planted: ...\n"
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+    key = change_case(prop)
+    files = {
+        "sql": (
+            "CREATE DATABASE db",
+            f"CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('{key}'='planted_module.Planted', 'team'='x')",
+        ),
+        "yaml": (
+            "{kind: Database, database_name: db}",
+            "{kind: Table, database_name: db, table_name: t, format: iceberg, columns: [{name: id, type: int}], "
+            f"properties: {{{key}: planted_module.Planted, team: x}}}}",
+        ),
+    }
+    for name, content in zip(("a", "b"), files[ddl_format], strict=True):
+        (Path(pipeline_args.schemas_dir) / f"{name}.{ddl_format}").write_text(content)
+    pipeline_args.ddl_format = ddl_format
+
+    # when
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    # then
+    assert code == 1
+    error = " ".join(text.split())
+    assert f"Table db.t: properties ['{key}'] are not allowed in the schema files" in error
+    assert f"'{key}': {_advice(prop)}" in error
+    spark.assert_not_called()
+    target.assert_not_called()
+    assert not (tmp_path / "imported").exists()
+
+
+@pytest.mark.parametrize("unrelated_update", [False, True])
+def test_pipeline_keeps_unsafe_properties_of_the_target_table(
+    pipeline_args,
+    console,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+    unrelated_update,
+):
+    """
+    Scenario: Another tool set the properties that the schema files cannot set. The schema file does not have them.
+    Result: The dry-run shows no change. An apply with an unrelated update keeps their values.
+    """
+    # given
+    unsafe = {
+        "py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO",
+        "write.py-location-provider.impl": "pyiceberg.table.locations.SimpleLocationProvider",
+        "s3.retry-strategy-impl": "pyarrow.fs.AwsDefaultS3RetryStrategy",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.proxy-uri": "http://localhost:3128",
+    }
+    assert unsafe.keys() == REFUSED_TABLE_PROPERTIES.keys()
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _write_sql_table(schemas_dir, unique_db_name, "'team'='new'" if unrelated_update else "'team'='old'")
+    pipeline_args.ddl_format = "sql"
+    pipeline_args.mode = "apply" if unrelated_update else "dry-run"
+    isolated_target_catalog.create_namespace(unique_db_name, properties={"comment": "sales"})
+    isolated_target_catalog.create_table(
+        f"{unique_db_name}.orders",
+        schema=Schema(NestedField(1, "id", LongType())),
+        properties={"team": "old", **unsafe},
+    )
+
+    # when
+    _run_pipeline(pipeline_args, console, isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+    # then
+    text = console.export_text()
+    assert not [prop for prop in unsafe if prop in text]
+    assert ("already in sync" in text) is not unrelated_update
+    assert isolated_target_catalog.load_table(f"{unique_db_name}.orders").properties == {
+        "team": "new" if unrelated_update else "old",
+        **unsafe,
+    }
+
+
 def test_main_refuses_a_table_in_a_nested_reserved_namespace_before_spark(pipeline_args, monkeypatch):
     # given: 'db' is declared, so the loader finds a database for both tables
     schemas_dir = Path(pipeline_args.schemas_dir)
@@ -575,6 +677,22 @@ def _plan(action, object_type, db="db", table=None):
     )
 
 
+def test_report_changes_prints_the_objects_of_a_dropped_namespace_literally():
+    out = Console(record=True, width=200, file=io.StringIO())
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE)
+    plan.namespace_tables = [NamespaceTable(("db", IDENT_WITH_MARKUP), "uuid")]
+    plan.errors = [f"db.{IDENT_WITH_MARKUP}: cannot be read"]
+
+    for allow_drops in (False, True):
+        _report_changes(out, [plan], allow_drops)
+
+    text = out.export_text()
+    assert text.count(f"- table db.{IDENT_SHOWN}\n") == 2
+    assert f"⚠️  db.{IDENT_SHOWN}: cannot be read\n" in text
+    assert f"✗ db.{IDENT_SHOWN}: cannot be read (apply fails)\n" in text
+    assert "\x1b" not in text
+
+
 def test_execute_plans_prints_the_applied_name_literally():
     out = Console(record=True, width=200, file=io.StringIO())
     catalog = MagicMock()
@@ -591,10 +709,11 @@ def test_execute_plans_prints_the_applied_name_literally():
 def test_recursive_namespace_drop_prints_the_database_name_literally():
     out = Console(record=True, width=200, file=io.StringIO())
     catalog = MagicMock()
-    catalog.list_tables.return_value = [("x", "t1")]
     plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE, db=IDENT_WITH_MARKUP)
+    plan.namespace_tables = [NamespaceTable((IDENT_WITH_MARKUP, "t1"), "uuid")]
 
-    _execute_plans(out, catalog, [plan], allow_drops=True)
+    with patch("iceberg_schema_evolution.main.namespace_drop.check_tables_are_unchanged"):
+        _execute_plans(out, catalog, [plan], allow_drops=True)
 
     text = out.export_text()
     assert f"Recursively dropping 1 tables in {IDENT_SHOWN}..." in text
@@ -892,15 +1011,22 @@ def test_execute_plans_reports_applied_failed_and_pending_on_a_mid_run_failure()
     assert "Not attempted (1): DROP old\n" in text
 
 
-def test_a_failed_database_drop_says_its_tables_may_be_gone():
+def test_a_failed_database_drop_names_its_dropped_tables():
     out = Console(record=True, width=300, file=io.StringIO())
     catalog = MagicMock()
     catalog.drop_namespace.side_effect = RuntimeError("boom")
 
-    with pytest.raises(RuntimeError):
-        _execute_plans(out, catalog, [_plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE)], allow_drops=True)
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.NAMESPACE)
+    plan.namespace_tables = [NamespaceTable(("db", IDENT_WITH_MARKUP), "uuid"), NamespaceTable(("db", "t2"), "uuid")]
 
-    assert "Failed: DROP db (tables inside it may already be dropped)" in out.export_text()
+    with (
+        patch("iceberg_schema_evolution.main.namespace_drop.check_tables_are_unchanged"),
+        pytest.raises(RuntimeError),
+    ):
+        _execute_plans(out, catalog, [plan], allow_drops=True)
+
+    text = out.export_text()
+    assert f"Failed: DROP db (tables dropped before that: db.{IDENT_SHOWN}, db.t2)" in text
 
 
 def _main_drops_namespace(pipeline_args, monkeypatch, catalogs, db: str, tables: list[str], fault: dict):
@@ -923,14 +1049,16 @@ def _main_drops_namespace(pipeline_args, monkeypatch, catalogs, db: str, tables:
     return code, text, drop_namespace.call_count
 
 
-def _assert_namespace_drop_stopped(target, db: str, text: str, drop_namespace_calls: int) -> None:
+def _assert_namespace_drop_stopped(target, db: str, text: str, drop_namespace_calls: int, started=True) -> None:
     assert drop_namespace_calls == 0
     assert target.load_namespace_properties(db)["owner_team"] == "data-ops"
     assert "DONE" not in text
     assert "Completed Successfully" not in text
-    assert "Applied (0): -" in text
+    assert ("Applied (0): -" if started else "Error: ") in text
+    assert ("Applying" in text) == started
 
 
+@pytest.mark.parametrize("listings_before", [0, 1], ids=["while_planning", "before_the_first_write"])
 @pytest.mark.parametrize("tables", [[], ["t1"]], ids=["empty", "one_table"])
 def test_a_failed_listing_keeps_the_namespace(
     pipeline_args,
@@ -940,13 +1068,14 @@ def test_a_failed_listing_keeps_the_namespace(
     unique_db_name,
     isolated_spark_session,
     tables,
+    listings_before,
 ):
     target = isolated_target_catalog
     # The error of a namespace that another job deleted: it is a failure too, not a drop that is already complete.
-    # Only the first listing fails: `drop_namespace` makes its own, which then finds an empty namespace.
-    listing = MagicMock(
-        side_effect=[NoSuchNamespaceError("listing failed"), *[[(unique_db_name, t) for t in tables]] * 5]
-    )
+    # Only one listing fails: `drop_namespace` makes its own, which then finds an empty namespace.
+    listed = [(unique_db_name, t) for t in tables]
+    failure = NoSuchNamespaceError("listing failed")
+    listing = MagicMock(side_effect=[*[listed] * listings_before, failure, *[listed] * 5])
 
     code, text, calls = _main_drops_namespace(
         pipeline_args,
@@ -958,9 +1087,8 @@ def test_a_failed_listing_keeps_the_namespace(
     )
 
     assert code == 1
-    assert "Error: listing failed" in text
-    assert f"Failed: DROP {unique_db_name} (tables inside it may already be dropped)" in text
-    _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
+    assert f"{unique_db_name}: its tables cannot be listed (NoSuchNamespaceError: listing failed)" in text
+    _assert_namespace_drop_stopped(target, unique_db_name, text, calls, started=False)
     assert target.list_tables(unique_db_name) == [(unique_db_name, t) for t in tables]
 
 
@@ -1004,7 +1132,8 @@ def test_a_failed_child_drop_keeps_the_namespace(
 
     assert code == 1
     assert "Error: child drop failed" in text
-    assert f"Failed: DROP {unique_db_name} (tables inside it may already be dropped)" in text
+    dropped = ", ".join(f"{unique_db_name}.{table}" for table in ["t1", "t2", "t3"][: failing_call - 1]) or "-"
+    assert f"Failed: DROP {unique_db_name} (tables dropped before that: {dropped})" in text
     _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
     assert len(attempts) == failing_call  # the tables after the failure are not attempted
     assert len(target.list_tables(unique_db_name)) == tables_left
@@ -1030,7 +1159,7 @@ def test_sigterm_during_a_child_drop_keeps_the_namespace(
     )
 
     assert code == 143
-    assert f"Interrupted: DROP {unique_db_name}" in text
+    assert f"Interrupted: DROP {unique_db_name} (its commit may or may not have completed; tables dropped" in text
     assert "Terminated by SIGTERM." in text
     _assert_namespace_drop_stopped(target, unique_db_name, text, calls)
 

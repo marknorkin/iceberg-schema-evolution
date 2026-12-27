@@ -2,8 +2,10 @@ import logging
 import signal
 import sys
 import traceback
+from collections.abc import Sequence
 from pathlib import Path
 
+from pyiceberg.exceptions import NoSuchNamespaceError
 from rich.console import Console
 
 from iceberg_schema_evolution import termination
@@ -23,7 +25,7 @@ from iceberg_schema_evolution.display import as_markup_text, visible
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
 from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
-from iceberg_schema_evolution.plan import plan_file
+from iceberg_schema_evolution.plan import namespace_drop, plan_file
 from iceberg_schema_evolution.plan.apply import db_apply, table_apply
 
 # Ensure you have the diff_print module created as shown below
@@ -132,7 +134,9 @@ def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
         )
         console.print(f"   Generated {len(plans)} execution plans.\n")
 
-        _report_changes(console, plans)
+        _report_changes(console, plans, allow_drops)
+        if allow_drops and (plan_out or args.mode == "apply"):
+            namespace_drop.check_drops_are_possible(plans)
 
         if context is not None:
             document = plan_file.build_plan_document(context, plans)
@@ -167,7 +171,7 @@ def _init_target_catalog(args):
     raise ValueError(f"Unsupported target catalog type {args.target_catalog_type}")
 
 
-def _report_changes(console: Console, plans: list[EvolutionPlan]):
+def _report_changes(console: Console, plans: list[EvolutionPlan], allow_drops: bool = False):
     console.rule("[bold]Detected Changes[/bold]")
     changes_found = False
     for plan in plans:
@@ -176,11 +180,25 @@ def _report_changes(console: Console, plans: list[EvolutionPlan]):
         changes_found = True
         if plan.action == PlanAction.DROP:
             console.print(f"[bold red]DROP DETECTED[/bold red]: {as_markup_text(plan.identifier.fully_qualified_name)}")
+            if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
+                _report_namespace_tables(console, plan, allow_drops)
         else:
             print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
 
     if not changes_found:
         console.print("[dim]No changes detected.[/dim]")
+
+
+def _report_namespace_tables(console: Console, plan: EvolutionPlan, allow_drops: bool) -> None:
+    for table in plan.namespace_tables:
+        console.print(f"  [red]- table {as_markup_text(table.name)}[/red]")
+    for error in plan.errors:
+        if allow_drops:
+            console.print(f"  [bold red]✗ {as_markup_text(error)} (apply fails)[/bold red]")
+        else:
+            console.print(f"  [yellow]⚠️  {as_markup_text(error)}[/yellow]")
+    if not plan.namespace_tables and not plan.errors:
+        console.print("  [dim]no tables are visible[/dim]")
 
 
 def _report_dry_run_summary(console: Console, plans: list[EvolutionPlan]):
@@ -203,6 +221,9 @@ def _execute_plans(
         console.print("[bold green]Nothing to apply.[/bold green]")
         return
 
+    if allow_drops:
+        namespace_drop.check_tables_are_unchanged(catalog, pending_plans)
+
     # The JDBC catalog has no transaction across tables: each change below commits on its own. If one fails, the
     # earlier ones stay applied; the report says which, and a re-run converges.
     done: list[EvolutionPlan] = []
@@ -210,6 +231,7 @@ def _execute_plans(
         ident_str = as_markup_text(plan.identifier.fully_qualified_name)
         action_str = f"{plan.action.value}"
         console.print(f"Applying [bold]{action_str}[/bold] on [cyan]{ident_str}[/cyan]...", end=" ")
+        dropped_tables: list[str] = []  # of this namespace, for the report
 
         try:
             if plan.action == PlanAction.CREATE:
@@ -217,7 +239,7 @@ def _execute_plans(
             elif plan.action == PlanAction.UPDATE:
                 _handle_update(catalog, plan, allow_drops, allow_format_upgrade)
             elif plan.action == PlanAction.DROP:
-                _handle_drop(catalog, plan, allow_drops, console)
+                _handle_drop(catalog, plan, allow_drops, console, dropped_tables)
 
             # Formatting: If not skipped, print DONE
             if not (plan.action == PlanAction.DROP and not allow_drops):
@@ -229,7 +251,7 @@ def _execute_plans(
             # job, is exactly when the report matters. It is re-raised unchanged.
             interrupted = not isinstance(e, Exception)
             console.print("[bold red]INTERRUPTED[/bold red]" if interrupted else "[bold red]FAILED[/bold red]")
-            _report_partial_apply(console, done, plan, pending_plans[index + 1 :], interrupted)
+            _report_partial_apply(console, done, plan, pending_plans[index + 1 :], interrupted, dropped_tables)
             raise
 
 
@@ -239,18 +261,24 @@ def _report_partial_apply(
     failed: EvolutionPlan,
     pending: list[EvolutionPlan],
     interrupted: bool = False,
+    dropped_tables: Sequence[str] = (),
 ) -> None:
     def names(plans: list[EvolutionPlan]) -> str:
         return ", ".join(f"{p.action.value} {as_markup_text(p.identifier.fully_qualified_name)}" for p in plans)
 
     console.print("\n[bold red]Apply stopped part way.[/bold red] The catalog has no transaction across tables:")
     console.print(f"  Applied ({len(done)}): {names(done) or '-'}")
+    is_namespace_drop = (
+        failed.action == PlanAction.DROP and failed.identifier.type == IcebergSupportedObjectType.NAMESPACE
+    )
+    dropped = f"tables dropped before that: {', '.join(as_markup_text(t) for t in dropped_tables) or '-'}"
     if interrupted:
         # The signal may have arrived after the catalog accepted the commit, before the call returned.
-        console.print(f"  Interrupted: {names([failed])} (its commit may or may not have completed)")
+        detail = "its commit may or may not have completed" + (f"; {dropped}" if is_namespace_drop else "")
+        console.print(f"  Interrupted: {names([failed])} ({detail})")
     else:
-        if failed.action == PlanAction.DROP and failed.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-            detail = "tables inside it may already be dropped"
+        if is_namespace_drop:
+            detail = dropped
         else:
             detail = "a single commit: none of it was applied"
         console.print(f"  Failed: {names([failed])} ({detail})")
@@ -285,7 +313,8 @@ def _handle_update(catalog, plan: EvolutionPlan, allow_drops: bool, allow_format
         table_apply.apply_diff_to_table(table, plan.table_diff, allow_drops, allow_format_upgrade)
 
 
-def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Console):
+def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Console, dropped_tables: list[str]):
+    """Adds each table that it drops from a namespace to dropped_tables, also if a later step fails."""
     if not allow_drops:
         console.print("[yellow]SKIPPED (Safety)[/yellow]", end="")
         return
@@ -293,13 +322,20 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
     if plan.identifier.type == IcebergSupportedObjectType.TABLE:
         catalog.drop_table(plan.identifier.fully_qualified_name)
     elif plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-        # PyIceberg refuses to drop a namespace that is not empty, so the tables inside go first. An error from the
-        # listing or from a table drop must stop here: `drop_namespace` would delete the namespace's properties.
-        tables = catalog.list_tables(plan.identifier.db)
+        # PyIceberg refuses to drop a namespace that is not empty, so the planned tables go first. An error from a
+        # table drop must stop here: `drop_namespace` would delete the namespace's properties. If another job added a
+        # table, `drop_namespace` fails and that table stays.
+        tables = plan.namespace_tables
         if tables:
             db_name = as_markup_text(plan.identifier.db)
             console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
-            for tbl in tables:
-                catalog.drop_table(tbl)
+            for table in tables:
+                catalog.drop_table(table.identifier)
+                dropped_tables.append(table.name)
 
-        catalog.drop_namespace(plan.identifier.db)
+        try:
+            catalog.drop_namespace(plan.identifier.db)
+        except NoSuchNamespaceError:
+            # A JDBC catalog stops listing a namespace without properties when its last table is dropped.
+            if not tables:
+                raise

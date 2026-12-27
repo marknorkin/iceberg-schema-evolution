@@ -19,6 +19,18 @@ class PlanAction(Enum):
     NO_OP = "NO_OP"  # Resource exists in both; no changes detected
 
 
+@dataclass(frozen=True)
+class NamespaceTable:
+    """A table inside a namespace to drop. The UUID shows that a table with the same name is still the same table."""
+
+    identifier: tuple[str, ...]
+    uuid: str
+
+    @property
+    def name(self) -> str:
+        return ".".join(self.identifier)
+
+
 @dataclass
 class EvolutionPlan:
     """
@@ -38,6 +50,9 @@ class EvolutionPlan:
     # Only one of these will be populated if action == UPDATE
     table_diff: TableDiff | None = None
     database_diff: DatabaseDiff | None = None
+
+    # The tables inside the namespace, sorted by name (DROP of a namespace only). Apply drops these and no others.
+    namespace_tables: list[NamespaceTable] = field(default_factory=list)
 
     # Validation
     # Capture any errors preventing this plan from being executed

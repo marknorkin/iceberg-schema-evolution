@@ -551,6 +551,39 @@ def test_plan_file_is_refused_once_the_target_changed(
 
 
 @pytest.mark.e2e
+def test_plan_file_binds_the_tables_of_a_dropped_namespace(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    """A table that another job adds after the review is not dropped with its namespace."""
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    schema = Schema(NestedField(1, "id", IntegerType()))
+    catalog_client.create_namespace(unique_db_name, properties={"team": "data"})
+    catalog_client.create_table(f"{unique_db_name}.orders", schema=schema)
+    plan = tmp_path / "plan.json"
+    dry_run = build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", allow_drops=True)
+    dry_run = ["--plan-out", str(plan)] + dry_run
+    apply = ["--plan", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure, allow_drops=True)
+
+    assert run_main_safe(dry_run) == 0
+    assert f"- table {unique_db_name}.orders" in capsys.readouterr().out
+    catalog_client.create_table(f"{unique_db_name}.late", schema=schema)
+
+    assert run_main_safe(apply) == 1
+    assert "Saved plan is stale" in capsys.readouterr().out
+    assert sorted(catalog_client.list_tables(unique_db_name)) == [(unique_db_name, "late"), (unique_db_name, "orders")]
+    assert catalog_client.load_namespace_properties(unique_db_name)["team"] == "data"
+
+    # A new review shows both tables, and its plan drops them. Without properties, the last table drop already removes
+    # the namespace from the catalog.
+    catalog_client.update_namespace_properties(unique_db_name, removals={"team"})
+    assert run_main_safe(dry_run) == 0
+    assert f"- table {unique_db_name}.late" in capsys.readouterr().out
+    assert run_main_safe(apply) == 0
+    assert (unique_db_name,) not in catalog_client.list_namespaces()
+
+
+@pytest.mark.e2e
 def test_struct_column_table_evolves_and_stays_in_sync(
     e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
 ):

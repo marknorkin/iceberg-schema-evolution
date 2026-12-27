@@ -5,8 +5,8 @@
 # job waits behind a GitHub Environment approval gate and applies exactly that plan (--plan):
 # if the target, the schema files or the flags changed since the dry-run, apply changes nothing
 # and fails ("Saved plan is stale"); run the workflow again to get a fresh plan to review.
-# Exception: with --allow-drops, apply also drops a table that was added to a dropped namespace after
-# the review ("Known limit" in docs/security.md of the iceberg-schema-evolution repository).
+# The plan does not record every change: see "Known limits" in docs/security.md of the
+# iceberg-schema-evolution repository before you use --allow-drops.
 # The plan file holds no secrets, and apply only compares it with the plan it recomputes, so
 # a tampered artifact can only make apply refuse. Reviewers can match the plan digest in the
 # dry-run's job summary with the one the apply job prints.

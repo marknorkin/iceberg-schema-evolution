@@ -289,7 +289,7 @@ def test_another_tool_version_is_refused(tmp_path):
         plan_file.read_plan_file(str(path), "1.2.4")
 
 
-@pytest.mark.parametrize("version", [1, 3, 0, "2", True, None, 2.0])
+@pytest.mark.parametrize("version", [1, 2, 4, 0, "3", True, None, 3.0])
 def test_another_format_version_is_refused(tmp_path, version):
     path = _write(tmp_path, plan_file.build_plan_document(_context(), _plans()))
     _rewrite(path, lambda d: d.update(format_version=version), redigest=True)
