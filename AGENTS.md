@@ -35,6 +35,7 @@ uv run ruff check .                  # lint (CI runs this; rules E,F,I,UP; line 
 uv run ruff format .                 # format (pre-commit runs ruff --fix + ruff format)
 uv run task test                     # unit + integration, excludes e2e; runs with -n2 (xdist)
 uv run task e2e                      # e2e only, serial (-n0), needs Docker
+uv run task contract                 # REST catalog servers in containers, needs Docker; not in CI
 uv run pytest testsrc/iceberg_schema_evolution/plan/diff/test_table_diff.py::test_name -n0 --no-cov
 ```
 
@@ -75,6 +76,8 @@ Every name and value printed to the console (plan, error line, traceback) is dat
 ## Tests
 
 `testsrc/` mirrors `src/`. Integration tests (such as `plan/test_integration_plan.py`) use real SQLite-backed source and target catalogs plus a Spark session, built from the helpers in `conftest.py`. `test_e2e_cli.py` runs the full CLI against Postgres + MinIO containers. Sample schemas live in `src/resources/schemas_sql/` and `src/resources/schemas_yaml/`.
+
+`contract/` records how REST catalogs behave with PyIceberg 0.12 (no product code; results: `docs/catalogs/compatibility-record.md`). `test_server_contract.py` (marker `contract`, images pinned by digest in `servers.py`) compares each server with `expected/<server>.json`; a recorded failure is a passing script. `CONTRACT_RECORD=1` rewrites the results and `docs/catalogs/traces/`: review the diff and update the record. `test_injected_answers.py` and `test_trace_safety.py` need no container and run in `task test`. Traces hold only synthetic credentials and go through `recorder.py`, which removes auth and cookie headers, token bodies and sensitive properties. Public PyIceberg API only (a test checks this).
 
 ## Release & deployment
 
