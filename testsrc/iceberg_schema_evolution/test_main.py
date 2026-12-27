@@ -24,7 +24,7 @@ from iceberg_schema_evolution.main import (
     main,
     run_schema_evolution_pipeline,
 )
-from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import REFUSED_TABLE_PROPERTIES, IcebergIdentifier, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan import plan_file
 from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
@@ -455,6 +455,108 @@ def test_main_refuses_a_reserved_database_before_spark(pipeline_args, monkeypatc
     assert "are reserved for this tool" in text
     spark.assert_not_called()
     target.assert_not_called()
+
+
+def _advice(prop: str) -> str:
+    return {
+        "py-io-impl": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml).",
+        "s3.retry-strategy-impl": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml).",
+        "write.py-location-provider.impl": "Set it on the table with another tool.",
+        "s3.endpoint": "Use --s3-endpoint.",
+        "s3.proxy-uri": "Set it in the PyIceberg catalog configuration (.pyiceberg.yaml), or route the traffic at the "
+        "network level.",
+    }[prop]
+
+
+@pytest.mark.parametrize("ddl_format", ["sql", "yaml"])
+@pytest.mark.parametrize("change_case", [str.lower, str.title])
+@pytest.mark.parametrize("prop", REFUSED_TABLE_PROPERTIES)
+def test_main_refuses_an_unsafe_table_property_before_spark(
+    pipeline_args, monkeypatch, tmp_path, ddl_format, change_case, prop
+):
+    # given: a class that PyIceberg could import; its module leaves a file behind when it is imported
+    (tmp_path / "planted_module.py").write_text(
+        "import pathlib\npathlib.Path(__file__).with_name('imported').touch()\nclass Planted: ...\n"
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+    key = change_case(prop)
+    files = {
+        "sql": (
+            "CREATE DATABASE db",
+            f"CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('{key}'='planted_module.Planted', 'team'='x')",
+        ),
+        "yaml": (
+            "{kind: Database, database_name: db}",
+            "{kind: Table, database_name: db, table_name: t, format: iceberg, columns: [{name: id, type: int}], "
+            f"properties: {{{key}: planted_module.Planted, team: x}}}}",
+        ),
+    }
+    for name, content in zip(("a", "b"), files[ddl_format], strict=True):
+        (Path(pipeline_args.schemas_dir) / f"{name}.{ddl_format}").write_text(content)
+    pipeline_args.ddl_format = ddl_format
+
+    # when
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    # then
+    assert code == 1
+    error = " ".join(text.split())
+    assert f"Table db.t: properties ['{key}'] are not allowed in the schema files" in error
+    assert f"'{key}': {_advice(prop)}" in error
+    spark.assert_not_called()
+    target.assert_not_called()
+    assert not (tmp_path / "imported").exists()
+
+
+@pytest.mark.parametrize("unrelated_update", [False, True])
+def test_pipeline_keeps_unsafe_properties_of_the_target_table(
+    pipeline_args,
+    console,
+    isolated_source_catalog,
+    isolated_target_catalog,
+    unique_db_name,
+    isolated_spark_session,
+    unrelated_update,
+):
+    """
+    Scenario: Another tool set the properties that the schema files cannot set. The schema file does not have them.
+    Result: The dry-run shows no change. An apply with an unrelated update keeps their values.
+    """
+    # given
+    unsafe = {
+        "py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO",
+        "write.py-location-provider.impl": "pyiceberg.table.locations.SimpleLocationProvider",
+        "s3.retry-strategy-impl": "pyarrow.fs.AwsDefaultS3RetryStrategy",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.proxy-uri": "http://localhost:3128",
+    }
+    assert unsafe.keys() == REFUSED_TABLE_PROPERTIES.keys()
+    schemas_dir = Path(pipeline_args.schemas_dir)
+    _write_sql_table(schemas_dir, unique_db_name, "'team'='new'" if unrelated_update else "'team'='old'")
+    pipeline_args.ddl_format = "sql"
+    pipeline_args.mode = "apply" if unrelated_update else "dry-run"
+    isolated_target_catalog.create_namespace(unique_db_name, properties={"comment": "sales"})
+    isolated_target_catalog.create_table(
+        f"{unique_db_name}.orders",
+        schema=Schema(NestedField(1, "id", LongType())),
+        properties={"team": "old", **unsafe},
+    )
+
+    # when
+    _run_pipeline(pipeline_args, console, isolated_source_catalog, isolated_target_catalog, isolated_spark_session)
+
+    # then
+    text = console.export_text()
+    assert not [prop for prop in unsafe if prop in text]
+    assert ("already in sync" in text) is not unrelated_update
+    assert isolated_target_catalog.load_table(f"{unique_db_name}.orders").properties == {
+        "team": "new" if unrelated_update else "old",
+        **unsafe,
+    }
 
 
 def test_main_refuses_a_table_in_a_nested_reserved_namespace_before_spark(pipeline_args, monkeypatch):
