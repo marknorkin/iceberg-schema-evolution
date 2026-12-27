@@ -52,6 +52,7 @@ JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln"
         ({"updates": [{"db.password": "x"}]}, {"updates": [{"<sensitive entries omitted>": 1}]}),
         ({"removals": ["db.password", "py-io-impl", "owner"]}, {"removals": [OMITTED, OMITTED, "owner"]}),
         ({"message": f"bad token {JWT}"}, {"message": OMITTED}),
+        ({"message": f"bad token {JWT[:12]}..."}, {"message": OMITTED}),
         ({"a": "https://user:pw@host/"}, {"a": OMITTED}),
         ({"a": "https://h/?X-Amz-Signature=x"}, {"a": OMITTED}),
         ({"a": "https://h/?X-Amz-Credential=x"}, {"a": OMITTED}),

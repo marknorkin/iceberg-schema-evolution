@@ -31,7 +31,8 @@ HOP_BY_HOP = {"connection", "transfer-encoding", "content-length", "host", "keep
 OMITTED = "<omitted>"
 
 _CREDENTIAL_URL = re.compile(r"://[^/\s\"']*@|[?&](X-Amz-(Signature|Credential|Security-Token)|sig|signature)=", re.I)
-_JWT = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]*")
+# Each JWT starts with this text: it is Base64 for `{"`. A part of a token is hidden too.
+_JWT_START = "eyJ"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _LOOPBACK_PORT = re.compile(r"(127\.0\.0\.1|localhost):\d+")
 _MILLIS = re.compile(r"\b1[6-9]\d{11}\b")
@@ -68,7 +69,7 @@ def sanitize(value: Any) -> Any:
     if isinstance(value, list):
         # An item can be a property key, as in the removals of an update.
         return [OMITTED if isinstance(i, str) and _is_hidden_key(i) else sanitize(i) for i in value]
-    if isinstance(value, str) and (_CREDENTIAL_URL.search(value) or _JWT.search(value)):
+    if isinstance(value, str) and (_CREDENTIAL_URL.search(value) or _JWT_START in value):
         return OMITTED
     return value
 
@@ -153,7 +154,7 @@ def write_trace(path: Path, exchanges: list[dict], secrets: set[str]) -> None:
 
 
 def assert_no_secret(text: str, secrets: set[str]) -> None:
-    if any(secret in text for secret in secrets if secret) or _JWT.search(text) or _CREDENTIAL_URL.search(text):
+    if any(secret in text for secret in secrets if secret) or _JWT_START in text or _CREDENTIAL_URL.search(text):
         raise AssertionError("a trace still holds a credential (the value is not shown)")
 
 
