@@ -44,6 +44,15 @@ external_issuer_servers = pytest.mark.parametrize(
     "server", _params(i for i in IMAGES if i.external_issuer), indirect=True
 )
 
+DELEGATION_FORMS = {
+    "not set": None,
+    "vending": "vended-credentials",
+    "signing": "remote-signing",
+    "vending and signing": "vended-credentials,remote-signing",
+    "none": "none",
+    "empty": "",
+}
+
 
 @pytest.fixture(scope="session")
 def server(request):
@@ -247,10 +256,10 @@ def test_key_case(server, observe):
 
 @external_issuer_servers
 def test_change_added_keys(server, observe):
-    """Can a client remove or set each key that the server adds?"""
+    """Can a client remove or set each key that the server adds? And one of the client with the prefix of Nessie?"""
     catalog = server.catalog()
     catalog.create_namespace("mark")
-    catalog.create_table("mark.t", schema())
+    catalog.create_table("mark.t", schema(), properties={"nessie.user": "theirs"})
 
     def update_table(change):
         change(catalog.load_table("mark.t").transaction()).commit_transaction()
@@ -297,12 +306,7 @@ def test_table_config(server, observe):
         logins["reader"] = {"auth": server.login(*server.reader)}
     seen = {}
     for rights, login in logins.items():
-        for label, form in (
-            ("empty", ""),
-            ("none", "none"),
-            ("vending", "vended-credentials"),
-            ("signing", "remote-signing"),
-        ):
+        for label, form in DELEGATION_FORMS.items():
             table = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form}).load_table("conf.t")
             seen[f"{rights}: {label}"] = {
                 "Python class that the server names": table.config.get("py-io-impl"),
@@ -322,9 +326,11 @@ def test_keys_that_change_with_other_objects(server, observe):
         table = catalog.load_table("still.t")
         return catalog.load_namespace_properties("still"), dict(table.properties), table.metadata_location
 
-    before = read()
+    # Only one commit is between the first two reads.
     catalog.create_namespace("busy")
-    add_columns(catalog.create_table("busy.t", schema()))
+    other = catalog.create_table("busy.t", schema())
+    before = read()
+    add_columns(other)
     after = read()
     add_columns(catalog.load_table("still.t"))
     own = read()
@@ -375,7 +381,7 @@ def test_storage(server, observe):
     catalog = server.catalog()
     # PyIceberg turns each error of the cleanup after a commit into a warning.
     with warnings.catch_warnings(record=True) as given:
-        warnings.simplefilter("always")
+        warnings.simplefilter("always", UserWarning)
         catalog.create_namespace("store")
         catalog.create_table("store.t", schema())
         table = catalog.load_table("store.t")
@@ -506,7 +512,7 @@ def test_metadata_cleanup(server, observe, caplog):
     server.storage.exchanges.clear()
     server.storage.inject("*", ".", Reply(403))
     with caplog.at_level(logging.WARNING), warnings.catch_warnings(record=True) as given:
-        warnings.simplefilter("always")
+        warnings.simplefilter("always", UserWarning)
         denied = outcome(lambda: table.transaction().set_properties(n="denied").commit_transaction())
     seen = {
         "commits": commits,
@@ -528,14 +534,6 @@ def test_delegation_header(server, observe):
     catalog.create_namespace("deleg")
     catalog.create_table("deleg.t", schema())
     seen = {}
-    forms = {
-        "not set": None,
-        "vending": "vended-credentials",
-        "signing": "remote-signing",
-        "vending and signing": "vended-credentials,remote-signing",
-        "none": "none",
-        "empty": "",
-    }
     loads = []
     # Root on Lakekeeper and Nessie may do everything.
     logins = {"all rights" if server.image.external_issuer else "metadata rights only": {}}
@@ -544,7 +542,7 @@ def test_delegation_header(server, observe):
     if server.reader[0]:
         logins["reader"] = {"auth": server.login(*server.reader)}
     for rights, login in logins.items():
-        for label, form in forms.items():
+        for label, form in DELEGATION_FORMS.items():
             client = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form})
             tables = []
             start = len(server.proxy.exchanges)
@@ -604,6 +602,7 @@ def test_failures(server, observe):
     first = catalog.create_table("fail.t", schema())
     stale = catalog.load_table("fail.t")
     first.update_schema().add_column("x", LongType()).commit()
+    external = server.image.external_issuer
     seen = {
         "create existing namespace": outcome(lambda: catalog.create_namespace("fail")),
         "load missing namespace": outcome(lambda: catalog.load_namespace_properties("missing")),
@@ -621,6 +620,7 @@ def test_failures(server, observe):
         "columns after the refused commit": catalog.load_table("fail.t").schema().column_names,
         "remove a property that is not set": outcome(lambda: catalog.update_namespace_properties("fail", {"zz"})),
         "set and remove the same key": outcome(lambda: catalog.update_namespace_properties("fail", {"a"}, {"a": "c"})),
+        **({"value of that key": catalog.load_namespace_properties("fail").get("a")} if external else {}),
         "empty property update": outcome(lambda: catalog.update_namespace_properties("fail")),
     }
     catalog.drop_table("fail.t")

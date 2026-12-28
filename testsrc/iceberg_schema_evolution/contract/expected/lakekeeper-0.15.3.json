@@ -113,6 +113,12 @@
       "remove": "ok",
       "set": "ValidationError",
       "there after the removal": true
+    },
+    "table: nessie.user": {
+      "holds the set value": true,
+      "remove": "ok",
+      "set": "ok",
+      "there after the removal": false
     }
   },
   "declared_location": {
@@ -303,7 +309,8 @@
     "load missing view": "NoSuchViewError (HTTP 404)",
     "remove a property that is not set": "ok",
     "set and remove the same key": "ValidationError",
-    "update missing namespace": "NoSuchNamespaceError (HTTP 404)"
+    "update missing namespace": "NoSuchNamespaceError (HTTP 404)",
+    "value of that key": "c"
   },
   "format_version_3": {
     "add a column": "ok",
@@ -840,11 +847,19 @@
       "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
       "offers remote signing": true
     },
+    "all rights: not set": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": true
+    },
     "all rights: signing": {
       "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
       "offers remote signing": true
     },
     "all rights: vending": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": true
+    },
+    "all rights: vending and signing": {
       "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
       "offers remote signing": true
     },
@@ -856,11 +871,19 @@
       "Python class that the server names": null,
       "offers remote signing": false
     },
+    "reader: not set": {
+      "Python class that the server names": null,
+      "offers remote signing": false
+    },
     "reader: signing": {
       "Python class that the server names": null,
       "offers remote signing": false
     },
     "reader: vending": {
+      "Python class that the server names": null,
+      "offers remote signing": false
+    },
+    "reader: vending and signing": {
       "Python class that the server names": null,
       "offers remote signing": false
     }
