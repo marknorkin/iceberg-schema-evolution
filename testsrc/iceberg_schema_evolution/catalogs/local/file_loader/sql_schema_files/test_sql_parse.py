@@ -565,3 +565,18 @@ def test_extract_iceberg_object_identifier_similar_database_name_is_accepted(db)
 def test_extract_iceberg_object_identifier_a_table_name_is_not_reserved(name):
     ddl = f"CREATE TABLE {name} (id INT) USING iceberg"
     assert extract_iceberg_object_identifier(ddl).table == "_schema_evolution"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE DATABASE sales COMMENT 'not closed",
+        "CREATE TABLE sales.orders (id INT) COMMENT 'not closed",
+        'CREATE TABLE sales.orders (id INT) COMMENT "not closed',
+        "CREATE TABLE sales.`orders (id INT)",
+    ],
+)
+def test_unclosed_quote_is_reported_with_the_statement(sql):
+    with pytest.raises(DisallowedDDLError, match="Could not parse DDL") as error:
+        extract_iceberg_object_identifier(sql)
+    assert sql in str(error.value)

@@ -83,7 +83,10 @@ def _split_namespace_properties(ddl_sql: str) -> tuple[str, dict[str, str]]:
     Returns the statement without the clause and the declared properties ({} when there is no clause). Statements
     other than CREATE DATABASE/SCHEMA are returned unchanged.
     """
-    tokens = Spark().tokenize(ddl_sql)
+    try:
+        tokens = Spark().tokenize(ddl_sql)
+    except TokenError as e:  # such as a quote that is never closed
+        raise DisallowedDDLError(f"Could not parse DDL: {e}\n {ddl_sql}") from e
     if len(tokens) < 2 or tokens[0].token_type != TokenType.CREATE or tokens[1].token_type not in _NAMESPACE_KINDS:
         return ddl_sql, {}
 
@@ -251,8 +254,9 @@ def _reject_lexer_differences(ddl_sql: str) -> None:
 def _parse_single_statement(sql: str, ddl_sql: str) -> exp.Expression:
     try:
         statements = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
-    except ParseError as e:
-        # What cannot be parsed cannot be checked, so it is not passed on to Spark either.
+    except Exception as e:
+        # What cannot be parsed cannot be checked, so it is not passed on to Spark either. Any exception: on some
+        # malformed input, an older sqlglot fails with an IndexError (`map ( int` on 28.5) instead of a ParseError.
         raise DisallowedDDLError(f"Could not parse DDL: {e}\n {ddl_sql}") from e
     if len(statements) != 1:
         raise DisallowedDDLError(
