@@ -105,6 +105,9 @@ def tool(tmp_path, monkeypatch):
 SQL_FILES = [
     pytest.param("CREATE DATABASE `na.me`", 'Database "na.me"', id="namespace_with_a_dot"),
     pytest.param("CREATE DATABASE na.me", "Database na.me", id="nested_namespace"),
+    pytest.param("CREATE DATABASE x.y.na", "Database x.y.na", id="nested_twice"),
+    pytest.param("CREATE DATABASE x.local_iceberg.na", "Database x.local_iceberg.na", id="prefix_in_the_middle"),
+    pytest.param("CREATE DATABASE local_iceberg.na.me", "Database local_iceberg.na.me", id="nested_after_the_prefix"),
     pytest.param("CREATE TABLE na.`me.orders` (id INT) USING iceberg", f"Table {SHOWN}", id="table_with_a_dot"),
     pytest.param("CREATE TABLE na.me.orders (id INT) USING iceberg", "Table na.me.orders", id="table_in_nested"),
     pytest.param("CREATE DATABASE `na `", 'Database "na "', id="whitespace_at_the_end"),
@@ -295,6 +298,22 @@ def test_a_failed_listing_of_the_nested_namespaces_blocks_the_drop(tool):
         tool.assert_refused("na: its nested namespaces cannot be listed (RuntimeError: listing failed)", target=target)
 
 
+@pytest.mark.parametrize("name", ["a\\b", "a\\", "\\"])
+def test_a_backslash_in_a_namespace_name_blocks_the_drop(tool, name):
+    """On Postgres, PyIceberg does not list the nested namespaces of such a namespace. SQLite does list them."""
+    tool.create_old_namespace("t1", namespace=name)
+    error = f"{name}: its nested namespaces cannot be listed reliably (backslash)"
+
+    tool.assert_refused(error)
+
+    names = tool.names()
+    code, text = tool.run("apply")
+    assert code == 0, text
+    assert f"⚠️  {error}" in text
+    assert tool.updated()
+    assert tool.names() == names
+
+
 # --- Whitespace in the name of a namespace ---------------------------------------------------------------------------
 
 
@@ -335,6 +354,20 @@ def test_a_namespace_with_whitespace_at_an_end_is_never_looked_up(tool, name):
     looked_up = [arg for m in mocks.values() for call in m.call_args_list for arg in call.args]
     assert ("na",) in looked_up
     assert not any(name in (arg, *arg) for arg in looked_up)
+    assert tool.updated()
+    assert tool.names() == names
+
+
+def test_a_namespace_with_an_empty_first_part_is_skipped_or_blocks_the_run(tool):
+    tool.add_raw_namespace(".x")
+    error = '"": the first part of the name is empty'
+
+    tool.assert_refused(error)
+
+    names = tool.names()
+    code, text = tool.run("apply")
+    assert code == 0, text
+    assert f"⚠️  {error}" in text
     assert tool.updated()
     assert tool.names() == names
 
@@ -381,6 +414,7 @@ def test_a_listing_with_another_shape_stops_the_run(tool, declared, listed):
         (DOTTED, SHOWN),
         (NESTED, "na.me.orders"),
         (("na ",), '"na "'),
+        (("a", ""), 'a.""'),
         (("na", 'a".b'), 'na."a"".b"'),
         (("na", "orders\t"), 'na."orders\t"'),
     ],

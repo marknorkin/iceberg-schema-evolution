@@ -71,10 +71,13 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
 def _check_declared_name(yaml_file: Path, content: object) -> None:
     """Runs before the JSON Schema check, whose error does not name the file. That check reports every other problem."""
     if isinstance(content, dict):
-        db, table = (
-            v if isinstance(v, str) else None for v in (content.get("database_name"), content.get("table_name"))
+        is_table = "table_name" in content
+        names = (
+            [content.get("database_name"), content.get("table_name")] if is_table else [content.get("database_name")]
         )
-        check_declared_name(yaml_file, None, db, table)
+        if all(isinstance(name, str) for name in names):
+            object_type = IcebergSupportedObjectType.TABLE if is_table else IcebergSupportedObjectType.NAMESPACE
+            check_declared_name(yaml_file, object_type, names)
 
 
 def _find_files(schemas_dir: str, ddl_format: DDLsFileFormat) -> Generator[Path, None, None]:

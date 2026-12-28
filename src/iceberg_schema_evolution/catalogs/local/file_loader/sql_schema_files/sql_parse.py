@@ -168,6 +168,13 @@ def _reject_catalog_managed_table_clauses(parsed: exp.Create, identifier: Iceber
         )
 
 
+def extract_name_parts(ddl_sql: str) -> list[str]:
+    """Returns every part of the declared name. The identifier holds only the last parts."""
+    parsed = _parse_single_statement(_split_namespace_properties(ddl_sql)[0], ddl_sql)
+    target = parsed.this.this if isinstance(parsed.this, exp.Schema) else parsed.this
+    return [p.name for p in target.parts]
+
+
 def extract_declared_properties(ddl_sql: str) -> dict[str, str]:
     """Returns the TBLPROPERTIES of a CREATE TABLE exactly as written in the DDL."""
     return _key_value_properties(sqlglot.parse_one(ddl_sql, read="spark"))

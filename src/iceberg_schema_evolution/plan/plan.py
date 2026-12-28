@@ -76,12 +76,14 @@ def build_evolution_plans(
         if remote_db not in local_db_names:
             # The DB exists in Target but not in Local YAML -> add to plan for Dropping
             ident = IcebergIdentifier(catalog=None, db=remote_db, table=None, type=IcebergSupportedObjectType.NAMESPACE)
-            if has_outer_whitespace(remote_db):
-                # No lookup by this name, not even for its metadata: PyIceberg would read another namespace.
-                error = (
-                    f"{qualified_name((remote_db,))}: the name starts or ends with whitespace, and PyIceberg would "
-                    "act on another namespace"
+            if not remote_db or has_outer_whitespace(remote_db):
+                # No lookup by this name, not even for its metadata: PyIceberg would fail, or read another namespace.
+                problem = (
+                    "the name starts or ends with whitespace, and PyIceberg would act on another namespace"
+                    if remote_db
+                    else "the first part of the name is empty, and PyIceberg cannot look it up"
                 )
+                error = f"{qualified_name((remote_db,))}: {problem}"
                 plans.append(EvolutionPlan(identifier=ident, action=PlanAction.DROP, errors=[error]))
                 continue
 

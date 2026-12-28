@@ -32,12 +32,15 @@ With `--allow-drops`, the tool refuses the drop if the namespace holds an object
 object that it cannot read as a table, or a table without a stored UUID. Format v1 does not require a UUID. A plain
 `dry-run` shows the problem. `dry-run --plan-out` and `apply` exit 1, save no plan and change nothing.
 
-The same refusal applies in two more cases, because PyIceberg would change another object or delete too much:
+The same refusal applies in four more cases, because PyIceberg would fail, change another object or delete too much:
 
 - **A nested namespace.** PyIceberg drops the parent `legacy` while `legacy.sub` exists, and deletes the properties of
   `legacy`. The tool lists the nested namespaces while it plans, and again before the first write.
 - **Whitespace at the start or the end of a namespace name.** PyIceberg removes it on a JDBC catalog. A drop of `"na "`
   would then delete the properties of `na`. The tool never gives PyIceberg such a name.
+- **A backslash in a namespace name.** On Postgres, PyIceberg cannot list the nested namespaces of such a namespace. The
+  tool refuses the drop on every database, also if there is no nested namespace.
+- **An empty first part of a namespace name,** such as `.x`. PyIceberg cannot look it up.
 
 If the catalog lists a table with a name outside the requested namespace, every run stops before the first write.
 
@@ -51,9 +54,7 @@ If the catalog lists a table with a name outside the requested namespace, every 
 - **Single tables.** For a table that is dropped from a declared namespace, the saved plan holds its schema and
   properties, but not its UUID. So `apply --plan` does not detect a new table with the same name and the same metadata.
 - **Nested namespaces.** The check for nested namespaces and the drop are separate calls. If another job creates
-  `legacy.sub` after the check before the first write, `apply` can still delete the properties of `legacy`. On Postgres,
-  PyIceberg also cannot list the nested namespaces of a namespace with a backslash in its name, so the check does not
-  find them. Do not drop such a namespace with the tool if it can contain a nested namespace.
+  `legacy.sub` after the check before the first write, `apply` can still delete the properties of `legacy`.
 
 The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
 because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can

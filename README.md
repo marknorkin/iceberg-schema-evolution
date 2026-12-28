@@ -51,7 +51,7 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
 
   * <a id="object-names"></a>**Object names:** A JDBC catalog stores a database name as one string, so some names can mean two objects. The tool refuses these names and never guesses:
     * The schema files cannot declare a database or a table with a dot in its name, a nested namespace, or a database name that starts or ends with whitespace. The run exits 1 before Spark starts. In SQL, the only accepted prefix before the database name is `local_iceberg`.
-    * If the target catalog contains a database whose name starts or ends with whitespace, `apply --allow-drops` and `dry-run --plan-out --allow-drops` change nothing and exit 1. Without `--allow-drops`, the tool skips that database with a warning. The same rule applies to a database that is not declared and contains a nested namespace.
+    * If the target catalog contains a database whose name starts or ends with whitespace, `apply --allow-drops` and `dry-run --plan-out --allow-drops` change nothing and exit 1. Without `--allow-drops`, the tool skips that database with a warning. The same rule applies to a database that is not declared, if it contains a nested namespace, if its name contains a backslash, or if the first part of its name is empty.
     * The output and the plan file show such a part in double quotes. For example, `na."me.orders"` is the table `me.orders` in the database `na`.
 
 2.  **Destructive Changes (Column Drops):**

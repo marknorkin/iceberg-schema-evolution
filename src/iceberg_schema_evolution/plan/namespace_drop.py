@@ -35,6 +35,9 @@ def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[Namesp
         return [], [f"{qualified_name((namespace,))}: its nested namespaces cannot be listed ({_summary(e)})"]
 
     tables, errors = [], [f"{qualified_name(n)}: is a nested namespace" for n in nested]
+    if "\\" in namespace:
+        # PyIceberg puts the name in a LIKE pattern, in which Postgres reads a backslash as an escape character.
+        errors.append(f"{qualified_name((namespace,))}: its nested namespaces cannot be listed reliably (backslash)")
     for identifier in identifiers:
         name = qualified_name(identifier)
         try:
