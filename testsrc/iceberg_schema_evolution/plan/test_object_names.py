@@ -10,11 +10,12 @@ from unittest.mock import patch
 
 import pytest
 from pyiceberg.exceptions import NoSuchTableError
+from rich.text import Text
 
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
     extract_iceberg_object_identifier,
 )
-from iceberg_schema_evolution.display import visible
+from iceberg_schema_evolution.display import as_markup_text
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType, qualified_name
 from testsrc.iceberg_schema_evolution.plan.test_namespace_drop import KEPT, SCHEMA, SCHEMA_WITH_NAME, Tool
 
@@ -349,7 +350,7 @@ def test_a_failed_listing_of_the_nested_namespaces_blocks_the_drop(tool):
 def test_a_backslash_in_a_namespace_name_blocks_the_drop(tool, name):
     """On Postgres, PyIceberg does not list the nested namespaces of such a namespace. SQLite does list them."""
     tool.create_old_namespace("t1", namespace=name)
-    error = f"{name}: its nested namespaces cannot be listed reliably (backslash)"
+    error = f"{qualified_name((name,))}: its nested namespaces cannot be listed reliably (backslash)"
 
     tool.assert_refused(error)
 
@@ -459,6 +460,9 @@ def test_a_listing_with_another_shape_stops_the_run(tool, declared, listed):
         (("n a", "my-orders"), "n a.my-orders"),
         (('n"a', "orders"), '"n""a".orders'),
         (("na", "orders "), 'na."orders "'),
+        (("na", "a\\b"), "na.a\\b"),
+        (("na", "a\\[b"), 'na."a\\\\[b"'),
+        (("na", "a\\"), 'na."a\\\\"'),
         (("na", '"orders "'), 'na."""orders """'),
         (DOTTED, SHOWN),
         (NESTED, "na.me.orders"),
@@ -472,11 +476,23 @@ def test_a_part_is_quoted_only_if_the_name_is_ambiguous_without_the_quotes(parts
     assert qualified_name(parts) == shown
 
 
-def test_two_different_names_never_look_the_same_in_the_output():
-    parts = ["".join(p) for n in range(4) for p in product(("a", ".", '"', " ", "\\", "\t", "\\x09"), repeat=n)]
+def test_two_different_names_never_look_the_same_on_the_console():
+    """The text after Rich, which also reads backslashes and brackets."""
+    characters = ("a", ".", '"', " ", "\\", "\t", "\\x09", "[", "]", "/")
+    parts = ["".join(p) for n in range(4) for p in product(characters, repeat=n)]
     names = [(part,) for part in parts] + [("na", part) for part in parts]
+    lines = [Text.from_markup(f"[red]- table {as_markup_text(qualified_name(name))}[/red]").plain for name in names]
 
-    assert len({visible(qualified_name(name)) for name in names}) == len(names)
+    assert len(set(lines)) == len(names)
+
+
+def test_names_that_end_with_backslashes_are_shown_differently(tool):
+    tool.create_na(*(("na", "a" + "\\" * n) for n in (1, 2, 3)))
+
+    _, text = tool.run("dry-run", "--allow-drops")
+
+    shown = [line for line in text.splitlines() if line.startswith("  - table")]
+    assert shown == ['  - table na."a' + "\\" * 2 * n + '"' for n in (1, 2, 3)]
 
 
 def test_a_tab_and_its_escape_sequence_are_shown_differently(tool):
