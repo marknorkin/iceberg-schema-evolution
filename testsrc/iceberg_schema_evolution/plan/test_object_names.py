@@ -5,6 +5,7 @@ name, or a nested namespace. The tests run main() against real SQLite catalogs a
 
 import sqlite3
 from contextlib import closing
+from itertools import product
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +14,7 @@ from pyiceberg.exceptions import NoSuchTableError
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
     extract_iceberg_object_identifier,
 )
+from iceberg_schema_evolution.display import visible
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType, qualified_name
 from testsrc.iceberg_schema_evolution.plan.test_namespace_drop import KEPT, SCHEMA, SCHEMA_WITH_NAME, Tool
 
@@ -468,6 +470,22 @@ def test_a_listing_with_another_shape_stops_the_run(tool, declared, listed):
 )
 def test_a_part_is_quoted_only_if_the_name_is_ambiguous_without_the_quotes(parts, shown):
     assert qualified_name(parts) == shown
+
+
+def test_two_different_names_never_look_the_same_in_the_output():
+    parts = ["".join(p) for n in range(4) for p in product(("a", ".", '"', " ", "\\", "\t", "\\x09"), repeat=n)]
+    names = [(part,) for part in parts] + [("na", part) for part in parts]
+
+    assert len({visible(qualified_name(name)) for name in names}) == len(names)
+
+
+def test_a_tab_and_its_escape_sequence_are_shown_differently(tool):
+    tool.create_na(("na", "a\tb"), ("na", r"a\x09b"))
+
+    _, text = tool.run("dry-run")
+
+    assert '- table na."a\\x09b"\n' in text
+    assert "- table na.a\\x09b\n" in text
 
 
 def test_the_identifier_for_pyiceberg_keeps_the_parts():

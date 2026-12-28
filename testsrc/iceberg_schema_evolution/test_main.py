@@ -668,6 +668,7 @@ def test_report_changes_prints_a_dropped_name_literally():
 
 IDENT_WITH_MARKUP = "[bold green]t[/bold green]\x1b[2K"
 IDENT_SHOWN = "[bold green]t[/bold green]\\x1b[2K"
+IDENT_QUOTED = f'"{IDENT_SHOWN}"'  # a control character makes the name ambiguous
 
 
 def _plan(action, object_type, db="db", table=None):
@@ -687,7 +688,7 @@ def test_report_changes_prints_the_objects_of_a_dropped_namespace_literally():
         _report_changes(out, [plan], allow_drops)
 
     text = out.export_text()
-    assert text.count(f"- table db.{IDENT_SHOWN}\n") == 2
+    assert text.count(f"- table db.{IDENT_QUOTED}\n") == 2
     assert f"⚠️  db.{IDENT_SHOWN}: cannot be read\n" in text
     assert f"✗ db.{IDENT_SHOWN}: cannot be read (apply fails)\n" in text
     assert "\x1b" not in text
@@ -701,7 +702,7 @@ def test_execute_plans_prints_the_applied_name_literally():
     _execute_plans(out, catalog, [plan], allow_drops=True)
 
     text = out.export_text()
-    assert f"Applying DROP on db.{IDENT_SHOWN}... DONE" in text
+    assert f"Applying DROP on db.{IDENT_QUOTED}... DONE" in text
     assert "\x1b" not in text
     catalog.drop_table.assert_called_once_with(("db", IDENT_WITH_MARKUP))
 
@@ -716,7 +717,7 @@ def test_recursive_namespace_drop_prints_the_database_name_literally():
         _execute_plans(out, catalog, [plan], allow_drops=True)
 
     text = out.export_text()
-    assert f"Recursively dropping 1 tables in {IDENT_SHOWN}..." in text
+    assert f"Recursively dropping 1 tables in {IDENT_QUOTED}..." in text
     assert "\x1b" not in text
     catalog.drop_namespace.assert_called_once_with((IDENT_WITH_MARKUP,))
 
@@ -1026,7 +1027,7 @@ def test_a_failed_database_drop_names_its_dropped_tables():
         _execute_plans(out, catalog, [plan], allow_drops=True)
 
     text = out.export_text()
-    assert f"Failed: DROP db (tables dropped before that: db.{IDENT_SHOWN}, db.t2)" in text
+    assert f"Failed: DROP db (tables dropped before that: db.{IDENT_QUOTED}, db.t2)" in text
 
 
 def _main_drops_namespace(pipeline_args, monkeypatch, catalogs, db: str, tables: list[str], fault: dict):

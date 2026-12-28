@@ -325,7 +325,7 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
         # table, `drop_namespace` fails and that table stays.
         tables = plan.namespace_tables
         if tables:
-            db_name = as_markup_text(plan.identifier.db)
+            db_name = as_markup_text(plan.identifier.fully_qualified_name)
             console.print(f"\n      [dim]Recursively dropping {len(tables)} tables in {db_name}...[/dim]", end=" ")
             for table in tables:
                 catalog.drop_table(table.identifier)
