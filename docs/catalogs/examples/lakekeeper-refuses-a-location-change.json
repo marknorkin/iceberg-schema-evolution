@@ -1,0 +1,51 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/<uuid-1>/namespaces/moves/properties",
+      "request": {
+        "removals": [
+          "owner"
+        ],
+        "updates": {
+          "location": "s3://contract/warehouse/again",
+          "new": "1"
+        }
+      },
+      "response": {
+        "error": {
+          "code": 400,
+          "message": "Namespace property `location` cannot be updated.",
+          "type": "LocationCannotBeUpdated"
+        }
+      },
+      "status": 400
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/<uuid-1>/namespaces/moves",
+      "request": null,
+      "response": {
+        "namespace": [
+          "moves"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse/moves/",
+          "namespace_id": "<uuid-2>",
+          "owner": "team"
+        }
+      },
+      "status": 200
+    }
+  ],
+  "server": "lakekeeper-0.15.3",
+  "shows": "Lakekeeper refuses a request that holds a location. It does not apply the other changes in it."
+}

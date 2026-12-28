@@ -17,6 +17,7 @@ from .recorder import (
     assert_no_secret,
     is_sensitive_key,
     is_token_path,
+    normalize,
     render_example,
     sanitize,
     sanitize_path,
@@ -59,6 +60,7 @@ JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln"
         ({"a": "https://h/?X-Amz-Security-Token=x"}, {"a": OMITTED}),
         ({"a": "https://h/?b=1&sig=x"}, {"a": OMITTED}),
         ({"a": "https://h/?signature=x"}, {"a": OMITTED}),
+        ({"s3.signer.endpoint": "v1/main/s3sign/H4sIAAAA"}, {"s3.signer.endpoint": OMITTED}),
     ],
 )
 def test_each_rule_hides_its_value(value, expected):
@@ -80,6 +82,10 @@ def test_a_body_that_is_not_json_is_not_shown():
 def _post(uri, body, headers):
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
     urllib.request.urlopen(urllib.request.Request(uri, data, headers, method="POST"), timeout=10).close()
+
+
+def test_a_commit_hash_is_normalized():
+    assert normalize(f'{{"a": "{"0f" * 32}"}}') == '{"a": "<hash>"}'
 
 
 def _exchange(**changes) -> dict:

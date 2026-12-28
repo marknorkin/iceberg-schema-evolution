@@ -8,11 +8,14 @@ state what happens, not what should happen. `CONTRACT_RECORD=1` replaces the res
 import logging
 import re
 import time
+import warnings
 
 import pytest
 
+from iceberg_schema_evolution.models import is_refused_table_property
+
 from .recorder import is_sensitive_key
-from .servers import FIXTURE, IMAGES, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, oauth2, running
+from .servers import FIXTURE, IMAGES, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, running
 from .support import (
     add_columns,
     changed_keys,
@@ -36,6 +39,19 @@ full_servers = pytest.mark.parametrize("server", _params(i for i in IMAGES if i.
 main_servers = pytest.mark.parametrize(
     "server", _params(i for i in IMAGES if i.full or i.kind == "polaris"), indirect=True
 )
+# These have an external token issuer.
+external_issuer_servers = pytest.mark.parametrize(
+    "server", _params(i for i in IMAGES if i.external_issuer), indirect=True
+)
+
+DELEGATION_FORMS = {
+    "not set": None,
+    "vending": "vended-credentials",
+    "signing": "remote-signing",
+    "vending and signing": "vended-credentials,remote-signing",
+    "none": "none",
+    "empty": "",
+}
 
 
 @pytest.fixture(scope="session")
@@ -143,7 +159,7 @@ def test_server_added_keys(server, observe):
         "location": loaded.location(),
         "schema equals the request": loaded.schema().as_struct() == schema().as_struct(),
         "sort order": str(loaded.sort_order().fields),
-        "config keys": sorted(k for k in loaded.config if not is_sensitive_key(k) and k != "s3.endpoint"),
+        "config keys": sorted(k for k in loaded.config if not is_sensitive_key(k) and not is_refused_table_property(k)),
         "config names the storage endpoint": "s3.endpoint" in loaded.config,
         "sensitive config entries": sum(map(is_sensitive_key, loaded.config)),
         "effective prefix": catalog.properties.get("prefix"),
@@ -179,6 +195,156 @@ def test_declared_location(server, observe):
     observe(seen)
 
 
+@external_issuer_servers
+def test_namespace_location_changes(server, observe):
+    """A location that changes or goes after the create, also next to an ordinary property."""
+    catalog = server.catalog()
+    base = "s3://contract/warehouse"
+    seen = {}
+
+    def step(label, namespace, removals=(), updates=None):
+        result = outcome(lambda: catalog.update_namespace_properties(namespace, set(removals), updates or {}))
+        seen[label] = {"result": result, "properties": catalog.load_namespace_properties(namespace)}
+
+    catalog.create_namespace("moves", {"location": f"{base}/moves", "owner": "team"})
+    seen["created without a slash"] = catalog.load_namespace_properties("moves")
+    stored = seen["created without a slash"]["location"]
+    step("set the stored value", "moves", updates={"location": stored})
+    step("add or remove the slash", "moves", updates={"location": stored[:-1] if stored[-1] == "/" else f"{stored}/"})
+    step("another path", "moves", updates={"location": f"{base}/moved"})
+    start = len(server.proxy.exchanges)
+    step("another path, with a set and a removal", "moves", {"owner"}, {"location": f"{base}/again", "new": "1"})
+    observe.example(
+        "lakekeeper-0.15.3",
+        "lakekeeper-refuses-a-location-change",
+        "Lakekeeper refuses a request that holds a location. It does not apply the other changes in it.",
+        server.proxy.exchanges[start:],
+    )
+    step("a path outside the warehouse, with a set", "moves", updates={"location": "gs://elsewhere/x", "bad": "1"})
+    step("remove", "moves", {"location"})
+    step("remove, with a set", "moves", {"location"}, {"last": "1"})
+    seen["create outside the warehouse"] = outcome(
+        lambda: catalog.create_namespace("outside", {"location": "s3://elsewhere/x"})
+    )
+    observe(seen)
+
+
+@external_issuer_servers
+def test_key_case(server, observe):
+    """Upper case in a key, and two keys that differ only in case."""
+    catalog = server.catalog()
+    keys = {"Owner.Team": "a", "owner.team": "b"}
+    seen = {"create a namespace": outcome(lambda: catalog.create_namespace("cases", keys))}
+    if seen["create a namespace"] != "ok":
+        catalog.create_namespace("cases", {"owner.team": "b"})
+    calls = {
+        "set on a namespace": lambda: catalog.update_namespace_properties("cases", updates={"Other.Key": "c"}),
+        "remove another spelling from a namespace": lambda: catalog.update_namespace_properties(
+            "cases", {"OWNER.TEAM"}
+        ),
+        "create a table": lambda: catalog.create_table("cases.t", schema(), properties=keys),
+        "remove one spelling from a table": lambda: (
+            catalog.load_table("cases.t").transaction().remove_properties("Owner.Team").commit_transaction()
+        ),
+    }
+    seen |= {label: outcome(call) for label, call in calls.items()}
+    stored = catalog.load_namespace_properties("cases"), catalog.load_table("cases.t").properties
+    for kind, properties in zip(("namespace", "table"), stored, strict=True):
+        seen[f"{kind} keys at the end"] = sorted(k for k in properties if k.lower() in ("owner.team", "other.key"))
+    observe(seen)
+
+
+@external_issuer_servers
+def test_change_added_keys(server, observe):
+    """Can a client remove or set each key that the server adds? And one of the client with the prefix of Nessie?"""
+    catalog = server.catalog()
+    catalog.create_namespace("mark")
+    catalog.create_table("mark.t", schema(), properties={"nessie.user": "theirs"})
+
+    def update_table(change):
+        change(catalog.load_table("mark.t").transaction()).commit_transaction()
+
+    def update_namespace(**change):
+        catalog.update_namespace_properties("mark", **change)
+
+    kinds = {
+        "namespace": (
+            lambda: catalog.load_namespace_properties("mark"),
+            lambda key: update_namespace(removals={key}),
+            lambda key: update_namespace(updates={key: "mine"}),
+        ),
+        "table": (
+            lambda: dict(catalog.load_table("mark.t").properties),
+            lambda key: update_table(lambda t: t.remove_properties(key)),
+            lambda key: update_table(lambda t: t.set_properties({key: "mine"})),
+        ),
+    }
+    seen = {}
+    for kind, (read, remove, put) in kinds.items():
+        for key in sorted(read().keys() - {"location"}):
+            removed = outcome(lambda: remove(key))
+            still_there = key in read()
+            result = outcome(lambda: put(key))
+            stored = read().get(key) == "mine"
+            seen[f"{kind}: {key}"] = {
+                "remove": removed,
+                "there after the removal": still_there,
+                "set": result,
+                "holds the set value": stored,
+            }
+    observe(seen)
+
+
+@external_issuer_servers
+def test_table_config(server, observe):
+    """What the answer to a table load tells the client about storage, for each form of the delegation header."""
+    catalog = server.catalog()
+    catalog.create_namespace("conf")
+    catalog.create_table("conf.t", schema())
+    logins = {"all rights": {}}
+    if server.reader[0]:
+        logins["reader"] = {"auth": server.login(*server.reader)}
+    seen = {}
+    for rights, login in logins.items():
+        for label, form in DELEGATION_FORMS.items():
+            table = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form}).load_table("conf.t")
+            seen[f"{rights}: {label}"] = {
+                "Python class that the server names": table.config.get("py-io-impl"),
+                "offers remote signing": "s3.signer.endpoint" in table.config,
+            }
+    observe(seen)
+
+
+@external_issuer_servers
+def test_keys_that_change_with_other_objects(server, observe):
+    """Which keys of an object change when a client changes only another object?"""
+    catalog = server.catalog()
+    catalog.create_namespace("still", {"a": "b"})
+    catalog.create_table("still.t", schema())
+
+    def read():
+        table = catalog.load_table("still.t")
+        return catalog.load_namespace_properties("still"), dict(table.properties), table.metadata_location
+
+    # Only one commit is between the first two reads.
+    catalog.create_namespace("busy")
+    other = catalog.create_table("busy.t", schema())
+    before = read()
+    add_columns(other)
+    after = read()
+    add_columns(catalog.load_table("still.t"))
+    own = read()
+    observe(
+        {
+            "namespace keys, other object": changed_keys(before[0], after[0]),
+            "table keys, other object": changed_keys(before[1], after[1]),
+            "metadata location changes, other object": before[2] != after[2],
+            "namespace keys, commit to its table": changed_keys(after[0], own[0]),
+            "table keys, own commit": changed_keys(after[1], own[1]),
+        }
+    )
+
+
 @main_servers
 def test_remove_added_table_properties(server, observe):
     """Can a client remove or set the properties that the server adds, and do they come back?"""
@@ -210,22 +376,36 @@ def test_remove_added_table_properties(server, observe):
 @main_servers
 def test_storage(server, observe):
     """The server writes the metadata files. PyIceberg must not contact the store."""
+    from pyiceberg.io import load_file_io
+
     catalog = server.catalog()
-    catalog.create_namespace("store")
-    catalog.create_table("store.t", schema())
-    table = catalog.load_table("store.t")
-    add_columns(table)
-    table.update_spec().add_identity("name").commit()
-    table.transaction().set_properties(owner="team").commit_transaction()
-    catalog.list_tables("store")
-    catalog.create_table("store.dropped", schema())
-    catalog.drop_table("store.dropped")
+    # PyIceberg turns each error of the cleanup after a commit into a warning.
+    with warnings.catch_warnings(record=True) as given:
+        warnings.simplefilter("always", UserWarning)
+        catalog.create_namespace("store")
+        catalog.create_table("store.t", schema())
+        table = catalog.load_table("store.t")
+        add_columns(table)
+        table.update_spec().add_identity("name").commit()
+        table.transaction().set_properties(owner="team").commit_transaction()
+        catalog.list_tables("store")
+        catalog.create_table("store.dropped", schema())
+        catalog.drop_table("store.dropped")
+    assert [str(w.message) for w in given if issubclass(w.category, UserWarning)] == []
     requests = [f"{e['method']} {e['path']}" for e in server.storage.exchanges]
     assert requests == []
+    seen = {"scheme": table.metadata_location.split(":")[0], "storage requests": requests}
     # The listener does see this client: a read of the metadata file reaches it.
-    outcome(lambda: table.io.new_input(table.metadata_location).open().read())
+    read = outcome(lambda: table.io.new_input(table.metadata_location).open().read())
+    if server.image.external_issuer:
+        # The server names a storage client that needs `s3fs`, which is not installed. A storage request of the
+        # calls above would raise the same error, or give a warning in the cleanup after a commit. Another client
+        # shows that the listener works.
+        seen["read a file with the storage client that the server names"] = read
+        settings = {**server.client, "s3.endpoint": server.storage.uri, "s3.region": "us-east-1"}
+        outcome(lambda: load_file_io(settings).new_input(table.metadata_location).open().read())
     assert server.storage.exchanges
-    observe({"scheme": table.metadata_location.split(":")[0], "storage requests": requests})
+    observe(seen)
 
 
 @main_servers
@@ -265,6 +445,13 @@ def test_namespace_property_updates(server, observe):
         )
         seen[label] = dict(zip(names, results, strict=True))
         if label == "set and remove in one request":
+            observe.example(
+                "lakekeeper-0.15.3",
+                "lakekeeper-applies-an-update-that-pyiceberg-reports-as-failed",
+                "Lakekeeper applies the update and answers 200 without `missing`. PyIceberg 0.12.0 needs it, so "
+                "it raises ValidationError. The next read shows both changes.",
+                server.proxy.exchanges[start : start + 2],
+            )
             observe.example(
                 "polaris-1.10.0",
                 "polaris-partial-update-with-409",
@@ -324,18 +511,21 @@ def test_metadata_cleanup(server, observe, caplog):
     methods = [f"{e['method']} {e['status']}" for e in server.storage.exchanges]
     server.storage.exchanges.clear()
     server.storage.inject("*", ".", Reply(403))
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING), warnings.catch_warnings(record=True) as given:
+        warnings.simplefilter("always", UserWarning)
         denied = outcome(lambda: table.transaction().set_properties(n="denied").commit_transaction())
-    observe(
-        {
-            "commits": commits,
-            "storage requests": methods,
-            "commit with denied storage": denied,
-            "denied storage requests": [f"{e['method']} {e['status']}" for e in server.storage.exchanges],
-            "warning": "Failed to delete metadata file" in caplog.text,
-            "committed": catalog.load_table("clean.t").properties["n"],
-        }
-    )
+    seen = {
+        "commits": commits,
+        "storage requests": methods,
+        "commit with denied storage": denied,
+        "denied storage requests": [f"{e['method']} {e['status']}" for e in server.storage.exchanges],
+        "warning": "Failed to delete metadata file" in caplog.text,
+        "committed": catalog.load_table("clean.t").properties["n"],
+    }
+    if server.image.external_issuer:
+        seen["Python warning"] = [str(w.message) for w in given if w.category is UserWarning]
+        seen["old metadata files in the log"] = len(catalog.load_table("clean.t").metadata.metadata_log)
+    observe(seen)
 
 
 @full_servers
@@ -344,20 +534,15 @@ def test_delegation_header(server, observe):
     catalog.create_namespace("deleg")
     catalog.create_table("deleg.t", schema())
     seen = {}
-    forms = {
-        "not set": None,
-        "vending": "vended-credentials",
-        "signing": "remote-signing",
-        "vending and signing": "vended-credentials,remote-signing",
-        "none": "none",
-        "empty": "",
-    }
     loads = []
-    logins = {"metadata rights only": {}}
+    # Root on Lakekeeper and Nessie may do everything.
+    logins = {"all rights" if server.image.external_issuer else "metadata rights only": {}}
     if server.engine[0]:
-        logins["data rights"] = {"auth": oauth2(f"{server.proxy.uri}/v1/oauth/tokens", *server.engine)}
+        logins["data rights"] = {"auth": server.login(*server.engine)}
+    if server.reader[0]:
+        logins["reader"] = {"auth": server.login(*server.reader)}
     for rights, login in logins.items():
-        for label, form in forms.items():
+        for label, form in DELEGATION_FORMS.items():
             client = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form})
             tables = []
             start = len(server.proxy.exchanges)
@@ -417,6 +602,7 @@ def test_failures(server, observe):
     first = catalog.create_table("fail.t", schema())
     stale = catalog.load_table("fail.t")
     first.update_schema().add_column("x", LongType()).commit()
+    external = server.image.external_issuer
     seen = {
         "create existing namespace": outcome(lambda: catalog.create_namespace("fail")),
         "load missing namespace": outcome(lambda: catalog.load_namespace_properties("missing")),
@@ -434,6 +620,7 @@ def test_failures(server, observe):
         "columns after the refused commit": catalog.load_table("fail.t").schema().column_names,
         "remove a property that is not set": outcome(lambda: catalog.update_namespace_properties("fail", {"zz"})),
         "set and remove the same key": outcome(lambda: catalog.update_namespace_properties("fail", {"a"}, {"a": "c"})),
+        **({"value of that key": catalog.load_namespace_properties("fail").get("a")} if external else {}),
         "empty property update": outcome(lambda: catalog.update_namespace_properties("fail")),
     }
     catalog.drop_table("fail.t")
@@ -528,6 +715,7 @@ def test_format_version_3(server, observe):
     seen = {"create with PyIceberg": outcome(lambda: catalog.create_table("v3.p", schema(), properties=v3))}
     field = {"id": 1, "name": "id", "type": "int", "required": False}
     request = {"name": "t", "schema": {"type": "struct", "schema-id": 0, "fields": [field]}, "properties": v3}
+    request["stage-create"] = False  # the default, but Nessie answers 500 without it
     seen["create without PyIceberg"] = server.raw("POST", "namespaces/v3/tables", request)[0]
     seen["format version of the PyIceberg table"] = catalog.load_table("v3.p").metadata.format_version
     seen["load"] = outcome(lambda: catalog.load_table("v3.t"))
@@ -558,19 +746,21 @@ def test_no_auth(server, observe):
     observe({"credential sent": any(sent)})
 
 
-@pytest.mark.parametrize("server", _params(i for i in IMAGES if i.kind == "polaris"), indirect=True)
+@pytest.mark.parametrize("server", _params(i for i in IMAGES if i.kind != "fixture"), indirect=True)
 def test_auth_modes(server, observe):
     from .recorder import Recorder
 
     same_host = f"{server.proxy.uri}/v1/oauth/tokens"
     credential = "contract-root:sentinel-root-client-secret"
-    scope = "PRINCIPAL_ROLE:ALL"
+    scope = server.scope
     no_auth = {"auth": None}
-    with Recorder(server.proxy.upstream) as issuer:  # the same issuer at another address
-        other_host = f"{issuer.uri}/v1/oauth/tokens"
+    base, slash, path = server.token_url.partition("/v1/" if server.image.kind == "polaris" else "/realms/")
+    working = same_host if server.image.kind == "polaris" else server.token_url
+    with Recorder(base) as issuer:  # the same issuer at another address
+        other_host = f"{issuer.uri}{slash}{path}"
         modes = {
-            "oauth2, same-host issuer": {"auth": oauth2(same_host)},
-            "oauth2, separate issuer": {"auth": oauth2(other_host)},
+            "oauth2, same-host issuer": {"auth": server.login(token_url=same_host)},
+            "oauth2, separate issuer": {"auth": server.login(token_url=other_host)},
             "credential, same-host issuer": {
                 **no_auth,
                 "credential": credential,
@@ -586,15 +776,17 @@ def test_auth_modes(server, observe):
             "credential, no issuer set": {**no_auth, "credential": credential, "scope": scope},
             "static token": {**no_auth, "token": server.token()},
             "none": {"auth": {"type": "noop"}},
-            "oauth2, wrong secret": {"auth": oauth2(same_host, secret="sentinel-wrong")},
+            "oauth2, wrong secret": {"auth": server.login(secret="sentinel-wrong", token_url=working)},
             "credential, wrong secret": {
                 **no_auth,
                 "credential": "contract-root:sentinel-wrong",
                 "scope": scope,
-                "oauth2-server-uri": same_host,
+                "oauth2-server-uri": working,
             },
             "static token, not valid": {**no_auth, "token": "sentinel-wrong"},
         }
+        if server.image.external_issuer:
+            modes["credential, no scope set"] = {**no_auth, "credential": credential, "oauth2-server-uri": working}
         seen = {}
         for name, settings in modes.items():
             issuer.exchanges.clear()
@@ -616,31 +808,56 @@ def _write(server, settings, name) -> dict[str, str]:
     )
 
 
-@pytest.mark.parametrize("server", _params(i for i in IMAGES if i.kind == "polaris"), indirect=True)
+@pytest.mark.parametrize("server", _params(i for i in IMAGES if i.kind != "fixture"), indirect=True)
 def test_denied(server, observe):
     """A principal without any grant."""
     admin = server.catalog()
     admin.create_namespace("denied")
     table = admin.create_table("denied.t", schema())
     admin.create_view("denied.v", schema(), view_version("denied"))
-    login = {"auth": oauth2(f"{server.proxy.uri}/v1/oauth/tokens", *server.denied)}
+    login = {"auth": server.login(*server.denied)}
     start = outcome(lambda: server.catalog(**login))
     seen = {"start": start}
     if start == "ok":
+        first = len(server.proxy.exchanges)
         nobody = server.catalog(**login)
-        seen |= {
-            "list_namespaces": outcome(lambda: nobody.list_namespaces()),
-            "list_tables": outcome(lambda: nobody.list_tables("denied")),
-            "load_table": outcome(lambda: nobody.load_table("denied.t")),
-            "list_views": outcome(lambda: nobody.list_views("denied")),
-            "load_view": outcome(lambda: nobody.load_view("denied.v")),
-            "drop_view": outcome(lambda: nobody.drop_view("denied.v")),
-            "create_table": outcome(lambda: nobody.create_table("denied.x", schema())),
-            "drop_table": outcome(lambda: nobody.drop_table("denied.t")),
-            "drop_namespace": outcome(lambda: nobody.drop_namespace("denied")),
+        nobody_lists = outcome(lambda: nobody.list_namespaces())
+        observe.example(
+            "nessie-0.110.2",
+            "nessie-answers-500-to-a-denied-call",
+            "A principal without any grant lists the namespaces. Nessie answers 500, not 403.",
+            server.proxy.exchanges[first:],
+        )
+        seen |= {"list_namespaces": nobody_lists, **_denied_calls(nobody)}
+    if server.reader[0]:
+        reader = server.catalog(auth=server.login(*server.reader))
+        seen["reader"] = {
+            "list_namespaces": outcome(lambda: reader.list_namespaces()),
+            **_denied_calls(reader),
+            "commit": outcome(lambda: add_columns(reader.load_table("denied.t"))),
+            "metadata unchanged after the commit": (
+                admin.load_table("denied.t").metadata_location == table.metadata_location
+            ),
+            "update_namespace_properties": outcome(
+                lambda: reader.update_namespace_properties("denied", updates={"a": "b"})
+            ),
+            "create_namespace": outcome(lambda: reader.create_namespace("denied2")),
         }
     seen["table unchanged"] = admin.load_table("denied.t").metadata.table_uuid == table.metadata.table_uuid
     observe(seen)
+
+
+def _denied_calls(client) -> dict[str, str]:
+    return {
+        "list_tables": outcome(lambda: client.list_tables("denied")),
+        "load_table": outcome(lambda: client.load_table("denied.t")),
+        "list_views": outcome(lambda: client.list_views("denied")),
+        "load_view": outcome(lambda: client.load_view("denied.v")),
+        "drop_view": outcome(lambda: client.drop_view("denied.v")),
+        "create_table": outcome(lambda: client.create_table("denied.x", schema())),
+        "drop_table": outcome(lambda: client.drop_table("denied.t")),
+        "drop_namespace": outcome(lambda: client.drop_namespace("denied")),
+    }
 
 
 @pytest.mark.parametrize("server", _params([POLARIS_SHORT_TOKENS]), indirect=True)
@@ -648,7 +865,7 @@ def test_long_pause(server, observe):
     """The token expires during a pause, and then PyIceberg writes."""
     issuer = f"{server.proxy.uri}/v1/oauth/tokens"
     clients = {
-        "oauth2": server.catalog(auth=oauth2(issuer)),
+        "oauth2": server.catalog(auth=server.login(token_url=issuer)),
         "legacy credential": server.catalog(
             auth=None,
             credential="contract-root:sentinel-root-client-secret",
