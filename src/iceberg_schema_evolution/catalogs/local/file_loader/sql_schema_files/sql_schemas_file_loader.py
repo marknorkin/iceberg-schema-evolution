@@ -22,15 +22,21 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
     # PASS 1: Load Databases & Collect Tables
     for sql_file in Path(schemas_dir).rglob("*.sql"):
         ddl_sql = sql_file.read_text()
-        identifier = extract_iceberg_object_identifier(ddl_sql)
+        identifier = extract_iceberg_object_identifier(ddl_sql, sql_file)
 
         match identifier.type:
             case IcebergSupportedObjectType.NAMESPACE:
                 # add Databases IMMEDIATELY so they exist for reference later
-                if identifier.db not in result.databases:
-                    result.databases[identifier.db] = LoadedDatabase(
-                        identifier=identifier, file_info=FileInfo(file_path=sql_file, file_content=ddl_sql), tables=[]
+                # Not ignored: an old sqlglot can read two different names as one, and Spark checks only what is loaded.
+                if (first := result.databases.get(identifier.db)) is not None:
+                    files = " and ".join(sorted(str(f) for f in (first.file_info.file_path, sql_file)))
+                    raise ValueError(
+                        f"Database {identifier.fully_qualified_name} is declared in two files: {files}. Keep one of "
+                        "them. If the names in the files differ, use a name without a backslash, or upgrade sqlglot."
                     )
+                result.databases[identifier.db] = LoadedDatabase(
+                    identifier=identifier, file_info=FileInfo(file_path=sql_file, file_content=ddl_sql), tables=[]
+                )
             case IcebergSupportedObjectType.TABLE:
                 # DEFER Tables. Do not process them yet.
                 pending_tables.append((identifier, sql_file, ddl_sql))
