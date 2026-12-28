@@ -30,11 +30,15 @@ EXAMPLE_FIELDS = TRACE_FIELDS - {"source"}
 HOP_BY_HOP = {"connection", "transfer-encoding", "content-length", "host", "keep-alive", "accept-encoding"}
 OMITTED = "<omitted>"
 
-_CREDENTIAL_URL = re.compile(r"://[^/\s\"']*@|[?&](X-Amz-(Signature|Credential|Security-Token)|sig|signature)=", re.I)
+# The path of Nessie's S3 signer holds a signed grant for one table.
+_CREDENTIAL_URL = re.compile(
+    r"://[^/\s\"']*@|[?&](X-Amz-(Signature|Credential|Security-Token)|sig|signature)=|/s3sign/", re.I
+)
 # A cautious guess: each JWT starts with this text (Base64 for `{"`). It finds a cut-off token too, but it also hides
 # ordinary text such as `MickeyJones`. That is acceptable for these test files.
 _JWT_START = "eyJ"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_HASH = re.compile(r"\b[0-9a-f]{64}\b")  # a commit of Nessie
 _LOOPBACK_PORT = re.compile(r"(127\.0\.0\.1|localhost):\d+")
 _MILLIS = re.compile(r"\b1[6-9]\d{11}\b")
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z?")
@@ -98,6 +102,7 @@ def normalize(text: str) -> str:
     """Replace the values that differ on every run, so two recordings can be compared."""
     seen: dict[str, str] = {}
     text = _UUID.sub(lambda m: seen.setdefault(m.group(), f"<uuid-{len(seen) + 1}>"), text)
+    text = _HASH.sub("<hash>", text)
     text = _ISO_TIME.sub("<time>", text)
     return _MILLIS.sub("0", _LOOPBACK_PORT.sub(r"\1:<port>", text))
 

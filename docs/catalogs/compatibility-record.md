@@ -2,7 +2,7 @@
 
 This page records how Apache Iceberg REST catalogs behave with PyIceberg 0.12. The tool does not support REST catalogs yet. The results are input for that work. They describe what happens, not what should happen.
 
-Recorded on 2026-12-27 with PyIceberg 0.12.0, Requests 2.34.2 and urllib3 2.8.0.
+Recorded on 2026-12-27 (fixture, Polaris) and 2026-12-28 (Lakekeeper, Nessie) with PyIceberg 0.12.0, Requests 2.34.2 and urllib3 2.8.0.
 
 ## Servers
 
@@ -12,11 +12,15 @@ Recorded on 2026-12-27 with PyIceberg 0.12.0, Requests 2.34.2 and urllib3 2.8.0.
 | `fixture-unreleased` | `apache/iceberg-rest-fixture:latest`, a development build of Iceberg (revision `810f7d3`) | All, except the check without authentication |
 | `polaris-1.10.0` | `apache/polaris:1.10.0` | All that apply to Polaris |
 | `polaris-1.9.1` | `apache/polaris:1.9.1` | A subset |
+| `lakekeeper-0.15.3` | `quay.io/lakekeeper/catalog:v0.15.3` | All that apply, and five more. See [Gaps](#gaps-for-lakekeeper-and-nessie). |
+| `nessie-0.110.2` | `ghcr.io/projectnessie/nessie:0.110.2` | As for Lakekeeper |
 | `fixture-1.8.1` to `fixture-1.10.0` | The older published tags of the fixture | Only the `add-schema` check |
 
 One more script starts `polaris-1.10.0` with tokens that live 4 seconds (`polaris-1.10.0-short-tokens`).
 
-Polaris runs with its default in-memory metadata store. Polaris says that this store is only for tests. The fixture keeps its catalog in SQLite.
+Polaris runs with its default in-memory metadata store. Polaris says that this store is only for tests. The fixture keeps its catalog in SQLite. Nessie runs with its in-memory version store. Lakekeeper runs with Postgres 17, and with OpenFGA for its grants.
+
+Lakekeeper and Nessie have no token endpoint. Keycloak issues their tokens. Both servers send clients their own address and the address of the store. The recording proxy replaces these two addresses in each answer, so that PyIceberg stays behind the proxy.
 
 The fixture has no published tag for Iceberg 1.11 or 1.12. [`servers.py`](../../testsrc/iceberg_schema_evolution/contract/servers.py) pins each image by digest.
 
@@ -54,71 +58,102 @@ Each run compares the servers with the results and the examples. It also writes 
 4. **PyIceberg repeats a write after 401 or 419.** It repeats each call once, also creates, commits and drops. It repeats no call for another status. (Injected; real server for 401.) Example: [`pyiceberg-repeats-a-write-after-401.json`](examples/pyiceberg-repeats-a-write-after-401.json).
 5. **PyIceberg sets no timeout.** A server that never answers blocks the caller. (Injected.)
 
+6. **PyIceberg 0.12.0 reports a failure for a namespace update that Lakekeeper applied.** Lakekeeper answers 200, but leaves out the field `missing` if no key is missing. The REST specification permits this. PyIceberg 0.12.0 needs the field and raises a Pydantic `ValidationError`. All changes of the request are in the namespace. So a new diff no longer holds these changes. The `main` branch of PyIceberg has a fix (checked on 2026-12-28, not in a script). Example: [`lakekeeper-applies-an-update-that-pyiceberg-reports-as-failed.json`](examples/lakekeeper-applies-an-update-that-pyiceberg-reports-as-failed.json).
+7. **Lakekeeper refuses each request that holds a namespace `location`** (400), also if the value is the stored one. It does not apply the other changes in that request. It adds a `/` to the end of a declared `location`. So if the declared value has no `/`, each new diff sets the `location` again, and no run converges. Example: [`lakekeeper-refuses-a-location-change.json`](examples/lakekeeper-refuses-a-location-change.json).
+8. **Some keys that Lakekeeper and Nessie add cannot be removed.** A removal returns success, but the key is still there. These are `namespace_id` on a Lakekeeper namespace, and `gc.enabled` and `nessie.*` on a Nessie table. A tool that removes undeclared properties never converges, unless it has a rule to keep them.
+9. **`nessie.commit.id` changes by itself.** It names a commit of the branch, not a change of the table. A commit on another table changes it. So a saved plan that holds this value becomes stale after any commit in the catalog.
+10. **Nessie answers 500 to a denied call,** not 403. PyIceberg raises `ServerError`. For a commit, PyIceberg turns a 500 into `CommitStateUnknownException`. No script ran a denied commit on Nessie. Example: [`nessie-answers-500-to-a-denied-call.json`](examples/nessie-answers-500-to-a-denied-call.json).
+11. **Both servers name a Python class that PyIceberg imports.** The `config` of a loaded table holds `py-io-impl=pyiceberg.io.fsspec.FsspecFileIO`, for each form of the delegation header. This class needs the package `s3fs`, which this project does not install. Metadata operations work without it. A read of a file raises `ModuleNotFoundError`. Lakekeeper does not send the key to a principal that may only describe the table.
+12. **Nessie ignores `format-version=3` in a create.** It creates a v2 table and returns success.
+
 No script saw a storage request that was not expected.
 
 ## Results for each open point
 
 | Point | Result |
 |---|---|
-| Form of the delegation header | An empty value (`header.X-Iceberg-Access-Delegation: ""`). All servers under test accept it, and no answer held storage credentials. |
-| Keys that a server owns | Namespace `location` on both servers, and table `created-at` on Polaris. See [Keys that servers add](#keys-that-servers-add). No key changed between two reads that were two seconds apart. |
-| Authentication modes that work | `none` on the fixture. On Polaris: `token`, `credential` and `oauth2`, the last two with an issuer on the same host and on a separate address. No mode is disabled. See the limits in item 2 below. |
+| Form of the delegation header | An empty value (`header.X-Iceberg-Access-Delegation: ""`). All servers under test accept it, and no answer held storage credentials. With an empty value, Lakekeeper and Nessie offer remote signing. The path of the Nessie signer holds a signed grant for the table, so treat it as a secret. |
+| Keys that a server owns | Namespace `location` on all servers, `namespace_id` on Lakekeeper, table `created-at` on Polaris and Nessie, and `nessie.*` on Nessie. See [Keys that servers add](#keys-that-servers-add). No key changed between two reads that were two seconds apart. `nessie.commit.id` changes with each commit in the catalog. |
+| Authentication modes that work | `none` on the fixture. On Polaris: `token`, `credential` and `oauth2`, the last two with an issuer on the same host and on a separate address. No mode is disabled. On Lakekeeper and Nessie: the same three modes, with the token URL of the external issuer. See the limits in item 2 below. |
 | Exception and status of each failure | See [Exceptions](#exceptions). |
-| View listing, and a namespace drop with a view | Both servers list views. Both refuse to drop a namespace that holds a view (409), and the view stays. |
+| View listing, and a namespace drop with a view | All servers list views. All refuse to drop a namespace that holds a view (409), and the view stays. |
 | Oldest fixture that accepts `add-schema` without `last-column-id` | 1.8.1 is the oldest verified fixture version. It is also the oldest published tag. |
 
 ## Checklist
 
 | # | Item | Result | Evidence |
 |---|---|---|---|
-| 1 | Every operation through the public `RestCatalog` class | Works on both servers, with one exception: finding 1. No script uses a private name of the PyIceberg catalog, table, transaction or file classes. A test checks this. | `operations`, `test_the_scripts_use_only_the_public_pyiceberg_api` |
-| 2 | OAuth flows, issuers, token refresh, rejected credential | Both flows work with both issuers: connect, create, load and commit each succeed. After a pause longer than the life of the token, `oauth2` and `credential` continue. A static `token` fails with `UnauthorizedError`. If the server rejects a token before it expires, `credential` logs in again, but `oauth2` repeats the call with the same token and fails (injected). `oauth2` renews a token 60 seconds before it expires (injected). A wrong secret raises `OAuthError` for `credential` and `requests.HTTPError` for `oauth2`. **Limits:** the pause uses tokens that live 4 seconds, so `oauth2` logs in before every call. Only the injected script shows the renewal of a cached token. The separate issuer is the token endpoint of the same Polaris at another port. No external identity provider was tested. | `auth_modes`, `long_pause`, `test_a_token_that_the_server_rejects_once`, `test_oauth2_renews_a_cached_token` |
-| 3 | Effective URI, `prefix` and `warehouse` | Readable from `catalog.uri` and `catalog.properties`. Polaris sets the `prefix`. A changed URI and `warehouse` are injected. | `server_added_keys`, `test_the_effective_settings_are_public` |
-| 4 | Storage requests | None, with S3 on real servers and with S3, GCS and Azure locations (injected). Both kinds of evidence cover: create a table, load it, commit a schema, a partition spec and a property, and drop a table. The injected script also creates a table with a declared location. A control read proves that the listener sees the storage client. The exception is the cleanup in item 13. | `storage`, `test_catalog_operations_send_no_storage_request` |
-| 5 | Forms of the delegation header | The fixture accepts all forms. Polaris accepts an empty value and `none`. The value `none` is not in the REST specification. Other forms give 403 without data rights. With data rights they give 400 here, because the test Polaris has no token service (STS) for storage. So this record does not show a successful delegation. | `delegation_header` |
-| 6 | `add-schema` without `last-column-id` | PyIceberg does not send the field. All nine images accept the commit and compute the right `last-column-id`, also for a nested column. | `add_schema_without_last_column_id` |
-| 7 | Format version 3 | PyIceberg can load, create, change and drop a v3 table, because the server writes the metadata. An upgrade from v2 to v3 raises `ValueError` before a request. | `format_version_3` |
-| 8 | Namespace properties | Absent, null and empty properties load as an empty dictionary (injected). A 406 for an update raises `RESTError` (injected). An update without changes succeeds. | `test_namespace_properties`, `failures` |
-| 9 | Missing or denied endpoints | A call for an endpoint that the server does not list raises `NotImplementedError` without a request. `list_views` returns an empty list instead (injected). Polaris answers 403 for each denied operation: `ForbiddenError`. The catalog object itself can be created without any right. | `denied`, `test_missing_endpoints` |
-| 10 | Pages and names | Both servers split a listing into pages. PyIceberg reads all pages and returns each name once. See [Names](#names). | `listings_and_names` |
+| 1 | Every operation through the public `RestCatalog` class | Works on all servers, with two exceptions: findings 1 and 6. No script uses a private name of the PyIceberg catalog, table, transaction or file classes. A test checks this. | `operations`, `test_the_scripts_use_only_the_public_pyiceberg_api` |
+| 2 | OAuth flows, issuers, token refresh, rejected credential | Both flows work with both issuers: connect, create, load and commit each succeed. After a pause longer than the life of the token, `oauth2` and `credential` continue. A static `token` fails with `UnauthorizedError`. If the server rejects a token before it expires, `credential` logs in again, but `oauth2` repeats the call with the same token and fails (injected). `oauth2` renews a token 60 seconds before it expires (injected). A wrong secret raises `OAuthError` for `credential` and `requests.HTTPError` for `oauth2`. **Limits:** the pause uses tokens that live 4 seconds, so `oauth2` logs in before every call. Only the injected script shows the renewal of a cached token. The separate issuer is the token endpoint of the same Polaris at another port. For Polaris, no external identity provider was tested. **Lakekeeper and Nessie** use Keycloak as an external provider. Without `oauth2-server-uri` or `token_url`, the login fails, because these servers have no token endpoint (404 on Lakekeeper, 501 on Nessie). Set a `scope` for `credential`: PyIceberg sends `catalog` by default, and Keycloak refuses it (`OAuthError`, 400). | `auth_modes`, `long_pause`, `test_a_token_that_the_server_rejects_once`, `test_oauth2_renews_a_cached_token` |
+| 3 | Effective URI, `prefix` and `warehouse` | Readable from `catalog.uri` and `catalog.properties`. Polaris, Lakekeeper and Nessie set the `prefix`. Lakekeeper and Nessie also set the `uri`, from the `Host` header of the request. A changed `warehouse` is injected. | `server_added_keys`, `test_the_effective_settings_are_public` |
+| 4 | Storage requests | None, with S3 on real servers and with S3, GCS and Azure locations (injected). Both kinds of evidence cover: create a table, load it, commit a schema, a partition spec and a property, and drop a table. The injected script also creates a table with a declared location. A control read proves that the listener sees the storage client. The exception is the cleanup in item 13. On Lakekeeper and Nessie the evidence is indirect: the named storage client cannot start without `s3fs`, so a storage request raises an error, and no call did. | `storage`, `test_catalog_operations_send_no_storage_request` |
+| 5 | Forms of the delegation header | The fixture accepts all forms. Polaris accepts an empty value and `none`. The value `none` is not in the REST specification. Other forms give 403 without data rights. With data rights they give 400 here, because the test Polaris has no token service (STS) for storage. So this record does not show a successful delegation. Lakekeeper and Nessie accept all forms. Lakekeeper ignores the header here and always offers remote signing. Nessie offers it for an empty value and for `remote-signing`. A Lakekeeper principal with only the `describe` grant can load a table with each form, and gets no storage settings. | `delegation_header` |
+| 6 | `add-schema` without `last-column-id` | PyIceberg does not send the field. All eleven images accept the commit and compute the right `last-column-id`, also for a nested column. | `add_schema_without_last_column_id` |
+| 7 | Format version 3 | PyIceberg can load, create, change and drop a v3 table, because the server writes the metadata. An upgrade from v2 to v3 raises `ValueError` before a request. Nessie creates a v2 table instead (finding 12). | `format_version_3` |
+| 8 | Namespace properties | Absent, null and empty properties load as an empty dictionary (injected). A 406 for an update raises `RESTError` (injected). An update without changes succeeds, but raises `ValidationError` on Lakekeeper (finding 6). | `test_namespace_properties`, `failures` |
+| 9 | Missing or denied endpoints | A call for an endpoint that the server does not list raises `NotImplementedError` without a request. `list_views` returns an empty list instead (injected). Polaris answers 403 for each denied operation: `ForbiddenError`. The catalog object itself can be created without any right. Lakekeeper hides the warehouse from a principal without any grant: the catalog object fails with `RESTError` (404). With only the `describe` grant, reads work and each write gives 403. Nessie: finding 10. | `denied`, `test_missing_endpoints` |
+| 10 | Pages and names | All servers split a listing into pages. PyIceberg reads all pages and returns each name once. See [Names](#names). | `listings_and_names` |
 | 11 | Sort order | Create and update both work through the public API. | `sort_order` |
 | 12 | Keys that servers add | See [Keys that servers add](#keys-that-servers-add). | `server_added_keys`, `declared_location`, `remove_added_table_properties` |
-| 13 | Cleanup with `write.metadata.delete-after-commit.enabled` | After a commit, PyIceberg sends a `HEAD` for each old metadata file. The file was gone (404), so no `DELETE` followed. If the storage denies the request, PyIceberg logs a warning and the commit succeeds. For Azure without the `adlfs` package, it gives a Python `UserWarning` instead (injected). | `metadata_cleanup`, `test_metadata_cleanup_on_azure_without_its_package` |
+| 13 | Cleanup with `write.metadata.delete-after-commit.enabled` | After a commit, PyIceberg sends a `HEAD` for each old metadata file. The file was gone (404), so no `DELETE` followed. If the storage denies the request, PyIceberg logs a warning and the commit succeeds. For Azure without the `adlfs` package, it gives a Python `UserWarning` instead (injected). Lakekeeper gives the same `UserWarning`, because `s3fs` is missing. Nessie returns no log of old metadata files, so PyIceberg has nothing to delete. | `metadata_cleanup`, `test_metadata_cleanup_on_azure_without_its_package` |
 | 14 | `none` as `noop` | No `Authorization` header is sent. Without an `auth` setting, PyIceberg sends one, also when there is no token. | `no_auth`, `test_noop_sends_no_credential_and_the_default_does` |
 | 15 | Changes to a created table | The schema, the format version (2) and the sort order are as requested. The servers add properties, see below. | `server_added_keys` |
 | 16 | Exception of each failure | See [Exceptions](#exceptions). | `failures`, `denied`, `test_the_exception_of_each_status` |
-| 17 | Views | List, load and drop each work on both servers. `list_tables` does not show a view. | `views` |
+| 17 | Views | List, load and drop each work on all servers. `list_tables` does not show a view. | `views` |
 | 18 | View listings | An empty listing gives an empty list. PyIceberg reads page 2. A 403 raises `ForbiddenError`, also on page 2 (injected). | `views`, `test_view_listings` |
 
 ## Keys that servers add
 
-| Object | Fixture | Polaris |
-|---|---|---|
-| Namespace | `location`. A removal returns success, but the key is still there. | `location`, with a `/` at the end. A removal works, and a table can still be created. |
-| Table | `write.parquet.compression-codec=zstd` | `write.parquet.compression-codec=zstd` and `created-at`. The value of `created-at` is the creation time. |
-| `config` of a loaded table | Nothing | `client.region`, `s3.endpoint`, `s3.path-style-access` |
+| Object | Fixture | Polaris | Lakekeeper | Nessie |
+|---|---|---|---|---|
+| Namespace | `location`. A removal returns success, but the key is still there. | `location`, with a `/` at the end. A removal works, and a table can still be created. | `location`: the root of the warehouse, without a `/`. A removal is refused (400). `namespace_id`: a UUID that a client cannot remove or set. | `location`, with a `/` at the end. A removal returns success, and the default path comes back. |
+| Table | `write.parquet.compression-codec=zstd` | `write.parquet.compression-codec=zstd` and `created-at`. The value of `created-at` is the creation time. | Nothing | `created-at`, `gc.enabled=false`, `nessie.catalog.content-id`, `nessie.commit.id` and `nessie.commit.ref` |
+| `config` of a loaded table | Nothing | `client.region`, `s3.endpoint`, `s3.path-style-access` | `py-io-impl`, `s3.endpoint`, `scan-planning-mode`, and settings for the region, the path style and the signer | `py-io-impl`, `io-impl`, `s3.endpoint`, `client.region`, `s3.path-style-access`, and settings for the signer |
 
-**Removal of the table properties.** A client can remove `created-at` and `write.parquet.compression-codec`. They do not come back after a later commit. So they do not stop convergence. But a tool that removes undeclared properties deletes them in its first run, unless it has a rule to keep them. A client can also set `created-at` to any value, in a create and in a commit.
+**Nessie table keys.** A client can remove and set `created-at`. A removal of `gc.enabled` returns success, but the key is still there. A client can set `gc.enabled`. A removal or a set of a `nessie.*` key returns success and has no effect.
+
+**Removal of the table properties on the fixture and Polaris.** A client can remove `created-at` and `write.parquet.compression-codec`. They do not come back after a later commit. So they do not stop convergence. But a tool that removes undeclared properties deletes them in its first run, unless it has a rule to keep them. A client can also set `created-at` to any value, in a create and in a commit.
 
 **A namespace `location` that the client declares:**
 
-| Declared value | Fixture | Polaris |
-|---|---|---|
-| The default path, without a `/` at the end | Kept | Stored with a `/` at the end. The declared and the stored value always differ. |
-| The default path, with a `/` at the end | Kept | Kept |
-| Another path | Kept | Refused (400), in the default configuration |
+| Declared value | Fixture | Polaris | Lakekeeper (create only) | Nessie |
+|---|---|---|---|---|
+| `<warehouse>/<name>`, without a `/` at the end | Kept | Stored with a `/` at the end. The declared and the stored value always differ. | As Polaris | Kept |
+| `<warehouse>/<name>`, with a `/` at the end | Kept | Kept | Kept | Kept |
+| Another path in the warehouse | Kept | Refused (400), in the default configuration | Stored with a `/` at the end | Kept |
+| A path outside the warehouse | Not tested | Not tested | Refused (400) | Kept, also `gs://` on a server with only S3 settings |
 
-A create and an update give the same results.
+A create and an update give the same results, except on Lakekeeper. Lakekeeper refuses each update or removal of the `location` (finding 7). Nessie accepts each update. The script did not create a table in a namespace with a location outside the warehouse.
+
+## Upper case in keys
+
+| Object | Lakekeeper | Nessie |
+|---|---|---|
+| Namespace | Refuses a key with upper case (400), in a create, an update and a removal | Keeps the case. Two keys that differ only in case are two keys. |
+| Table | Keeps the case. Two keys that differ only in case are two keys. | As for a namespace |
+
+The script did not run on the fixture and Polaris.
+
+## A namespace update that sets and removes keys
+
+| Case | Polaris | Lakekeeper | Nessie |
+|---|---|---|---|
+| Set one key and remove another one | 409. The set is applied, the removal is not. | 200, both applied. PyIceberg raises `ValidationError`. | 200, both applied |
+| Remove a key that does not exist, and set one | 409. The set is applied. | 200, applied, without an exception | 200, applied |
+| Set and remove the same key | 422 | 200, and the set wins. PyIceberg raises `ValidationError`. | 200, and the set wins |
+| Another change next to a refused `location` | Not tested | 400, nothing applied | No request was refused |
+
+The source of Lakekeeper and Nessie suggests one transaction for each request. The results agree with it: no answer left a part of a request applied. The scripts did not break a request on the server in the middle, so they do not prove it.
 
 ## Names
 
-| Name | `fixture-1.10.1` | `fixture-unreleased` | `polaris-1.10.0` |
-|---|---|---|---|
-| Space, Unicode, upper case | Works | Works | Works |
-| Dot in a namespace (`na.me`) | `list_tables` returns the namespace as two levels: `na`, `me` | As 1.10.1 | Works |
-| `/` in a name | Works | Creates the namespace, then answers 400 to every other request | Refused (400) |
-| `%` in a name | Works | As for `/` | Works |
-| Nested namespace | Works. **A drop of the parent succeeds while the child still holds a table.** | Works. Refuses a drop of the parent (409). | Works. Refuses a drop of the parent (409). |
+| Name | `fixture-1.10.1` | `fixture-unreleased` | `polaris-1.10.0` | `lakekeeper-0.15.3` | `nessie-0.110.2` |
+|---|---|---|---|---|---|
+| Space, Unicode, upper case | Works | Works | Works | Works | Works |
+| Dot in a namespace (`na.me`) | `list_tables` returns the namespace as two levels: `na`, `me` | As 1.10.1 | Works | Refused (400) | Works |
+| `/` in a name | Works | Creates the namespace, then answers 400 to every other request | Refused (400) | Works | Works |
+| `%` in a name | Works | As for `/` | Works | Works | Works |
+| Nested namespace | Works. **A drop of the parent succeeds while the child still holds a table.** | Works. Refuses a drop of the parent (409). | Works. Refuses a drop of the parent (409). | As Polaris | As Polaris |
 
 A listing of the top level does not show nested namespaces. A listing of the parent shows them. After the fixture drops the parent, the table in the child still loads. Example: [`fixture-drops-parent-of-a-namespace.json`](examples/fixture-drops-parent-of-a-namespace.json).
 
@@ -145,4 +180,27 @@ So a caller that prints the message can show a server body or the token URL.
 | 500, 502, 504 | `ServerError`. For a commit: `CommitStateUnknownException`. |
 | Connection closed | `requests.ConnectionError`, without a status |
 
-The real servers gave 400, 401, 403, 404, 409 and 422. The other rows are injected.
+The real servers gave 400, 401, 403, 404, 409, 422 and 500. Nessie also gives 501 for its token endpoint (`NotImplementedError`). The other rows are injected.
+
+Lakekeeper and Nessie follow this table, with these exceptions:
+
+- Lakekeeper: `ValidationError` for a namespace update that succeeded (finding 6). It has no status and no cause with a status.
+- Nessie: 500 for a denied call (finding 10).
+- Nessie: `list_tables` and `list_views` of a missing namespace return an empty list. The other servers answer 404.
+- Nessie: 500 for a create of a table without the field `stage-create`. PyIceberg always sends this field. (Checked by hand.)
+
+A drop of a namespace that holds a table, a view or a nested namespace gives `NamespaceNotEmptyError` (409) on both servers.
+
+## Gaps for Lakekeeper and Nessie
+
+| Not run | Why |
+|---|---|
+| `no_auth` | It is for a server without authentication. Both servers run with authentication here. |
+| `long_pause` | It shows how PyIceberg renews a token, not what the server does. It needs one more server with tokens that live 4 seconds. The results of Polaris cover it. |
+| The comparison of data rights and metadata rights in `delegation_header` | It uses the roles of Polaris. For Lakekeeper, the principal with the `describe` grant replaces it. For Nessie, only a principal with all rights ran. |
+| Storage credentials | The S3 store has no token service (STS). Both servers offered remote signing only. |
+| A storage request through the client that the server names | `s3fs` is not a dependency of this project. |
+| A denied commit on Nessie | The principal without grants cannot load a table. |
+| Other settings and backends: soft delete on Lakekeeper, a persistent store on Nessie | Each server runs with one configuration. |
+
+The five more scripts are `namespace_location_changes`, `key_case`, `change_added_keys`, `table_config` and `keys_that_change_with_other_objects`. They run only on these two servers, so the recorded results of the fixture and Polaris stay as they are.

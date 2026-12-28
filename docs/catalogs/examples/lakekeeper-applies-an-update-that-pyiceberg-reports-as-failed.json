@@ -1,0 +1,52 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "POST",
+      "path": "/v1/<uuid-1>/namespaces/props3/properties",
+      "request": {
+        "removals": [
+          "owner"
+        ],
+        "updates": {
+          "new": "1"
+        }
+      },
+      "response": {
+        "removed": [
+          "owner"
+        ],
+        "updated": [
+          "new"
+        ]
+      },
+      "status": 200
+    },
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/<uuid-1>/namespaces/props3",
+      "request": null,
+      "response": {
+        "namespace": [
+          "props3"
+        ],
+        "properties": {
+          "location": "s3://contract/warehouse",
+          "namespace_id": "<uuid-2>",
+          "new": "1",
+          "second": "2"
+        }
+      },
+      "status": 200
+    }
+  ],
+  "server": "lakekeeper-0.15.3",
+  "shows": "Lakekeeper applies the update and answers 200 without `missing`. PyIceberg 0.12.0 needs it, so it raises ValidationError. The next read shows both changes."
+}

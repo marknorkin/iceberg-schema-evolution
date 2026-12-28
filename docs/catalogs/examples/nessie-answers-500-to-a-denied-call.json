@@ -1,0 +1,23 @@
+{
+  "exchanges": [
+    {
+      "credential_sent": true,
+      "headers": {
+        "X-Iceberg-Access-Delegation": ""
+      },
+      "method": "GET",
+      "path": "/v1/main%7Ccontract/namespaces?pageSize=200",
+      "request": null,
+      "response": {
+        "error": {
+          "code": 500,
+          "message": "'READ_ENTRIES' is not allowed for role 'service-account-nobody' on reference 'main'",
+          "type": "AccessCheckException"
+        }
+      },
+      "status": 500
+    }
+  ],
+  "server": "nessie-0.110.2",
+  "shows": "A principal without any grant lists the namespaces. Nessie answers 500, not 403."
+}
