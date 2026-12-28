@@ -60,6 +60,11 @@ class Image:
     short_tokens: bool = False
 
     @property
+    def external_issuer(self) -> bool:
+        """True for a server without a token endpoint: Lakekeeper and Nessie."""
+        return self.kind in ("lakekeeper", "nessie")
+
+    @property
     def reference(self) -> str:
         return f"{REPOSITORIES[self.kind]}:{self.tag}@sha256:{self.digest}"
 
@@ -111,7 +116,7 @@ class Server:
     client: dict[str, Any] = field(default_factory=dict)  # the working client settings
     denied: tuple[str, str] = ("", "")  # a client id and secret without any grant (all except the fixture)
     engine: tuple[str, str] = ("", "")  # one that may read and write table data (Polaris; root may not)
-    reader: tuple[str, str] = ("", "")  # one that may read metadata only (Lakekeeper)
+    reader: tuple[str, str] = ("", "")  # one that may read metadata and not change it (Lakekeeper, Nessie)
     token_url: str = ""  # the token issuer, not through the proxy
     scope: str = POLARIS_SCOPE
     prefix: str = ""  # what the server puts between `/v1/` and the resource
@@ -175,8 +180,7 @@ def running(image: Image):
         server = DockerContainer(image.reference).with_network(network).with_exposed_ports(*{port, health_port})
         for key, value in _environment(image).items():
             server = server.with_env(key, value)
-        external_issuer = image.kind in ("lakekeeper", "nessie")
-        with s3, _keycloak(network) if external_issuer else nullcontext("") as token_url:
+        with s3, _keycloak(network) if image.external_issuer else nullcontext("") as token_url:
             with _lakekeeper_backends(network, server) if image.kind == "lakekeeper" else nullcontext():
                 with server.waiting_for(ready):
                     s3_uri = f"http://{s3.get_container_host_ip()}:{s3.get_exposed_port(9090)}"
@@ -277,6 +281,8 @@ def _environment(image: Image) -> dict[str, str]:
             "quarkus.oidc.client-id": ROOT_ID,
             "nessie.server.authorization.enabled": "true",
             "nessie.server.authorization.rules.root": f"role=='service-account-{ROOT_ID}'",
+            "nessie.server.authorization.rules.reader": "role=='service-account-reader' && op in ['VIEW_REFERENCE', "
+            "'READ_ENTRIES', 'READ_ENTITY_VALUE', 'LIST_COMMIT_LOG', 'READ_CONTENT_KEY']",
             "nessie.catalog.default-warehouse": BUCKET,
             f"nessie.catalog.warehouses.{BUCKET}.location": f"s3://{BUCKET}/warehouse",
             f"{s3}.endpoint": S3_INTERNAL,
@@ -305,7 +311,7 @@ def _client(server: Server, server_uri: str) -> dict[str, Any]:
             "s3.secret-access-key": S3_SECRET,
             "s3.region": "us-east-1",
         }
-    if server.image.kind in ("lakekeeper", "nessie"):
+    if server.image.external_issuer:
         return _client_with_external_issuer(server, server_uri)
     server.token_url = f"{server.proxy.upstream}/v1/oauth/tokens"
     server.prefix = f"{BUCKET}/"
@@ -361,6 +367,7 @@ def _client_with_external_issuer(server: Server, server_uri: str) -> dict[str, A
     server.scope = KEYCLOAK_SCOPE
     server.secrets |= {*KEYCLOAK_CLIENTS.values(), ADMIN_PASSWORD, DATABASE_PASSWORD}
     server.denied = ("nobody", KEYCLOAK_CLIENTS["nobody"])
+    server.reader = ("reader", KEYCLOAK_CLIENTS["reader"])
     if server.image.kind == "lakekeeper":
         _create_warehouse(server, f"{server_uri}/management/v1")
     headers = {"Authorization": f"Bearer {server.token()}"}
@@ -369,7 +376,12 @@ def _client_with_external_issuer(server: Server, server_uri: str) -> dict[str, A
     server.prefix = ({**config["defaults"], **config["overrides"]})["prefix"] + "/"
 
     def through_the_recorders(_method: str, _path: str, answer: Any) -> Any:
-        """Both servers tell clients their own address and the one of the store. Replace them with the recorders."""
+        """
+        Both servers tell clients their own address and the one of the store. Replace them with the recorders.
+
+        If `s3fs` is installed, Nessie refuses to sign the address of the listener (403 "URI not allowed for signing").
+        This replacement causes that answer. Do not record it as a behaviour of Nessie.
+        """
         text = json.dumps(answer).replace(S3_INTERNAL, server.storage.uri)
         return json.loads(text.replace(server.proxy.upstream, server.proxy.uri))
 
@@ -400,7 +412,6 @@ def _create_warehouse(server: Server, management: str) -> None:
     credential = {"type": "s3", "credential-type": "access-key", **keys}
     warehouse = {"warehouse-name": BUCKET, "storage-profile": profile, "storage-credential": credential}
     created = setup("POST", "warehouse", warehouse)
-    server.reader = ("reader", KEYCLOAK_CLIENTS["reader"])
     user = setup("POST", "user", {}, server.token(*server.reader))["id"]
     grant = {"writes": [{"type": "describe", "user": user}]}
     setup("POST", f"permissions/warehouse/{created['warehouse-id']}/assignments", grant)

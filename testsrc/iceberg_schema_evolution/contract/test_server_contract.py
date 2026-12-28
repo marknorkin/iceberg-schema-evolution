@@ -15,7 +15,7 @@ import pytest
 from iceberg_schema_evolution.models import is_refused_table_property
 
 from .recorder import is_sensitive_key
-from .servers import FIXTURE, IMAGES, KEYCLOAK_SCOPE, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, running
+from .servers import FIXTURE, IMAGES, POLARIS_SHORT_TOKENS, SHORT_TOKEN_SECONDS, running
 from .support import (
     add_columns,
     changed_keys,
@@ -41,7 +41,7 @@ main_servers = pytest.mark.parametrize(
 )
 # These have an external token issuer.
 external_issuer_servers = pytest.mark.parametrize(
-    "server", _params(i for i in IMAGES if i.kind in ("lakekeeper", "nessie")), indirect=True
+    "server", _params(i for i in IMAGES if i.external_issuer), indirect=True
 )
 
 
@@ -294,7 +294,7 @@ def test_table_config(server, observe):
     catalog.create_table("conf.t", schema())
     logins = {"all rights": {}}
     if server.reader[0]:
-        logins["describe grant only"] = {"auth": server.login(*server.reader)}
+        logins["reader"] = {"auth": server.login(*server.reader)}
     seen = {}
     for rights, login in logins.items():
         for label, form in (
@@ -373,21 +373,25 @@ def test_storage(server, observe):
     from pyiceberg.io import load_file_io
 
     catalog = server.catalog()
-    catalog.create_namespace("store")
-    catalog.create_table("store.t", schema())
-    table = catalog.load_table("store.t")
-    add_columns(table)
-    table.update_spec().add_identity("name").commit()
-    table.transaction().set_properties(owner="team").commit_transaction()
-    catalog.list_tables("store")
-    catalog.create_table("store.dropped", schema())
-    catalog.drop_table("store.dropped")
+    # PyIceberg turns each error of the cleanup after a commit into a warning.
+    with warnings.catch_warnings(record=True) as given:
+        warnings.simplefilter("always")
+        catalog.create_namespace("store")
+        catalog.create_table("store.t", schema())
+        table = catalog.load_table("store.t")
+        add_columns(table)
+        table.update_spec().add_identity("name").commit()
+        table.transaction().set_properties(owner="team").commit_transaction()
+        catalog.list_tables("store")
+        catalog.create_table("store.dropped", schema())
+        catalog.drop_table("store.dropped")
+    assert [str(w.message) for w in given if issubclass(w.category, UserWarning)] == []
     requests = [f"{e['method']} {e['path']}" for e in server.storage.exchanges]
     assert requests == []
     seen = {"scheme": table.metadata_location.split(":")[0], "storage requests": requests}
     # The listener does see this client: a read of the metadata file reaches it.
     read = outcome(lambda: table.io.new_input(table.metadata_location).open().read())
-    if server.scope == KEYCLOAK_SCOPE:
+    if server.image.external_issuer:
         # The server names a storage client that needs `s3fs`, which is not installed. A storage request of the
         # calls above would raise the same error. Another client shows that the listener works.
         seen["read a file with the storage client that the server names"] = read
@@ -511,7 +515,7 @@ def test_metadata_cleanup(server, observe, caplog):
         "warning": "Failed to delete metadata file" in caplog.text,
         "committed": catalog.load_table("clean.t").properties["n"],
     }
-    if server.scope == KEYCLOAK_SCOPE:
+    if server.image.external_issuer:
         seen["Python warning"] = [str(w.message) for w in given if w.category is UserWarning]
         seen["old metadata files in the log"] = len(catalog.load_table("clean.t").metadata.metadata_log)
     observe(seen)
@@ -533,11 +537,11 @@ def test_delegation_header(server, observe):
     }
     loads = []
     # Root on Lakekeeper and Nessie may do everything.
-    logins = {"all rights" if server.scope == KEYCLOAK_SCOPE else "metadata rights only": {}}
+    logins = {"all rights" if server.image.external_issuer else "metadata rights only": {}}
     if server.engine[0]:
         logins["data rights"] = {"auth": server.login(*server.engine)}
     if server.reader[0]:
-        logins["describe grant only"] = {"auth": server.login(*server.reader)}
+        logins["reader"] = {"auth": server.login(*server.reader)}
     for rights, login in logins.items():
         for label, form in forms.items():
             client = server.catalog(**{**login, "header.X-Iceberg-Access-Delegation": form})
@@ -780,7 +784,7 @@ def test_auth_modes(server, observe):
             },
             "static token, not valid": {**no_auth, "token": "sentinel-wrong"},
         }
-        if server.scope == KEYCLOAK_SCOPE:
+        if server.image.external_issuer:
             modes["credential, no scope set"] = {**no_auth, "credential": credential, "oauth2-server-uri": working}
         seen = {}
         for name, settings in modes.items():
@@ -826,10 +830,13 @@ def test_denied(server, observe):
         seen |= {"list_namespaces": nobody_lists, **_denied_calls(nobody)}
     if server.reader[0]:
         reader = server.catalog(auth=server.login(*server.reader))
-        seen["describe grant only"] = {
+        seen["reader"] = {
             "list_namespaces": outcome(lambda: reader.list_namespaces()),
             **_denied_calls(reader),
             "commit": outcome(lambda: add_columns(reader.load_table("denied.t"))),
+            "metadata unchanged after the commit": (
+                admin.load_table("denied.t").metadata_location == table.metadata_location
+            ),
             "update_namespace_properties": outcome(
                 lambda: reader.update_namespace_properties("denied", updates={"a": "b"})
             ),

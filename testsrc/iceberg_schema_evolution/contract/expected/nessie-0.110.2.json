@@ -222,6 +222,66 @@
         "create": "ok",
         "load": "ok"
       }
+    },
+    "reader: empty": {
+      "header sent": "",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
+    },
+    "reader: none": {
+      "header sent": "none",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
+    },
+    "reader: not set": {
+      "header sent": "vended-credentials",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
+    },
+    "reader: signing": {
+      "header sent": "remote-signing",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
+    },
+    "reader: vending": {
+      "header sent": "vended-credentials",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
+    },
+    "reader: vending and signing": {
+      "header sent": "vended-credentials,remote-signing",
+      "load": "ok",
+      "sensitive config entries": 0,
+      "write": {
+        "commit": "not attempted",
+        "create": "ServerError (HTTP 500)",
+        "load": "not attempted"
+      }
     }
   },
   "denied": {
@@ -234,6 +294,21 @@
     "list_views": "ServerError (HTTP 500)",
     "load_table": "ServerError (HTTP 500)",
     "load_view": "ServerError (HTTP 500)",
+    "reader": {
+      "commit": "CommitStateUnknownException (HTTP 500)",
+      "create_namespace": "ServerError (HTTP 500)",
+      "create_table": "ServerError (HTTP 500)",
+      "drop_namespace": "NamespaceNotEmptyError (HTTP 409)",
+      "drop_table": "ServerError (HTTP 500)",
+      "drop_view": "ServerError (HTTP 500)",
+      "list_namespaces": "ok",
+      "list_tables": "ok",
+      "list_views": "ok",
+      "load_table": "ok",
+      "load_view": "ok",
+      "metadata unchanged after the commit": true,
+      "update_namespace_properties": "ServerError (HTTP 500)"
+    },
     "start": "ok",
     "table unchanged": true
   },
@@ -782,6 +857,22 @@
       "offers remote signing": true
     },
     "all rights: vending": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": false
+    },
+    "reader: empty": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": true
+    },
+    "reader: none": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": false
+    },
+    "reader: signing": {
+      "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
+      "offers remote signing": true
+    },
+    "reader: vending": {
       "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
       "offers remote signing": false
     }

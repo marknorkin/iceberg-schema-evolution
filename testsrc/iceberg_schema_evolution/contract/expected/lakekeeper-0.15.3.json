@@ -199,7 +199,7 @@
         "load": "ok"
       }
     },
-    "describe grant only: empty": {
+    "reader: empty": {
       "header sent": "",
       "load": "ok",
       "sensitive config entries": 0,
@@ -209,7 +209,7 @@
         "load": "not attempted"
       }
     },
-    "describe grant only: none": {
+    "reader: none": {
       "header sent": "none",
       "load": "ok",
       "sensitive config entries": 0,
@@ -219,7 +219,7 @@
         "load": "not attempted"
       }
     },
-    "describe grant only: not set": {
+    "reader: not set": {
       "header sent": "vended-credentials",
       "load": "ok",
       "sensitive config entries": 0,
@@ -229,7 +229,7 @@
         "load": "not attempted"
       }
     },
-    "describe grant only: signing": {
+    "reader: signing": {
       "header sent": "remote-signing",
       "load": "ok",
       "sensitive config entries": 0,
@@ -239,7 +239,7 @@
         "load": "not attempted"
       }
     },
-    "describe grant only: vending": {
+    "reader: vending": {
       "header sent": "vended-credentials",
       "load": "ok",
       "sensitive config entries": 0,
@@ -249,7 +249,7 @@
         "load": "not attempted"
       }
     },
-    "describe grant only: vending and signing": {
+    "reader: vending and signing": {
       "header sent": "vended-credentials,remote-signing",
       "load": "ok",
       "sensitive config entries": 0,
@@ -261,7 +261,7 @@
     }
   },
   "denied": {
-    "describe grant only": {
+    "reader": {
       "commit": "ForbiddenError (HTTP 403)",
       "create_namespace": "ForbiddenError (HTTP 403)",
       "create_table": "ForbiddenError (HTTP 403)",
@@ -273,6 +273,7 @@
       "list_views": "ok",
       "load_table": "ok",
       "load_view": "ok",
+      "metadata unchanged after the commit": true,
       "update_namespace_properties": "ForbiddenError (HTTP 403)"
     },
     "start": "RESTError (HTTP 404)",
@@ -847,19 +848,19 @@
       "Python class that the server names": "pyiceberg.io.fsspec.FsspecFileIO",
       "offers remote signing": true
     },
-    "describe grant only: empty": {
+    "reader: empty": {
       "Python class that the server names": null,
       "offers remote signing": false
     },
-    "describe grant only: none": {
+    "reader: none": {
       "Python class that the server names": null,
       "offers remote signing": false
     },
-    "describe grant only: signing": {
+    "reader: signing": {
       "Python class that the server names": null,
       "offers remote signing": false
     },
-    "describe grant only: vending": {
+    "reader: vending": {
       "Python class that the server names": null,
       "offers remote signing": false
     }
