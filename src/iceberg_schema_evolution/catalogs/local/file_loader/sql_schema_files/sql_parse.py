@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import sqlglot
 from sqlglot import exp
@@ -6,6 +7,7 @@ from sqlglot.dialects.spark import Spark
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.tokens import Token, TokenType
 
+from iceberg_schema_evolution.catalogs.local.file_loader.object_names import check_declared_name
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_NAMESPACE_PROPERTIES,
     CATALOG_MANAGED_TABLE_PROPERTIES,
@@ -21,12 +23,13 @@ class DisallowedDDLError(ValueError):
     """A schema file declares something other than a plain Iceberg database or table."""
 
 
-def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
+def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) -> IcebergIdentifier:
     """
     Parses SQL and returns IcebergIdentifier(catalog_name, schema_name, table_name).
 
     The statement is also checked against an allow-list (see `_check_table_ddl` / `_check_namespace_ddl`): schema
     files are executed by a local Spark session, so they may only declare objects, never run anything.
+    file: the schema file, whose declared name is then checked too (`check_declared_name`).
     """
     _reject_lexer_differences(ddl_sql)
     sql_without_db_properties, db_properties = _split_namespace_properties(ddl_sql)
@@ -51,6 +54,8 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             catalog_name = name_parts[-2] if len(name_parts) > 1 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, None, IcebergSupportedObjectType.NAMESPACE)
             _reject_reserved_namespace("Database", name_parts, name_parts)
+            if file is not None:
+                check_declared_name(file, identifier.type, name_parts)
             _reject_catalog_managed_namespace_properties(db_properties, identifier)
             _check_namespace_ddl(parsed, identifier)
             return identifier
@@ -60,6 +65,8 @@ def extract_iceberg_object_identifier(ddl_sql: str) -> IcebergIdentifier:
             catalog_name = name_parts[-3] if len(name_parts) > 2 else None
             identifier = IcebergIdentifier(catalog_name, schema_name, table_name, IcebergSupportedObjectType.TABLE)
             _reject_reserved_namespace("Table", name_parts, name_parts[:-1])
+            if file is not None:
+                check_declared_name(file, identifier.type, name_parts)
             _reject_catalog_managed_table_clauses(parsed, identifier)
             reject_refused_table_properties(identifier.fully_qualified_name, _key_value_properties(parsed))
             _check_table_ddl(parsed, identifier)
@@ -166,13 +173,6 @@ def _reject_catalog_managed_table_clauses(parsed: exp.Create, identifier: Iceber
             f"Table {name}: TBLPROPERTIES {reserved} are reserved and managed by the catalog; remove them. "
             f"To place tables in a specific location, set LOCATION on the CREATE DATABASE statement."
         )
-
-
-def extract_name_parts(ddl_sql: str) -> list[str]:
-    """Returns every part of the declared name. The identifier holds only the last parts."""
-    parsed = _parse_single_statement(_split_namespace_properties(ddl_sql)[0], ddl_sql)
-    target = parsed.this.this if isinstance(parsed.this, exp.Schema) else parsed.this
-    return [p.name for p in target.parts]
 
 
 def extract_declared_properties(ddl_sql: str) -> dict[str, str]:

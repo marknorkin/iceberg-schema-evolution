@@ -38,6 +38,7 @@ from iceberg_schema_evolution.catalogs.local.local_catalog import (
     load_local_catalog,
 )
 from iceberg_schema_evolution.jars import JarError
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
 
 # Mocked sessions never touch it.
 RUN_DIR = LocalRunDir(Path("/nonexistent/iceberg-schema-evolution-test"))
@@ -420,6 +421,21 @@ def test_local_spark_session_keeps_variable_references_literal(spark_session, so
     assert spark_session.conf.get("spark.sql.variable.substitute") == "false"
 
 
+@pytest.mark.parametrize("object_type", IcebergSupportedObjectType)
+def test_apply_declared_ddl_locally_refuses_a_name_that_spark_reads_differently(
+    spark_session, source_test_catalog_name, unique_db_name, object_type
+):
+    is_table = object_type is IcebergSupportedObjectType.TABLE
+    name = f"{source_test_catalog_name}.{unique_db_name}" + (".t" if is_table else "")
+    ddl = f"CREATE TABLE {name} (id INT) USING iceberg" if is_table else f"CREATE DATABASE {name}"
+    read_by_loader = IcebergIdentifier(source_test_catalog_name, "other", "t" if is_table else None, object_type)
+
+    with pytest.raises(DisallowedDDLError, match=rf"\(in wrong\.sql\): Spark reads the name as {name}\."):
+        apply_declared_ddl_locally(spark_session, ddl, (read_by_loader, Path("wrong.sql")))
+
+    assert not spark_session.catalog.databaseExists(f"{source_test_catalog_name}.{unique_db_name}")
+
+
 def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_session, source_test_catalog_name):
     # given: a statement Spark would execute as a query
     ddl = f"CREATE TABLE {source_test_catalog_name}.no_such_db.t USING iceberg AS SELECT 1 AS id"
@@ -521,6 +537,7 @@ def _fake_create_table(spec_fields: list[str], column) -> mock.Mock:
         "org.apache.spark.sql.catalyst.plans.logical.CreateTable",
         ["name", "columns", "tableSchema", "partitioning", "tableSpec", "ignoreIfExists"],
     )
+    plan.name.return_value.nameParts.return_value = _FakeSeq(["db", "t"])
     plan.tableSpec.return_value = spec
     plan.columns.return_value = _FakeSeq([column])
     plan.partitioning.return_value = _FakeSeq([])

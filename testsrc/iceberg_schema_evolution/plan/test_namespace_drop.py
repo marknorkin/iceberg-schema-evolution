@@ -47,6 +47,7 @@ class Tool:
         (self.schemas / "customers.sql").write_text(
             f"CREATE TABLE {KEPT}.customers (id BIGINT, name STRING) USING iceberg"
         )
+        self.spark = None  # if set, the run materializes the schema files with it, and `local` must read its catalog
         self.local = self.open("local")
         self.other = self.open("target")
         for catalog, schema in ((self.local, SCHEMA_WITH_NAME), (self.other, SCHEMA)):
@@ -125,8 +126,9 @@ class Tool:
         with self.monkeypatch.context() as m, pytest.raises(SystemExit) as exit_info:
             m.setattr(main_module, "setup_logging", lambda _level: None)
             m.setattr(main_module, "shared_console", out)
-            m.setattr(main_module, "create_spark_session", lambda *_: nullcontext())
-            m.setattr(main_module, "materialize_local_state", lambda *_: None)
+            m.setattr(main_module, "create_spark_session", lambda *_: nullcontext(self.spark))
+            if self.spark is None:
+                m.setattr(main_module, "materialize_local_state", lambda *_: None)
             m.setattr(main_module, "load_local_catalog", lambda *_: self.local)
             m.setattr(main_module, "_init_target_catalog", lambda _args: target or self.open("target"))
             m.setattr(main_module, "_report_changes", report_then_interfere)
@@ -166,7 +168,11 @@ def test_dry_run_lists_the_tables_and_the_saved_plan_holds_their_uuids(tool):
 
     assert "tables" not in _drop_entry(tool.save_plan())
     assert _drop_entry(tool.save_plan("--allow-drops"))["tables"] == [
-        {"name": f"{OLD}.{t}", "uuid": str(tool.other.load_table(f"{OLD}.{t}").metadata.table_uuid)}
+        {
+            "name": f"{OLD}.{t}",
+            "identifier": [OLD, t],
+            "uuid": str(tool.other.load_table(f"{OLD}.{t}").metadata.table_uuid),
+        }
         for t in ("t1", "t2")
     ]
 

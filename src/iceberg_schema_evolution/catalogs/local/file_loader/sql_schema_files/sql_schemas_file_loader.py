@@ -6,11 +6,9 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
-from iceberg_schema_evolution.catalogs.local.file_loader.object_names import check_declared_name
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
     extract_declared_properties,
     extract_iceberg_object_identifier,
-    extract_name_parts,
 )
 from iceberg_schema_evolution.models import IcebergSupportedObjectType
 
@@ -24,8 +22,7 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
     # PASS 1: Load Databases & Collect Tables
     for sql_file in Path(schemas_dir).rglob("*.sql"):
         ddl_sql = sql_file.read_text()
-        identifier = extract_iceberg_object_identifier(ddl_sql)
-        check_declared_name(sql_file, identifier.type, extract_name_parts(ddl_sql))
+        identifier = extract_iceberg_object_identifier(ddl_sql, sql_file)
 
         match identifier.type:
             case IcebergSupportedObjectType.NAMESPACE:

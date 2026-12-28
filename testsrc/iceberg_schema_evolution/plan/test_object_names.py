@@ -10,6 +10,9 @@ from unittest.mock import patch
 import pytest
 from pyiceberg.exceptions import NoSuchTableError
 
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
+    extract_iceberg_object_identifier,
+)
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType, qualified_name
 from testsrc.iceberg_schema_evolution.plan.test_namespace_drop import KEPT, SCHEMA, SCHEMA_WITH_NAME, Tool
 
@@ -110,6 +113,11 @@ SQL_FILES = [
     pytest.param("CREATE DATABASE local_iceberg.na.me", "Database local_iceberg.na.me", id="nested_after_the_prefix"),
     pytest.param("CREATE TABLE na.`me.orders` (id INT) USING iceberg", f"Table {SHOWN}", id="table_with_a_dot"),
     pytest.param("CREATE TABLE na.me.orders (id INT) USING iceberg", "Table na.me.orders", id="table_in_nested"),
+    pytest.param(
+        "CREATE TABLE local_iceberg.na.me.orders (id INT) USING iceberg",
+        "Table local_iceberg.na.me.orders",
+        id="table_with_four_parts",
+    ),
     pytest.param("CREATE DATABASE `na `", 'Database "na "', id="whitespace_at_the_end"),
     pytest.param("CREATE DATABASE ` na`", 'Database " na"', id="whitespace_at_the_start"),
     pytest.param("CREATE TABLE `na `.t (id INT) USING iceberg", 'Table "na ".t', id="table_in_such_a_namespace"),
@@ -211,7 +219,7 @@ def test_a_namespace_that_holds_only_the_table_with_the_dot_is_dropped(tool, sav
     tool.create_na(DOTTED)
     if saved:
         drop = next(p for p in tool.save_plan("--allow-drops")["plans"] if p["action"] == "DROP")
-        assert drop["tables"] == [{"name": SHOWN, "uuid": tool.uuid(DOTTED)}]
+        assert drop["tables"] == [{"name": SHOWN, "identifier": list(DOTTED), "uuid": tool.uuid(DOTTED)}]
 
     code, text = tool.apply_saved("--allow-drops") if saved else tool.run("apply", "--allow-drops")
 
@@ -219,6 +227,43 @@ def test_a_namespace_that_holds_only_the_table_with_the_dot_is_dropped(tool, sav
     assert f"- table {SHOWN}\n" in text
     assert tool.other.list_namespaces() == [(KEPT,)]
     assert tool.names() == ([(KEPT, "customers")], [("prod", KEPT, "team", "data")])
+
+
+@pytest.mark.parametrize("new_name", ['"orders "', "orders2", "orders"])
+def test_a_renamed_table_makes_the_saved_plan_of_a_namespace_drop_stale(tool, new_name):
+    """A rename keeps the UUID, so the plan must also hold the exact name."""
+    tool.create_na(("na", "orders "))
+    tool.save_plan("--allow-drops")
+    tool.other.rename_table(("na", "orders "), ("na", new_name))
+
+    tool.assert_saved_plan_refused("Saved plan is stale", "differences in: na")
+
+
+# --- Names that sqlglot and Spark can read differently ---------------------------------------------------------------
+
+
+def test_a_declared_table_with_backslashes_in_its_name_is_never_dropped(
+    tool, spark_session, source_ice_catalog, unique_db_name
+):
+    """sqlglot 28.5 reads two backslashes in a quoted name as one, and Spark keeps both. Newer versions agree."""
+    tool.spark, tool.local = spark_session, source_ice_catalog
+    for file in tool.schemas.iterdir():
+        file.unlink()
+    tables = [(unique_db_name, name) for name in ("a\\z", "a\\\\z")]
+    (tool.schemas / "db.sql").write_text(f"CREATE DATABASE {unique_db_name}")
+    tool.other.create_namespace((unique_db_name,))
+    for i, table in enumerate(tables):
+        (tool.schemas / f"t{i}.sql").write_text(f"CREATE TABLE {unique_db_name}.`{table[1]}` (id BIGINT) USING iceberg")
+        tool.other.create_table(table, SCHEMA)
+    uuids = [tool.uuid(t) for t in tables]
+    names_differ = extract_iceberg_object_identifier("CREATE DATABASE `a\\\\z`").db != "a\\\\z"
+
+    code, text = tool.run("apply", "--allow-drops")
+
+    assert code == (1 if names_differ else 0), text
+    if names_differ:
+        assert f"(in {tool.schemas / 't1.sql'}): Spark reads the name as {unique_db_name}.a\\\\z" in text
+    assert [tool.uuid(t) for t in tables] == uuids
 
 
 # --- A nested namespace ----------------------------------------------------------------------------------------------
@@ -410,7 +455,9 @@ def test_a_listing_with_another_shape_stops_the_run(tool, declared, listed):
     [
         (("na", "orders"), "na.orders"),
         (("n a", "my-orders"), "n a.my-orders"),
-        (('n"a', "orders"), 'n"a.orders'),
+        (('n"a', "orders"), '"n""a".orders'),
+        (("na", "orders "), 'na."orders "'),
+        (("na", '"orders "'), 'na."""orders """'),
         (DOTTED, SHOWN),
         (NESTED, "na.me.orders"),
         (("na ",), '"na "'),

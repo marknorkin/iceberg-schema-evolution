@@ -93,11 +93,12 @@ def qualified_name(parts: Iterable[str]) -> str:
     """
     The name of an object for the output and the plan file, never for a PyIceberg call.
 
-    A part that is empty, or holds a dot or whitespace at its start or end, is in double quotes: na."me.orders" is not
-    na.me.orders.
+    A part that is empty, or holds a dot, a double quote, or whitespace at its start or end, is in double quotes:
+    na."me.orders" is not na.me.orders. A double quote is doubled, so two different names never look the same.
     """
     return ".".join(
-        '"' + p.replace('"', '""') + '"' if not p or "." in p or has_outer_whitespace(p) else p for p in parts
+        '"' + p.replace('"', '""') + '"' if not p or "." in p or '"' in p or has_outer_whitespace(p) else p
+        for p in parts
     )
 
 

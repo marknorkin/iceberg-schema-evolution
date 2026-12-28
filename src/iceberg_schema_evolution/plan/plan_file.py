@@ -31,7 +31,7 @@ from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 # Bump on any change to what the file holds or how it is rendered. Files of another version are refused.
-# 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP. 4: quoted parts in the table names.
+# 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP. 4: quoted table names, and their parts.
 PLAN_FILE_FORMAT_VERSION = 4
 # A plan file is read before anything else is done: refuse a huge one rather than parse it.
 MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
@@ -203,7 +203,9 @@ def _plan_entry(plan: EvolutionPlan, allow_drops: bool) -> dict[str, Any]:
             entry["current"] = _metadata(plan.current_metadata)
             # Without --allow-drops the namespace is skipped, so a change to its tables does not make the plan stale.
             if allow_drops and ident.type == IcebergSupportedObjectType.NAMESPACE:
-                entry["tables"] = [{"name": t.name, "uuid": t.uuid} for t in plan.namespace_tables]
+                entry["tables"] = [
+                    {"name": t.name, "identifier": list(t.identifier), "uuid": t.uuid} for t in plan.namespace_tables
+                ]
     return entry
 
 

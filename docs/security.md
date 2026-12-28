@@ -23,7 +23,7 @@ for the CI system.
 | PyIceberg and the catalog | The catalog protocol and login. Safe class loading. Storage credentials. The security of the catalog server. |
 
 **Dropped namespaces.** The `dry-run` output lists the tables of each namespace to drop. With `--allow-drops`, the
-saved plan also holds the name and the UUID of each table. Iceberg writes the UUID when it creates the table. Before
+saved plan also holds the exact name and the UUID of each table. Iceberg writes the UUID when it creates the table. Before
 the first write, `apply` reads the tables again. If a table was added, removed or created again under the same name,
 `apply` changes nothing and exits 1. Then `apply` drops only the listed tables. If another table appears during the
 drop, that table and the namespace stay, and the run fails.
@@ -121,6 +121,8 @@ The tool narrows what a schema file can do:
   such as `_schema_evolution.db.t`.
 - **Ambiguous names.** A schema file is rejected before Spark starts if it declares a database or a table with a dot in
   its name, a nested namespace, or a database name that starts or ends with whitespace. The error names the file.
+  sqlglot and Spark can also read one name differently: sqlglot 28.5 reads two backslashes in a quoted name as one. The
+  tool compares both readings before it runs a statement locally, and stops if they differ.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
   process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
   starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python
