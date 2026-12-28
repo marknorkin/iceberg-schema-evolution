@@ -393,7 +393,8 @@ def test_storage(server, observe):
     read = outcome(lambda: table.io.new_input(table.metadata_location).open().read())
     if server.image.external_issuer:
         # The server names a storage client that needs `s3fs`, which is not installed. A storage request of the
-        # calls above would raise the same error. Another client shows that the listener works.
+        # calls above would raise the same error, or give a warning in the cleanup after a commit. Another client
+        # shows that the listener works.
         seen["read a file with the storage client that the server names"] = read
         settings = {**server.client, "s3.endpoint": server.storage.uri, "s3.region": "us-east-1"}
         outcome(lambda: load_file_io(settings).new_input(table.metadata_location).open().read())
