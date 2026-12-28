@@ -32,6 +32,15 @@ With `--allow-drops`, the tool refuses the drop if the namespace holds an object
 object that it cannot read as a table, or a table without a stored UUID. Format v1 does not require a UUID. A plain
 `dry-run` shows the problem. `dry-run --plan-out` and `apply` exit 1, save no plan and change nothing.
 
+The same refusal applies in two more cases, because PyIceberg would change another object or delete too much:
+
+- **A nested namespace.** PyIceberg drops the parent `legacy` while `legacy.sub` exists, and deletes the properties of
+  `legacy`. The tool lists the nested namespaces while it plans, and again before the first write.
+- **Whitespace at the start or the end of a namespace name.** PyIceberg removes it on a JDBC catalog. A drop of `"na "`
+  would then delete the properties of `na`. The tool never gives PyIceberg such a name.
+
+If the catalog lists a table with a name outside the requested namespace, every run stops before the first write.
+
 **Known limits.**
 
 - **Hidden views.** On PyIceberg 0.12, the tool cannot see a view in a JDBC catalog. The view stays in the catalog, but
@@ -41,10 +50,10 @@ object that it cannot read as a table, or a table without a stored UUID. Format 
   check before the first write, `apply` drops the new table. Stop the other jobs that write to the namespace first.
 - **Single tables.** For a table that is dropped from a declared namespace, the saved plan holds its schema and
   properties, but not its UUID. So `apply --plan` does not detect a new table with the same name and the same metadata.
-- **Nested namespaces.** The tool does not see the tables of a nested namespace such as `legacy.sub`. The plan for the
-  parent namespace `legacy` can say "no tables are visible", also if the catalog holds only `legacy.sub`. `apply` then
-  deletes the properties of `legacy`, if it has any, and reports success. The nested tables stay, so the catalog still
-  lists `legacy`, and the next dry-run plans the same drop again.
+- **Nested namespaces.** The check for nested namespaces and the drop are separate calls. If another job creates
+  `legacy.sub` after the check before the first write, `apply` can still delete the properties of `legacy`. On Postgres,
+  PyIceberg also cannot list the nested namespaces of a namespace with a backslash in its name, so the check does not
+  find them. Do not drop such a namespace with the tool if it can contain a nested namespace.
 
 The tool uses only the public PyIceberg API. It does not work around a PyIceberg security defect with private methods,
 because any PyIceberg release can change them. When PyIceberg releases a fix, upgrade to that release. An upgrade can
@@ -109,6 +118,8 @@ The tool narrows what a schema file can do:
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
+- **Ambiguous names.** A schema file is rejected before Spark starts if it declares a database or a table with a dot in
+  its name, a nested namespace, or a database name that starts or ends with whitespace. The error names the file.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
   process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
   starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python

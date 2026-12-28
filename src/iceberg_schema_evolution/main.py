@@ -9,7 +9,7 @@ from pyiceberg.exceptions import NoSuchNamespaceError
 from rich.console import Console
 
 from iceberg_schema_evolution import termination
-from iceberg_schema_evolution.catalogs.local.config import local_run_dir
+from iceberg_schema_evolution.catalogs.local.config import LOCAL_ICEBERG_CATALOG_NAME, local_run_dir
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files import yaml_schemas_file_loader
@@ -32,8 +32,6 @@ from iceberg_schema_evolution.plan.apply import db_apply, table_apply
 from iceberg_schema_evolution.plan.dry_run.diff_print import print_visual_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
-
-LOCAL_ICEBERG_CATALOG_NAME = "local_iceberg"
 
 logger = logging.getLogger(__name__)
 
@@ -289,14 +287,14 @@ def _report_partial_apply(
 def _handle_create(catalog, plan: EvolutionPlan):
     meta = plan.desired_metadata
     if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-        catalog.create_namespace(plan.identifier.db, properties=meta.properties)
+        catalog.create_namespace(plan.identifier.path, properties=meta.properties)
     else:
         # The format version is a metadata field; PyIceberg takes it from the 'format-version' property on create
         properties = dict(meta.properties)
         if meta.format_version is not None:
             properties[FORMAT_VERSION_PROPERTY] = str(meta.format_version)
         catalog.create_table(
-            identifier=plan.identifier.fully_qualified_name,
+            identifier=plan.identifier.path,
             schema=meta.schema,
             partition_spec=meta.partition_spec,
             sort_order=meta.sort_order,
@@ -309,7 +307,7 @@ def _handle_update(catalog, plan: EvolutionPlan, allow_drops: bool, allow_format
         db_apply.apply_diff_to_database(catalog, plan.identifier.db, plan.database_diff)
     else:
         # The table as planned: its transaction then fails if the schema or spec changed since it was diffed.
-        table = plan.target_table or catalog.load_table(plan.identifier.fully_qualified_name)
+        table = plan.target_table or catalog.load_table(plan.identifier.path)
         table_apply.apply_diff_to_table(table, plan.table_diff, allow_drops, allow_format_upgrade)
 
 
@@ -320,7 +318,7 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
         return
 
     if plan.identifier.type == IcebergSupportedObjectType.TABLE:
-        catalog.drop_table(plan.identifier.fully_qualified_name)
+        catalog.drop_table(plan.identifier.path)
     elif plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
         # PyIceberg refuses to drop a namespace that is not empty, so the planned tables go first. An error from a
         # table drop must stop here: `drop_namespace` would delete the namespace's properties. If another job added a
@@ -334,7 +332,7 @@ def _handle_drop(catalog, plan: EvolutionPlan, allow_drops: bool, console: Conso
                 dropped_tables.append(table.name)
 
         try:
-            catalog.drop_namespace(plan.identifier.db)
+            catalog.drop_namespace(plan.identifier.path)
         except NoSuchNamespaceError:
             # A JDBC catalog stops listing a namespace without properties when its last table is dropped.
             if not tables:

@@ -3,7 +3,11 @@ from dataclasses import replace
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 
-from iceberg_schema_evolution.catalogs.common_catalog_functions import extract_full_metadata, table_metadata
+from iceberg_schema_evolution.catalogs.common_catalog_functions import (
+    extract_full_metadata,
+    list_table_identifiers,
+    table_metadata,
+)
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
     LoadedDatabase,
     LoadedDDLs,
@@ -17,7 +21,9 @@ from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergMetadata,
     IcebergSupportedObjectType,
+    has_outer_whitespace,
     is_reserved_namespace,
+    qualified_name,
 )
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff, calculate_database_diff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, calculate_table_diff
@@ -70,6 +76,15 @@ def build_evolution_plans(
         if remote_db not in local_db_names:
             # The DB exists in Target but not in Local YAML -> add to plan for Dropping
             ident = IcebergIdentifier(catalog=None, db=remote_db, table=None, type=IcebergSupportedObjectType.NAMESPACE)
+            if has_outer_whitespace(remote_db):
+                # No lookup by this name, not even for its metadata: PyIceberg would read another namespace.
+                error = (
+                    f"{qualified_name((remote_db,))}: the name starts or ends with whitespace, and PyIceberg would "
+                    "act on another namespace"
+                )
+                plans.append(EvolutionPlan(identifier=ident, action=PlanAction.DROP, errors=[error]))
+                continue
+
             current_meta = extract_full_metadata(target_catalog, ident)
             tables, errors = read_namespace_tables(target_catalog, remote_db)
 
@@ -110,9 +125,7 @@ def _sync_tables_in_database(
 
     # 2. Identify Target Tables
     if db_exists_in_target:
-        tables = target.list_tables(loaded_db.identifier.db)
-        # Normalize: list_tables returns identifiers (namespace, name)
-        remote_table_names = {t[1] for t in tables}
+        remote_table_names = {name for _, name in list_table_identifiers(target, loaded_db.identifier.db)}
     else:
         remote_table_names = set()
 
@@ -176,7 +189,7 @@ def _keep_namespace_listed(target_catalog: Catalog, db_name: str, diff: Database
     remain, because a concurrent run can remove those.
     """
     # Not the extracted metadata: that leaves out the catalog-managed properties, and `exists` is one of them.
-    if NAMESPACE_EXISTS_PROPERTY not in target_catalog.load_namespace_properties(db_name):
+    if NAMESPACE_EXISTS_PROPERTY not in target_catalog.load_namespace_properties((db_name,)):
         diff.properties_to_set[NAMESPACE_EXISTS_PROPERTY] = "true"
         diff.has_changes = True
 
@@ -189,7 +202,7 @@ def _create_table_plan(
     _check_target_can_write_format_version(table_ident, desired_meta.format_version)
 
     try:
-        target_table = target_catalog.load_table(f"{table_ident.db}.{table_ident.table}")
+        target_table = target_catalog.load_table(table_ident.path)
         current_meta = table_metadata(target_table)
         declared = _as_declared(desired_meta, loaded_table.declared_properties)
         # An existing table only changes version when its file declares one.

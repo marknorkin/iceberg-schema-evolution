@@ -84,6 +84,20 @@ class IcebergSupportedObjectType(StrEnum):
     TABLE = "TABLE"
 
 
+def has_outer_whitespace(name: str) -> bool:
+    """PyIceberg trims the namespace name on a JDBC catalog, also in a tuple, and then acts on another namespace."""
+    return name != name.strip()
+
+
+def qualified_name(parts: Iterable[str]) -> str:
+    """
+    The name of an object for the output and the plan file, never for a PyIceberg call.
+
+    A part that holds a dot, or whitespace at its start or end, is in double quotes: na."me.orders" is not na.me.orders.
+    """
+    return ".".join('"' + p.replace('"', '""') + '"' if "." in p or has_outer_whitespace(p) else p for p in parts)
+
+
 @dataclass(frozen=True)
 class IcebergIdentifier:
     catalog: str | None
@@ -93,14 +107,21 @@ class IcebergIdentifier:
     type: IcebergSupportedObjectType
 
     @property
-    def fully_qualified_name(self):
+    def path(self) -> tuple[str, ...]:
+        """The identifier for PyIceberg. Never give it a string: PyIceberg splits a string at each dot."""
         match self.type:
             case IcebergSupportedObjectType.NAMESPACE:
-                return f"{self.catalog}.{self.db}" if self.catalog else self.db
+                return (self.db,)
             case IcebergSupportedObjectType.TABLE:
-                return f"{self.catalog}.{self.db}.{self.table}" if self.catalog else f"{self.db}.{self.table}"
+                return (self.db, self.table)
             case _:
                 raise ValueError(f"Unsupported object type: {self.type}")
+
+    @property
+    def fully_qualified_name(self) -> str:
+        """The name for the output."""
+        parts = (self.catalog, *self.path) if self.catalog else self.path
+        return qualified_name(str(p) for p in parts)
 
 
 @dataclass

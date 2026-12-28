@@ -2,12 +2,14 @@
 Binds the drop of a namespace to the tables that the plan lists.
 
 PyIceberg drops only an empty namespace, so apply drops its tables first. The plan holds each of these tables with its
-UUID, and apply drops no other table.
+UUID, and apply drops no other table. A nested namespace blocks the drop: PyIceberg checks only for tables, and would
+delete the properties of the parent.
 """
 
 from pyiceberg.catalog import Catalog
 
-from iceberg_schema_evolution.models import IcebergSupportedObjectType
+from iceberg_schema_evolution.catalogs.common_catalog_functions import UnexpectedListingError, list_table_identifiers
+from iceberg_schema_evolution.models import IcebergSupportedObjectType, qualified_name
 from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
 
 
@@ -17,18 +19,24 @@ class NamespaceDropError(Exception):
 
 def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[NamespaceTable], list[str]]:
     """
-    Returns the tables of the namespace, sorted by name, and one error for each object that apply cannot drop safely.
+    Returns the tables of the namespace, sorted by name, and one error for each object that blocks the drop.
 
     The errors are returned, not raised: they block a drop, but a run without --allow-drops skips it.
     """
     try:
-        identifiers = sorted(catalog.list_tables(namespace))
+        identifiers = sorted(list_table_identifiers(catalog, namespace))
+    except UnexpectedListingError:
+        raise
     except Exception as e:
-        return [], [f"{namespace}: its tables cannot be listed ({_summary(e)})"]
+        return [], [f"{qualified_name((namespace,))}: its tables cannot be listed ({_summary(e)})"]
+    try:
+        nested = sorted(catalog.list_namespaces((namespace,)))
+    except Exception as e:
+        return [], [f"{qualified_name((namespace,))}: its nested namespaces cannot be listed ({_summary(e)})"]
 
-    tables, errors = [], []
+    tables, errors = [], [f"{qualified_name(n)}: is a nested namespace" for n in nested]
     for identifier in identifiers:
-        name = ".".join(identifier)
+        name = qualified_name(identifier)
         try:
             metadata = catalog.load_table(identifier).metadata
         except Exception as e:  # any type: PyIceberg before 0.12 lists a view as a table, and fails with a KeyError
@@ -43,15 +51,15 @@ def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[Namesp
 
 
 def check_drops_are_possible(plans: list[EvolutionPlan]) -> None:
-    """Fails if a namespace to drop holds an object that the tool cannot read or identify."""
+    """Fails if the tool cannot drop a namespace safely."""
     errors = [error for plan in _namespace_drops(plans) for error in plan.errors]
     if errors:
         raise NamespaceDropError(
-            "Cannot drop a namespace that holds an object the tool cannot identify:\n  "
+            "Cannot drop a namespace safely:\n  "
             + "\n  ".join(errors)
-            + "\nNothing was applied, and no plan was saved. The object can be a view, or a table whose metadata file "
-            "is missing or not accessible. Fix the access and run again. If nobody needs the object, remove it with "
-            "another catalog client first."
+            + "\nNothing was applied, and no plan was saved. An object that cannot be read can be a view, or a table "
+            "whose metadata file is missing or not accessible. Fix the access and run again. If nobody needs the "
+            "object or the namespace, remove it with another catalog client first."
         )
 
 
@@ -63,7 +71,8 @@ def check_tables_are_unchanged(catalog: Catalog, plans: list[EvolutionPlan]) -> 
         changed = sorted({t.name for t in planned.symmetric_difference(tables)})
         if changed or errors:
             raise NamespaceDropError(
-                f"The tables of namespace {plan.identifier.db} are not the planned ones, or cannot be read:\n  "
+                f"The tables of namespace {plan.identifier.fully_qualified_name} are not the planned ones, "
+                "or it cannot be dropped safely:\n  "
                 + "\n  ".join(errors or changed)
                 + "\nNothing was applied. Run dry-run again and review the new plan."
             )

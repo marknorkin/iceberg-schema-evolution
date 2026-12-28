@@ -703,7 +703,7 @@ def test_execute_plans_prints_the_applied_name_literally():
     text = out.export_text()
     assert f"Applying DROP on db.{IDENT_SHOWN}... DONE" in text
     assert "\x1b" not in text
-    catalog.drop_table.assert_called_once_with(f"db.{IDENT_WITH_MARKUP}")
+    catalog.drop_table.assert_called_once_with(("db", IDENT_WITH_MARKUP))
 
 
 def test_recursive_namespace_drop_prints_the_database_name_literally():
@@ -718,7 +718,7 @@ def test_recursive_namespace_drop_prints_the_database_name_literally():
     text = out.export_text()
     assert f"Recursively dropping 1 tables in {IDENT_SHOWN}..." in text
     assert "\x1b" not in text
-    catalog.drop_namespace.assert_called_once_with(IDENT_WITH_MARKUP)
+    catalog.drop_namespace.assert_called_once_with((IDENT_WITH_MARKUP,))
 
 
 def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monkeypatch):

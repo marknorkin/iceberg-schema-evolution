@@ -25,14 +25,14 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
-from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType, qualified_name
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 # Bump on any change to what the file holds or how it is rendered. Files of another version are refused.
-# 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP.
-PLAN_FILE_FORMAT_VERSION = 3
+# 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP. 4: quoted parts in the table names.
+PLAN_FILE_FORMAT_VERSION = 4
 # A plan file is read before anything else is done: refuse a huge one rather than parse it.
 MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
 
@@ -415,6 +415,6 @@ def _object_name(entry: Any) -> str:
     db, table = obj.get("database"), obj.get("table")
     if not isinstance(db, str) or not (table is None or isinstance(table, str)):
         return "<unreadable entry>"
-    name = f"{db}.{table}" if table is not None else db
+    name = qualified_name((db, table) if table is not None else (db,))
     # Names from a forged file can be arbitrarily long: shown shortened, like every value from the file.
     return name if len(name) <= _MAX_NAME_SHOWN else name[: _MAX_NAME_SHOWN - 3] + "..."
