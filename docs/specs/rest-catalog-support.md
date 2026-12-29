@@ -31,7 +31,7 @@
 - **Packaging.** One repo, one package, one image per Spark line. The catalog type is a runtime choice. Auth extras (`aws`, `gcp`, `azure`) are added only when allowlisted.
 - **PyIceberg range.** REST requires **≥ 0.12**, checked at runtime. JDBC keeps 0.10–0.12.
 - **Versions.** There is no negotiated spec version. Each implementation's window is its newest minor line plus the previous one, kept 6 months after the newer line ships. Both ends are tested. For Lakekeeper and Nessie, the supported version is the one that the product tests pin. Other versions can work, but nobody tests them. The guide names the supported versions. `--catalog-profile` is explicit, and the code never checks a server's version.
-- **Storage.** The tool itself reads and writes no files in the REST target's storage ([section 3.5](#35-storage-access)).
+- **Storage.** The tool itself reads and writes no files in the REST target's storage, and needs no permissions there. PyIceberg can still try to remove old metadata files after a commit, if a table sets `write.metadata.delete-after-commit.enabled=true` ([section 3.5](#35-storage-access)).
 
 ### 1.1 Non-goals
 
@@ -101,7 +101,9 @@ There is no policy file. The schema directory holds only the desired state, so t
   - On a JDBC target, the tool checks each name in scope directly after the listing, before it loads anything. It never gives PyIceberg such a name. With `--allow-drops`, the run is refused before any write, and no plan is saved. Without it, the tool skips the namespace with a warning.
   - The message shows the name in double quotes, for example `"na "`. The tool never trims a name.
 - A listing of the tables or views of a namespace must return names with exactly two parts, and the first part must be that namespace. Otherwise the run stops before any write, and the error names the namespace. The listing of the REST fixture for a namespace with a dot is one example.
-- An undeclared table can have a dot in its name, because another tool can create it. The tool shows and records a part in double quotes if it holds a dot, or whitespace at its start or end: `na."me.orders"`. A double quote in a name is doubled.
+- An undeclared table can have a dot in its name, because another tool can create it. The tool shows and records a part in double quotes if it holds a dot, or whitespace at its start or end: `na."me.orders"`. It does the same for a part that is empty, that holds a double quote or a control character, or that holds a backslash at its end or before a `[`. Inside the quotes, each double quote and each backslash is doubled.
+- **Other names that the tool refuses to drop.** On a JDBC target, these are a namespace with a backslash in its name, because PyIceberg cannot list its nested namespaces on Postgres, and a namespace with an empty first part, such as `.x`. The rules for `--allow-drops` are the same as for whitespace.
+- **Names that sqlglot and Spark read differently.** The tool compares both readings before it runs a statement locally, and stops if they differ. This check runs after Spark starts, but before the tool reads the target.
 
 **When a saved plan is stale** (zero writes at P-check):
 
@@ -212,7 +214,7 @@ schemas commit: 4f2c9e1             plan digest: sha256:9b1d…
   ├─ old_orders                 DROP TABLE    1,204,332 rows, last snapshot 2026-03-02
   └─ orders
      └─ legacy_code             DROP COLUMN   string
-  archive                       namespace     no tables and no views are visible
+  archive                       DROP NAMESPACE   no tables and no views are visible
 
   REMOVES SETTINGS
   marketing                     namespace
@@ -223,12 +225,13 @@ Other changes: 2 tables created, 4 columns added
 ```
 
 - **Header.** The target (the route of [section 3.3](#33-destination-identity); on JDBC, the description of [section 3.12](#312-jdbc-destination-description)), the schemas commit (`SCHEMAS_GIT_SHA`, or "not provided") and the plan digest. Until the [destination and table identities](#destination-and-table-identities) task ships `jdbc_destination()`, the header shows the target identity that the plan file uses today (`target_identity`).
-- **Layout:** catalog, namespace, table or view, then column or property. A dropped namespace lists every visible table and view in it.
+- **Count.** The number after `DESTRUCTIVE CHANGES` counts each dropped namespace, table, view and column ([section 2.2](#22-authorization)). It does not count the other two groups. In the example, the three changes are `old_orders`, `legacy_code` and `archive`.
+- **Layout:** catalog, namespace, table or view, then column or property. A dropped namespace is marked `DROP NAMESPACE`, and lists every visible table and view in it.
   - If it shows none: "no tables and no views are visible".
   - If the backend cannot list views ([section 3.11](#311-namespace-inventory)): "no views are visible". On JDBC, the report also says that a hidden view keeps the namespace listed, and that the namespace loses its properties.
 - **The data files stay.** The tool removes catalog entries and columns. It does not delete data files. A dropped view loses its SQL definition in the catalog, and the schema files do not hold it. The report says both.
 - **Only the drop group needs `--allow-drops` and a saved plan.** The other groups inform the reviewer; their rules don't change (format upgrades keep `--allow-format-upgrade`).
-- **Without `--allow-drops`,** the same entries appear under "Not applied": skipped or violation.
+- **Without `--allow-drops`,** only the entries of the drop group appear under "Not applied": a namespace or a table as skipped, a column as a violation. The other groups stay where they are and keep their own rules. For example, the run still removes a property next to a skipped table drop.
 - **Row count and snapshot date** come from the table's current snapshot summary. A missing value shows as "unknown". Both change with every data append, so they appear **only in the report, never in the plan file**, and can't make a plan stale.
 - **Outputs:**
   - the terminal;
@@ -325,13 +328,13 @@ Both must use HTTPS. `--allow-insecure-http` is for tests only: it is refused un
 
 **Order.** The tool constructs the `RestCatalog` before Spark starts. So discovery and login run first, and an error in them stops the run before the JVM launches.
 
-**PyIceberg runs the REST protocol:** discovery, login, token refresh, redirects, table-scoped tokens and storage credentials. With `none`, no request has an `Authorization` header until the server sends a token in the `config` of a table. PyIceberg then sends that token with a commit on the table, and with each later request, also for other objects. The other modes always send the credential of the catalog. The tool does not check or restrict what the server sends for them. [Accepted risks](../security.md#accepted-risks) in `docs/security.md` states what this means.
+**PyIceberg runs the REST protocol:** discovery, login, token refresh, redirects, table-scoped tokens and storage credentials. With `none`, no request has an `Authorization` header until the server sends a token in the `config` of a table. PyIceberg then sends that token with a commit on the table, and with each later request, also for other objects. The other modes always send the credential of the catalog. The tool does not check or restrict what the server sends for them. The [REST backend](#rest-backend) task adds what this means to [Accepted risks](../security.md#accepted-risks) in `docs/security.md`.
 
 **Retries.** The tool retries a read call (list or load) when PyIceberg raises `TooManyRequestsError` (HTTP 429) or `ServiceUnavailableError` (HTTP 503). It makes at most 3 attempts. It waits 1 s before the second attempt and 2 s before the third. The tool never retries a write call.
 
 PyIceberg itself repeats each call once after 401 or 419, writes included. This is safe, because the server refused the first call.
 
-**Timeouts.** PyIceberg sets no timeout, so a server that never answers blocks the run. The tool adds no timeout of its own. The guide says to set a timeout on the CI job, and the example workflow sets `timeout-minutes`.
+**Timeouts.** PyIceberg sets no timeout, so a server that never answers blocks the run. The tool adds no timeout of its own. The guide says to set a timeout on the CI job, and the example workflow sets `timeout-minutes`. The [REST guide](#rest-guide) task makes both changes.
 
 **An expired or rejected credential.** If a call fails because the catalog rejects the credential, the tool reports "the catalog rejected the credential: it expired or is not valid". This can happen after a long Spark phase. The outcome follows [section 3.6](#36-preflight-order-and-outcomes), and the run exits 1.
 
@@ -497,7 +500,9 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
 - reversed input, comparing the call sequence;
 - a skipped drop, then an update;
 - cancellation before a write call (`unattempted`) and during one (`unknown`);
-- a lost commit response;
+- a lost commit response. In both cases below, the outcome is `unknown`, the run stops with exit 1, and it sends no further writes:
+  - the catalog committed the update: a fresh dry-run shows no pending change for it;
+  - the catalog did not commit the update: a fresh dry-run shows the same update again, and the next apply makes the change;
 - an ambiguous success followed by a conflict;
 - a REST namespace update, with injected answers, one test for each cell of the table above. Each test checks the outcome, the report, the exit code and whether the dependent tables ran. Also:
   - a 200 without the field `missing`, and all changes are there: `applied`, and the run continues;
@@ -529,7 +534,7 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
   | `create_format_versions` ([section 3.8](#38-format-version-rule)) | 1, 2 | 1, 2 | 1, 2 | 2 |
   | `needs_realm` ([section 3.3](#33-destination-identity)) | no | yes | no | no |
 
-  Each value has evidence in the [compatibility record](../catalogs/compatibility-record.md), except the version 1 in `create_format_versions`: the [REST backend](#rest-backend) task adds it. Add a field only if a tested catalog needs it.
+  Each value has evidence in the [compatibility record](../catalogs/compatibility-record.md), with two exceptions. The [REST backend](#rest-backend) task adds the evidence for version 1 in `create_format_versions`. The [Polaris support](#polaris-support) task adds the evidence for `needs_realm`. Add a field only if a tested catalog needs it.
 - **Server-owned keys.** The loaders refuse them in schema files. The tool never sets, compares or removes them, and never writes them to the plan. So `nessie.commit.id`, which changes with each commit on the branch, cannot make a plan stale.
 - **Kept keys.** If the schema files do not declare the key, the tool leaves it alone and does not write it to the plan. If they declare it, the tool compares it and sets it as usual. `gc.enabled` is one example: a client can set it on Nessie, but cannot remove it.
 - **Exact names only.** A profile holds no prefix. A client can own other keys that start with `nessie.`, such as `nessie.user`.
@@ -544,10 +549,10 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
 - **Other differences that the guide lists,** from the [compatibility record](../catalogs/compatibility-record.md): Lakekeeper refuses a namespace key with upper case, and a namespace name with a dot. Nessie creates only v2 tables ([section 3.8](#38-format-version-rule)).
 - **An unknown server that adds a key.** The documentation says what the user does: declare the key with the server's value in the schema files, so the diff shows no change. Or ask for a profile.
 - **Properties that name Python classes** (finished in PR 37, v0.3.7, see [section 6.6](#66-refuse-schema-properties-that-load-python-classes)). PyIceberg reads `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl` as names of Python classes. One shared set in `models.py`, compared without regard to case, holds them:
-  - the SQL and YAML loaders refuse them before Spark starts, as they refuse `owner` today. The error names the table and the property, and says where to set it instead: the catalog configuration for `py-io-impl` and `s3.retry-strategy-impl`, and another tool for the location provider;
+  - the SQL and YAML loaders refuse them before Spark starts, as they refuse `owner` today ([section 6.6](#66-refuse-schema-properties-that-load-python-classes) has one exception). The error names the table and the property, and says where to set it instead: the catalog configuration for `py-io-impl` and `s3.retry-strategy-impl`, and another tool for the location provider;
   - the diff never sets, changes or removes them on the target, so a value that a team set outside the schema files stays;
   - the README lists them as refused, and `docs/security.md` gives the reason.
-- **Properties that redirect storage requests** (finished in PR 37, v0.3.7). The same rules apply to `s3.endpoint` and `s3.proxy-uri`: the loaders refuse them, and the diff never sets, changes or removes them. The error for `s3.endpoint` names `--s3-endpoint`. The error for `s3.proxy-uri` names the network or proxy configuration of the job.
+- **Properties that redirect storage requests** (finished in PR 37, v0.3.7). The same rules apply to `s3.endpoint` and `s3.proxy-uri`: the loaders refuse them, and the diff never sets, changes or removes them. The error for `s3.endpoint` names `--s3-endpoint`. The error for `s3.proxy-uri` names the PyIceberg catalog configuration (`.pyiceberg.yaml`), or the network level. It does not name `HTTP_PROXY` and `HTTPS_PROXY`, because PyArrow ignores them for storage requests.
 - **Tests:**
   - a key owned by the server in one profile and by the user in another;
   - a second dry-run converges: against the fixture with `generic` ([REST backend](#rest-backend)), against Polaris with `generic` and with `polaris` ([Polaris support](#polaris-support)), against Lakekeeper and Nessie with their own profile ([Lakekeeper and Nessie support](#lakekeeper-and-nessie-support)). With `generic`, a mixed namespace update on Polaris can need one more run;
@@ -618,7 +623,7 @@ A forbidden item anywhere in the plan means zero writes.
   Evolution runs refuse anything but `provisioned`: "provision the catalog first with `catalog init-tables`". `partial` and `inspection failed` refuse everything.
 - **Provisioning is a separate operation:** `catalog init-tables`, JDBC only. It runs only from `unprovisioned`. It creates the catalog tables, reports the resulting schema version, then exits. Evolution runs **never** write catalog DDL.
   - On a v1 schema, it also reports that PyIceberg cannot list views on this catalog, so a namespace drop warns about hidden views ([section 3.11](#311-namespace-inventory)).
-  - PyIceberg 0.10 creates v0 and 0.12 creates v1 with the same construction settings. The operator guide and the [compatibility record](../catalogs/compatibility-record.md) state both.
+  - PyIceberg 0.10 creates v0 and 0.12 creates v1 with the same construction settings. The [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs) task adds both to the operator guide and to the [compatibility record](../catalogs/compatibility-record.md).
 - **Confirmation for `catalog init-tables`.**
   - The destination fingerprint is the first 32 hex characters of sha256 over **canonical JSON** (sorted keys, no whitespace, UTF-8) of these non-secret fields, shown before confirmation:
     - `operation: "init-tables"`;
@@ -713,11 +718,11 @@ This invariant is finished in PR 33, v0.3.5. The [drop authorization](#drop-auth
 
 In `SqlCatalog`, a namespace exists while it has property rows **or** tables. Every retained (declared) namespace must stay listed, even when several update-only jobs run concurrently, since those need no window.
 
-- **Rule:** if a plan **touches** a retained JDBC namespace (removes any of its properties, or performs an **authorized** drop of one of its tables) and the namespace has **no stored `exists` row**, the adapter adds `exists=true` to a reviewed namespace update. That holds even if other properties are expected to remain.
+- **Rule:** if a plan **touches** a retained JDBC namespace (removes any of its properties, or performs an **authorized** drop of one of its tables) and the namespace has **no stored `exists` row**, the planner adds `exists=true` to a reviewed namespace update. That holds even if other properties are expected to remain.
   - **Which table drops count:** only authorized ones. Before the [drop authorization](#drop-authorization) task, that means `allow_drops` is set, checked before the plan is rendered or compared. From that task on, it means the drop is in the authorized executable change set. A candidate drop that ends up skipped (drops disabled) causes **no** namespace write.
   - **How presence is checked:** in the result of the public `load_namespace_properties`, **before** the tool filters out catalog-managed keys. PyIceberg limits that result to the logical catalog name and the namespace.
   - **Merging:** a property removal and a table drop in the same namespace produce **one** reviewed update.
-  - **Where it lands:** for property removals, in the **same** `update_namespace_properties` call, which runs as one transaction in a single `Session`. For table drops, the adapter **creates** that namespace update. Either way it runs in the namespace-update step, before table drops ([section 3.6](#36-preflight-order-and-outcomes) order).
+  - **Where it lands:** for property removals, in the **same** `update_namespace_properties` call, which runs as one transaction in a single `Session`. For table drops, the planner **creates** that namespace update. Either way it runs in the namespace-update step, before table drops ([section 3.6](#36-preflight-order-and-outcomes) order).
 - **In the plan:** the update is rendered through the existing `set_properties` serialization (`exists: "true"`), so saved-plan equality covers it and an old plan becomes stale.
 - **`exists` stays catalog-managed:** it is refused in schema files and never sent to REST.
 - **What it guarantees:** existence only. Conflicting declarations from concurrent jobs can still leave user properties to reconcile.
@@ -725,7 +730,7 @@ In `SqlCatalog`, a namespace exists while it has property rows **or** tables. Ev
 **Tests,** asserting catalog state before and after (not deletion-call counts):
 
 - an empty namespace losing its last property;
-- a final table dropped while namespace drops are disabled (the table-only case);
+- the final-table case: keep a namespace declared, remove its last table from the schema files, and authorize the table drop. The tool writes `exists=true` before it drops the table, the namespace stays listed, and the next plan shows no change;
 - an existing `exists` row;
 - **two jobs** removing different properties, both held after preflight and then released in each order;
 - drops disabled, with a candidate table drop: **no** namespace update, and the table stays visible;
@@ -752,14 +757,16 @@ In each case the namespace stays listed. In the two-job case, failed updates are
 - `models.py`, `limits.py`, `compat.py`, the scope and report code
 - repo root: `docker-entrypoint.sh`, `Dockerfile`, `pyproject.toml`, `uv.lock`, `.github/workflows/**`, `testsrc/**/e2e/**`
 
+**The base jobs** are today's jobs, the JDBC e2e tests × Spark lines (`E2E_TARGETS=jdbc`), and the REST injected tests (in `task test`).
+
 | Event | Required (`ci-ok`) | Optional |
 |---|---|---|
-| PR to `main`, before the [stable REST release](#stable-rest-release) | Today's jobs. JDBC e2e × Spark lines (`E2E_TARGETS=jdbc`). REST injected tests (in `task test`). | – |
+| PR to `main`, before the [stable REST release](#stable-rest-release) | The base jobs | – |
 | PR to `feat/reviewed-drops` (after [CI for the integration branch](#ci-for-the-integration-branch)) | The same rows as a PR to `main` | – |
 | PR `feat/reviewed-drops` → `main` ([reviewed-drops release](#reviewed-drops-release)) | The same rows as a PR to `main` | – |
-| PR to `beta/rest` | The above + fixture newest and oldest (from the [REST backend](#rest-backend) task on) + polaris-newest (from the [Polaris support](#polaris-support) task on) | The full window matrix, and Lakekeeper and Nessie (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on), when paths match |
-| PR `beta/rest` → `main` ([stable REST release](#stable-rest-release)) | The above + the full window matrix + Lakekeeper and Nessie | – |
-| PR to `main`, after the [stable REST release](#stable-rest-release) | The above + fixture newest and oldest + polaris-newest | The full window matrix, and Lakekeeper and Nessie, when paths match |
+| PR to `beta/rest` | The base jobs + fixture newest and oldest (from the [REST backend](#rest-backend) task on) + polaris-newest (from the [Polaris support](#polaris-support) task on) | The full window matrix, and Lakekeeper and Nessie (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on), when paths match |
+| PR `beta/rest` → `main` ([stable REST release](#stable-rest-release)) | The base jobs + the full window matrix (it includes fixture newest and oldest, and polaris-newest) + Lakekeeper and Nessie | – |
+| PR to `main`, after the [stable REST release](#stable-rest-release) | The base jobs + fixture newest and oldest + polaris-newest | The rest of the full window matrix, and Lakekeeper and Nessie, when paths match |
 | PR with the label `all-catalogs` (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on) | The rows of its base branch + Lakekeeper and Nessie | As for its base branch |
 | Release push to `beta/**`, and to `main` before the [stable REST release](#stable-rest-release) | The same required rows as a PR to that branch, on the exact commit. `release` needs `ci-ok`. | – |
 | Release push to `main`, from the merge of the [stable REST release](#stable-rest-release) on | The rows of a PR to `main` + Lakekeeper and Nessie, on the exact commit that ships. `release` needs `ci-ok`. | – |
@@ -782,11 +789,13 @@ In each case the namespace stays listed. In the two-job case, failed updates are
 ## 5. Deferred
 
 - **A release and window report,** read-only and bound to evidence.
-- **Write PRs,** only after that report shows a recurring cost, with evidence bound to the digest, workflow, commit and result, a rule for overlapping windows, and the App token kept out of test jobs.
+- **Write PRs,** only after that report shows a recurring cost, with evidence bound to the digest, workflow, commit and result, a rule for overlapping windows, and test jobs that never get the token of the GitHub App that opens the PRs.
 - **A stable catalog identity,** only if a user needs it. Prefer an ID that the server provides. The reserved `_schema_evolution*` prefix (PR 32, v0.3.4) stays free for it.
 - **An operator flag that names allowed classes** for the properties of [section 3.7](#37-property-policy), only if a team asks to manage them with the tool. The flag belongs to the job definition, not to the schema files.
 - **Backlog:** a `protect` list for objects that must never be dropped, an interactive picker that saves only selected drops into a plan, more implementations (Gravitino, Hive, Unity Catalog OSS), `aws`/SigV4 with Glue and S3 Tables (S3 Tables does not list an update of namespace properties, and a table drop needs a purge), the live suite with Databricks and Snowflake, `gcp`, `azure`, the `SPARK_LINES` lifecycle.
-- **PyIceberg upgrade for the accepted risks:** when a release contains apache/iceberg-python#3951 (open on 2026-12-24) and #3956 (merged, not released), raise the minimum PyIceberg version. In the same change, set the public property `py-io-impl` on the JDBC target catalog, because #3956 protects only the keys that the catalog sets. Then update "Accepted risks".
+- **PyIceberg upgrade for the accepted risks:** when a release contains both fixes below, raise the minimum PyIceberg version. In the same change, set the public property `py-io-impl` on the JDBC target catalog, because the second fix protects only the keys that the catalog sets. Then update "Accepted risks".
+  - **A type check for the classes that properties name** ([issue 3932](https://github.com/apache/iceberg-python/issues/3932), open). [PR 3951](https://github.com/apache/iceberg-python/pull/3951) had this fix, but it was closed without a merge on 2026-12-28. Any other fix for the issue also counts.
+  - **Priority of the catalog configuration over table properties** ([PR 3956](https://github.com/apache/iceberg-python/pull/3956)). It is merged, but no release contains it (checked on 2026-12-30).
 
 ## 6. Tasks
 
@@ -801,7 +810,7 @@ These criteria are normative. The [stable REST release](#stable-rest-release) mu
 | The destination that `apply` checks is identifiable, and its limit is documented | [Section 3.12](#312-jdbc-destination-description) JDBC destination tests (one shared case set for plan comparison, CLI confirmation and Docker confirmation). [Section 3.3](#33-destination-identity) tests: a declared table created again behind one route (zero writes, also when unchanged), two realms, identical labels, a copy at another route; reader → writer in the same catalog succeeds. The documented-limit cases are recorded as such. The plan shows the effective route fields ([section 3.2](#32-destinations-and-transport)). Apply compares the route, the scope, the object identities and the planned changes. It does not prove that two roles reach the same catalog; the operator checks both roles ([section 3.3](#33-destination-identity)). |
 | Every destructive action is identifiable | **JDBC:** every cell of the outcome table in [section 2.2](#22-authorization), each as a unit, CLI and image test (unit tests in the [drop authorization](#drop-authorization) task, CLI and image runs in the [drop authorization](#drop-authorization) and [exclusive window](#exclusive-window) tasks, all of them in the [reviewed-drops release](#reviewed-drops-release)); the namespace cases of [section 2.3](#23-branches-at-execution) ([section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved), and the [exclusive window](#exclusive-window) task); the report tests in [section 2.4](#24-the-destructive-change-report) (the [destructive-change report](#destructive-change-report) task). **REST:** every destructive request is refused with zero writes, and a removed column is a violation ([section 3.6](#36-preflight-order-and-outcomes) test: forbidden actions in both orders, zero mutations). The plan summary lists the executable change set ([section 2.4](#24-the-destructive-change-report) test: the report and the executable change set list the same drops). Successful REST deletion, views included, is proven in the [REST drops](#rest-drops) task, not in the stable REST release. |
 | The systems configured to receive credentials are identifiable | Dry-run prints the catalog URI, the issuer and the effective catalog URI ([section 3.2](#32-destinations-and-transport) tests). [Section 3.4](#34-output-and-sensitive-data) secret-sentinel tests on every output channel. What the server does with the credentials is outside the tool ([Responsibilities](../security.md#responsibilities)). |
-| Safe recovery from a lost response | [Section 3.6](#36-preflight-order-and-outcomes) tests: a lost commit response is `unknown`, the run stops, and a fresh dry-run converges; an ambiguous success followed by a conflict stays `unknown`. |
+| Safe recovery from a lost response | [Section 3.6](#36-preflight-order-and-outcomes) tests: a lost commit response is `unknown`, the run stops, and it sends no further writes. If the catalog committed the update, a fresh dry-run shows no pending change for it. If not, a fresh dry-run shows the update again; an ambiguous success followed by a conflict stays `unknown`. |
 | Supported combinations only | [Section 4](#4-ci-event-matrix), the row for the PR from `beta/rest` to `main`: the full matrix is required on that PR, Lakekeeper and Nessie included. The release push runs the product tests of all four servers on the commit that ships. |
 | A namespace update is reported as it happened | [Section 3.6](#36-preflight-order-and-outcomes) tests: one for each cell of the outcome table, and a second dry-run that converges on each supported catalog ([section 3.7](#37-property-policy) tests) |
 | Exclusivity procedure works | [Section 2.1](#21-phases) rehearsal: two competing jobs with recorded write intervals that don't overlap, for GitHub and Airflow |
@@ -914,7 +923,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - JDBC creates of partitioned, sorted v1 and v2 tables show no diff;
   - plan size: exactly 64 MiB encoded is accepted, one byte over is refused, and the previous file is kept;
   - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: the report and the executable change set list the same drops;
-  - the README contract is kept for skips (exit 0) and signals (exit 143).
+  - the exit codes that the README promises stay the same: 0 for a skipped drop, 143 for SIGTERM.
 
 #### Destination and table identities
 
@@ -943,7 +952,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - a child replaced after P-check: zero delete calls on the replacement and on its parent; the earlier commits are reported;
   - **no `--exclusive-window`:** a saved plan with a table or namespace drop is refused in P-check, zero writes;
   - a read-only planner without the flag, then apply with it and without it;
-  - window rehearsal: two competing jobs, write intervals that don't overlap (recorded);
+  - window rehearsal on GitHub Actions and on Airflow: on each platform, two competing jobs, write intervals that don't overlap (recorded);
   - JDBC 0.12 with a hidden view row, with and without namespace properties: `partially applied` and `rejected`, exit 1, child drops reported separately ([section 2.3](#23-branches-at-execution) step 6);
   - the separate checks before and after a namespace drop ([section 2.3](#23-branches-at-execution) steps 5 and 6);
   - case 11 of [section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved) repeated: JDBC, one table, no stored properties: the child listing raises `NoSuchNamespaceError`, the drop is recorded as complete, `drop_namespace` is not called, and the next dry-run shows no change;
@@ -954,7 +963,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 #### Read-only opening of JDBC catalogs
 
 - **Base:** `feat/reviewed-drops`. **Type:** `feat!:`. **Depends on:** [destination and table identities](#destination-and-table-identities).
-- **Scope:** open JDBC without writes ([section 3.10](#310-opening-the-target-without-writing-jdbc)), `catalog init-tables` with its confirmation ([section 3.10](#310-opening-the-target-without-writing-jdbc)) and its Docker dispatch ([section 3.9](#39-docker-entrypoint)), and the catalog-table states.
+- **Scope:** open JDBC without writes ([section 3.10](#310-opening-the-target-without-writing-jdbc)), `catalog init-tables` with its confirmation ([section 3.10](#310-opening-the-target-without-writing-jdbc)) and its Docker dispatch ([section 3.9](#39-docker-entrypoint)), and the catalog-table states. Document which schema version each PyIceberg release creates, in the operator guide and in the compatibility record ([section 3.10](#310-opening-the-target-without-writing-jdbc)).
 - **Acceptance:**
   - every [section 3.10](#310-opening-the-target-without-writing-jdbc) case: zero target DDL, no new file, including the implicit `schema_version: v1` case;
   - `catalog init-tables`: confirmation, cancellation, exit without evolution, in the CLI and in Docker; it reports the schema version (v0 on PyIceberg 0.10, v1 on 0.12);
@@ -980,7 +989,15 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 #### Backend preparation
 
 - **Base:** `main`. **Type:** `refactor:` + `fix:` / `feat:`. **Depends on:** [reviewed-drops release](#reviewed-drops-release).
-- **Scope:** `cli/entry.py`, lazy imports, `limits.py`, `ResolvedTarget`, the `CatalogProfile` dataclass added to the `PropertyPolicy` of the [drop authorization](#drop-authorization) task, with `generic` ([section 3.7](#37-property-policy)), `support.py`, harness skeleton, minimal fixture, `E2E_TARGETS`, the local staging catalog constructed directly ([section 3.1](#31-trusted-configuration)), `requests` declared (the tool catches its exceptions), the first PyIceberg import inside the shared error handler ([section 3.1](#31-trusted-configuration)).
+- **Scope:**
+  - `cli/entry.py`, lazy imports and `limits.py` ([section 3.1](#31-trusted-configuration));
+  - `ResolvedTarget`: one object with the settings of the target after the tool has read all sources, for either backend. The later stages use it, and do not read the arguments or the environment again ([section 3.1](#31-trusted-configuration), "The snapshot");
+  - the `CatalogProfile` dataclass added to the `PropertyPolicy` of the [drop authorization](#drop-authorization) task, with `generic` ([section 3.7](#37-property-policy));
+  - `support.py`: the list of supported versions for each REST server ([section 1](#1-design-summary), "Versions"). The tests and the documentation use it. The tool never checks the version of a server with it;
+  - the first part of the product tests ([section 4](#4-ci-event-matrix)): `E2E_TARGETS`, which selects the servers, the shared code that starts a server and runs the CLI against it, and a minimal REST fixture;
+  - the local staging catalog constructed directly ([section 3.1](#31-trusted-configuration));
+  - `requests` declared as a dependency (the tool catches its exceptions);
+  - the first PyIceberg import inside the shared error handler ([section 3.1](#31-trusted-configuration)).
 - **Acceptance:**
   - JDBC unchanged;
   - fresh-process tests;
@@ -1010,7 +1027,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 - **Base:** `beta/rest`. **Type:** `feat:`. **Depends on:** [beta CI](#beta-ci), [managed scope](#managed-scope), and the record of the fixture and Polaris (PR 39).
 - **Scope:**
   - the REST backend, [section 3.1](#31-trusted-configuration)–[section 3.11](#311-namespace-inventory) ([section 3.10](#310-opening-the-target-without-writing-jdbc) and [section 3.12](#312-jdbc-destination-description) are JDBC), and fixture evidence;
-  - the anonymous `noop` mapping;
+  - the anonymous `noop` mapping, and the token of a table ([section 3.2](#32-destinations-and-transport)) in "Accepted risks" of `docs/security.md`;
   - the identities of [section 2.2](#22-authorization) and [section 3.3](#33-destination-identity) for REST;
   - the REST isolation test, then the warning instead of the refusal ([section 3.1](#31-trusted-configuration));
   - the rules of [section 3.2](#32-destinations-and-transport) for other backends' options, retries, order and expired tokens;
@@ -1040,13 +1057,16 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 #### Polaris support
 
 - **Base:** `beta/rest`. **Type:** `test:` + `fix:`. **Depends on:** [REST backend](#rest-backend).
-- **Scope:** the Polaris profile, the mandatory realm of the profile ([section 3.3](#33-destination-identity)), the split of a namespace update ([section 3.6](#36-preflight-order-and-outcomes)), a separate issuer, RBAC (role-based access control) errors, identity tests ([section 3.3](#33-destination-identity)).
+- **Scope:** the Polaris profile, the mandatory realm of the profile ([section 3.3](#33-destination-identity)), the split of a namespace update ([section 3.6](#36-preflight-order-and-outcomes)), a separate issuer, RBAC (role-based access control) errors, identity tests ([section 3.3](#33-destination-identity)). Add the evidence for `needs_realm` to the [compatibility record](../catalogs/compatibility-record.md).
 - **Acceptance:**
   - the suite is green;
   - the realm tests of [section 3.3](#33-destination-identity) with the `polaris` profile: two real realms with the same warehouse, a missing header, and a deployment with one realm;
   - repeat the `generic` realm tests that supply a configured realm. With no configured realm, the `polaris` profile exits 2 before any connection;
   - if this task changes what the plan file holds, `PLAN_FILE_FORMAT_VERSION` increases;
-  - a second dry-run converges with the default profile and with the `polaris` profile;
+  - a normal update converges with both profiles: the second dry-run shows no change;
+  - a namespace update with sets and removals:
+    - with `polaris`, the tool sends two requests, and the second dry-run shows no change;
+    - with `generic`, Polaris applies the sets and answers 409, so the first run is `partially applied`, exit 1. The next dry-run shows only the removals. After the next apply, a dry-run shows no change;
   - no vendor `xfail` on safety tests.
 
 #### Lakekeeper and Nessie support
@@ -1073,8 +1093,8 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - `--exclusive-window`: it must exclude **all** writers, including this tool's other jobs; platform recipes for GitHub Actions and Airflow; what happens without it; the tool cannot check it;
   - the identity limit of [section 3.3](#33-destination-identity): the operator checks both roles; a different `warehouse` per environment;
   - the extra keys of an unknown server, the profile to use for each catalog and the differences between servers ([section 3.7](#37-property-policy));
-  - the atomicity of each kind of change ([section 1](#1-design-summary)). Correct the README and `docs/architecture.md`, which promise it for a database too;
-  - the CI job timeout ([section 3.2](#32-destinations-and-transport));
+  - the atomicity of each kind of change ([section 1](#1-design-summary)). Correct `docs/architecture.md`, which promises an "Atomic Update per Object (DB/Table)", and "Transactional Execution" in the README, which does not exclude a namespace update on REST;
+  - the CI job timeout ([section 3.2](#32-destinations-and-transport)). Also set `timeout-minutes` in `examples/github-actions/deploy-schemas.yaml`;
   - the limit of `--max-format-version` ([section 3.8](#38-format-version-rule));
   - the responsibilities ([section 1](#1-design-summary)), the non-goals ([section 1.1](#11-non-goals)), and the [section 2.2](#22-authorization) outcome tables.
 - **Acceptance:** every flag and env var is documented.
@@ -1154,7 +1174,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 
 - One shared set in `models.py` holds the refused properties: `py-io-impl`, `write.py-location-provider.impl` and `s3.retry-strategy-impl`. The SQL loader, the YAML loader and the property diff use it, and ignore case.
 - The loaders refuse these properties, as they refuse `owner`.
-- The same applies to `s3.endpoint` and `s3.proxy-uri`. All 5 criteria below cover all five properties. For criterion 2, the error names `--s3-endpoint` for `s3.endpoint`, and the network or proxy configuration of the job for `s3.proxy-uri`.
+- The same applies to `s3.endpoint` and `s3.proxy-uri`. All 5 criteria below cover all five properties. For criterion 2, the error names `--s3-endpoint` for `s3.endpoint`, and the PyIceberg catalog configuration (`.pyiceberg.yaml`) or the network level for `s3.proxy-uri`.
 - The diff never sets, changes or removes them on the target.
 
 **Not in scope.** An operator flag that allows named classes ([section 5](#5-deferred)). A property that is set directly on the target table. PyIceberg still reads it there, and `docs/security.md` lists that under [Accepted risks](../security.md#accepted-risks).
@@ -1163,7 +1183,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 
 | # | Given | Then |
 |---|---|---|
-| 1 | Each property in a SQL file and in a YAML file, in lower case and in mixed case | Exit 1 before Spark starts. No class is imported, and the target is not read. |
+| 1 | Each property in a SQL file and in a YAML file, in lower case and in mixed case | Exit 1 before Spark starts. No class is imported, and the target is not read. One exception: the oldest supported sqlglot does not decode an escape in a key. The tool then refuses the key after Spark starts, but before the statement runs and before it reads the target. |
 | 2 | The error in case 1 | It names the table and the property. For `py-io-impl` and `s3.retry-strategy-impl`, it says to use the configuration of the catalog. For the location provider, it says to set the property on the table with another tool. |
 | 3 | An ordinary property, such as `team` | Accepted in both formats. |
 | 4 | A target table that has these properties, and a schema file that does not | The dry-run shows no change for them. |
@@ -1228,7 +1248,8 @@ A declared name with a dot never worked: a namespace does not converge, and a ta
 - each call to PyIceberg gets a tuple, in the planner, the apply step and the namespace drop;
 - each listing of tables is checked: two parts, and the expected namespace;
 - for a namespace that the run can drop, the planner lists the nested namespaces. If there is one, the drop is refused in the same way as a child that cannot be read ([section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved)): with `--allow-drops`, `dry-run --plan-out` and `apply` exit 1 with zero writes. Without it, the run skips the namespace with a warning. The apply repeats the listing after planning, immediately before its first write;
-- one function writes a name for output and for the plan file ([section 2.2](#22-authorization)). Other names look the same as before;
+- one function writes a name for output and for the plan file ([section 2.2](#22-authorization)). Names that need no double quotes look the same as before;
+- for each table of a namespace to drop, the plan file also holds the exact parts of the name, in the field `identifier`;
 - `PLAN_FILE_FORMAT_VERSION` increases.
 
 **Not in scope.** Support for nested namespaces, for declared names with a dot, or for namespace names with whitespace at an end.
@@ -1248,7 +1269,7 @@ A declared name with a dot never worked: a namespace does not converge, and a ta
 | 9 | Case 8 without `--allow-drops` | A warning, and no lookup by that name. The unrelated update is applied, exit 0. The rows of both namespaces stay as before. |
 | 10 | A namespace `"n a"`, with a space inside, that is not declared, with `--allow-drops` | It is dropped, and nothing else. |
 | 11 | A listing that returns a name with three parts, or with another namespace | Refused. The error names the namespace. For the saved plan, inject the listing after a valid plan is saved. |
-| 12 | Ordinary names, and a saved plan in the older format | The output is the same as before, and the plan file differs only in its format version and digest. The older plan is refused before Spark starts. |
+| 12 | Ordinary names, and a saved plan in the older format | The output is the same as before, and the plan file differs only in its format version, its digest, and the new field `identifier` for each table of a namespace to drop. The older plan is refused before Spark starts. |
 | 13 | `na` is not declared and holds only `("na", "me.orders")`, with `--allow-drops`. The nested namespace `na.me` appears after the planner of the apply finishes, and before the first write | Refused, for a direct apply and for a saved plan. The error names the nested namespace. The table and all properties of `na` stay. Without the second listing, this test fails. |
 
 **Documentation.** The README and `AGENTS.md` hold the rules. PR 44 names the three cases in which earlier versions can drop or change the wrong object with `--allow-drops`.
