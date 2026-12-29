@@ -239,8 +239,8 @@ def _print_column_changes(console: Console, diff: TableDiff):
         if "required" in alter:
             details.append(f"Nullability -> {_nullability(alter['required'])}")
         if "doc" in alter:
-            # PyIceberg reads doc=None as "not given", so apply cannot remove a comment.
-            removed = "none (apply leaves the current comment unchanged)"
+            # PyIceberg reads doc=None as "not given", so apply writes an empty comment to remove one.
+            removed = "none (apply stores an empty string)"
             details.append(f"Comment -> {removed if alter['doc'] is None else _quoted(alter['doc'])}")
         table.add_row(shown_column(alter["column"]), "[yellow]ALTER[/yellow]", _data(", ".join(details)))
 

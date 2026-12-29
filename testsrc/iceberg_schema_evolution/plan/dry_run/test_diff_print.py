@@ -675,16 +675,16 @@ def test_print_update_shows_the_nullability_and_comment_of_each_added_field(cons
     assert ["event.kind", "ADD", 'string, Optional, Comment ""'] in rows
 
 
-def test_print_update_says_that_apply_does_not_remove_a_comment(console):
+def test_print_update_says_that_apply_stores_an_empty_string_for_a_removed_comment(console):
     def output(doc):
         current = _table_metadata(NestedField(1, "id", LongType(), doc="old"))
         diff = calculate_table_diff(current, _table_metadata(NestedField(1, "id", LongType(), doc=doc)))
         print_visual_diff(console, _table("t"), diff)
         return console.export_text()
 
-    assert "Comment -> none (apply leaves the current comment unchanged)" in output(None)
+    assert "Comment -> none (apply stores an empty string)" in output(None)
     assert 'Comment -> ""' in (empty := output(""))
-    assert "unchanged" not in empty
+    assert "apply stores" not in empty
 
 
 def test_print_update_tells_a_column_with_a_dot_from_a_nested_field():
