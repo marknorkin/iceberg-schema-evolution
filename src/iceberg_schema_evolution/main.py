@@ -29,7 +29,7 @@ from iceberg_schema_evolution.plan import namespace_drop, plan_file
 from iceberg_schema_evolution.plan.apply import db_apply, table_apply
 
 # Ensure you have the diff_print module created as shown below
-from iceberg_schema_evolution.plan.dry_run.diff_print import print_visual_diff
+from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
 
@@ -180,6 +180,8 @@ def _report_changes(console: Console, plans: list[EvolutionPlan], allow_drops: b
             console.print(f"[bold red]DROP DETECTED[/bold red]: {as_markup_text(plan.identifier.fully_qualified_name)}")
             if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
                 _report_namespace_tables(console, plan, allow_drops)
+        elif plan.action == PlanAction.CREATE:
+            print_create(console, plan.identifier.fully_qualified_name, plan.desired_metadata)
         else:
             print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
 

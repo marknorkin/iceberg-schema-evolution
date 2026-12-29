@@ -1,8 +1,13 @@
+from collections.abc import Iterable, Iterator
+
+from pyiceberg.schema import Schema
+from pyiceberg.types import ListType, MapType, NestedField, StructType
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from iceberg_schema_evolution.display import as_markup_text
+from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType, qualified_name
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, describe_type
 
@@ -21,6 +26,87 @@ def print_visual_diff(console: Console, resource_name: str, diff):
         _print_database_diff(console, resource_name, diff)
     else:
         console.print(f"[bold red]Unknown diff type for {_data(resource_name)}[/bold red]")
+
+
+def print_create(console: Console, resource_name: str, desired: IcebergMetadata):
+    """
+    Shows a database or table that the plan creates, with everything that apply sends to the target catalog.
+    A CREATE has no diff, because there is no current state. As above, every name and value goes through _data.
+    """
+    if desired.resource_type == IcebergSupportedObjectType.NAMESPACE:
+        console.print(Panel(f"[bold green]DATABASE CREATE:[/bold green] {_data(resource_name)}", expand=False))
+    else:
+        console.print(Panel(f"[bold green]TABLE CREATE:[/bold green] {_data(resource_name)}", expand=False))
+        _print_table_definition(console, desired)
+
+    _print_definition_part(console, "Properties", ("Property", "Value"), sorted(desired.properties.items()))
+    console.print("")  # Spacing
+
+
+def _print_table_definition(console: Console, desired: IcebergMetadata):
+    if desired.format_version is not None:
+        console.print(f"Format version: {_data(desired.format_version)}")
+
+    fields = list(_all_fields(desired.schema))
+    names = {field.field_id: qualified_name(path) for path, field in fields}
+
+    def source(field_id: int) -> str:
+        return names.get(field_id, f"<unknown field id {field_id}>")
+
+    _print_definition_part(
+        console,
+        "Columns",
+        ("Column", "Type", "Nullability", "Comment"),
+        (
+            (qualified_name(path), describe_type(f.field_type), "Required" if f.required else "Optional", f.doc or "")
+            for path, f in fields
+        ),
+    )
+    _print_definition_part(
+        console,
+        "Partitioning",
+        ("Partition field", "Source column", "Transform"),
+        ((f.name, source(f.source_id), f.transform) for f in desired.partition_spec.fields),
+    )
+    _print_definition_part(
+        console,
+        "Sort order",
+        ("Source column", "Transform", "Direction", "Null order"),
+        ((source(f.source_id), f.transform, f.direction, f.null_order) for f in desired.sort_order.fields),
+    )
+
+
+def _all_fields(schema: Schema) -> Iterator[tuple[tuple[str, ...], NestedField]]:
+    """Each column, followed by the fields nested in it: the type text does not show their nullability or comment."""
+
+    def walk(parent: tuple[str, ...], fields: Iterable[NestedField]):
+        for field in fields:
+            path = (*parent, field.name)
+            yield path, field
+            match field.field_type:
+                case StructType() as struct:
+                    yield from walk(path, struct.fields)
+                case ListType() as list_type:
+                    yield from walk(path, (list_type.element_field,))
+                case MapType() as map_type:
+                    yield from walk(path, (map_type.key_field, map_type.value_field))
+
+    return walk((), schema.fields)
+
+
+def _print_definition_part(console: Console, title: str, headers: tuple[str, ...], rows: Iterable[tuple]):
+    """A table with the rows, or "<title>: none"."""
+    rows = list(rows)
+    if not rows:
+        console.print(f"{title}: none")
+        return
+    table = Table(title=title, show_header=True, header_style="bold green")
+    for header in headers:
+        # "fold": by default Rich cuts off a long word that does not fit, and the reviewer must see the full value.
+        table.add_column(header, overflow="fold")
+    for row in rows:
+        table.add_row(*(_data(value) for value in row))
+    console.print(table)
 
 
 def _print_database_diff(console: Console, db_name: str, diff: DatabaseDiff):

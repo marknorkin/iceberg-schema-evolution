@@ -1,10 +1,15 @@
 import pytest
-from pyiceberg.types import IntegerType, NestedField, StringType, StructType
+from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
+from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType, TimestampType
 from rich.console import Console
 
+from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
-from iceberg_schema_evolution.plan.dry_run.diff_print import print_visual_diff
+from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
 
 
 @pytest.fixture
@@ -268,3 +273,132 @@ def test_print_visual_diff_nested_changes_without_field_ids(console):
     assert "7:" not in output
     assert "device.browser" in output
     assert "✗ tags: cannot change type list<string> -> string (not supported in place: apply fails)" in output
+
+
+def _table_metadata(*fields, spec=UNPARTITIONED_PARTITION_SPEC, order=UNSORTED_SORT_ORDER, properties=None):
+    return IcebergMetadata(
+        resource_type=IcebergSupportedObjectType.TABLE,
+        schema=Schema(*fields),
+        partition_spec=spec,
+        sort_order=order,
+        properties=properties or {},
+        format_version=2,
+    )
+
+
+def _database_metadata(properties):
+    return IcebergMetadata(resource_type=IcebergSupportedObjectType.NAMESPACE, schema=None, properties=properties)
+
+
+def _rows(output):
+    """The cells of each data row in the Rich tables."""
+    return [[cell.strip() for cell in line.strip("│").split("│")] for line in output.splitlines() if line[:1] == "│"]
+
+
+def test_print_create_database(console):
+    print_create(console, "sales", _database_metadata({"owner-team": "data", "comment": "Sales data"}))
+    output = console.export_text()
+
+    assert "DATABASE CREATE: sales" in output
+    assert ["owner-team", "data"] in _rows(output)
+    assert ["comment", "Sales data"] in _rows(output)
+    assert "Columns" not in output
+    assert "Unknown diff type" not in output
+
+
+def test_print_create_database_without_properties(console):
+    print_create(console, "sales", _database_metadata({}))
+
+    assert "Properties: none" in console.export_text()
+
+
+def test_print_create_table_shows_the_whole_definition(console):
+    device = StructType(NestedField(5, "os", StringType(), required=True, doc="OS name"))
+    meta = _table_metadata(
+        NestedField(1, "id", LongType(), required=True, doc="Primary key"),
+        NestedField(2, "ts", TimestampType(), required=False),
+        NestedField(3, "device", device, required=False),
+        spec=PartitionSpec(
+            PartitionField(2, 1000, DayTransform(), "ts_day"), PartitionField(1, 1001, BucketTransform(16), "id_bucket")
+        ),
+        order=SortOrder(
+            SortField(5, IdentityTransform(), SortDirection.DESC, NullOrder.NULLS_LAST),
+            SortField(1, IdentityTransform(), SortDirection.ASC, NullOrder.NULLS_FIRST),
+        ),
+        properties={"write.format.default": "parquet"},
+    )
+
+    print_create(console, "db.events", meta)
+    output = console.export_text()
+
+    assert "TABLE CREATE: db.events" in output
+    assert "Format version: 2" in output
+    rows = _rows(output)
+    for row in (
+        ["id", "long", "Required", "Primary key"],
+        ["ts", "timestamp", "Optional", ""],
+        ["device", "struct<os: string>", "Optional", ""],
+        ["device.os", "string", "Required", "OS name"],
+        ["ts_day", "ts", "day"],
+        ["id_bucket", "id", "bucket[16]"],
+        ["device.os", "identity", "DESC", "NULLS LAST"],
+        ["id", "identity", "ASC", "NULLS FIRST"],
+        ["write.format.default", "parquet"],
+    ):
+        assert row in rows
+
+
+def test_print_create_table_shows_the_nullability_inside_lists_and_maps(console):
+    items = ListType(3, StructType(NestedField(4, "sku", StringType(), required=True)), element_required=True)
+    counts = MapType(6, StringType(), 7, LongType(), value_required=False)
+
+    print_create(console, "t", _table_metadata(NestedField(1, "items", items), NestedField(2, "counts", counts)))
+
+    rows = _rows(console.export_text())
+    assert ["items.element", "struct<sku: string>", "Required", ""] in rows
+    assert ["items.element.sku", "string", "Required", ""] in rows
+    assert ["counts.key", "string", "Required", ""] in rows
+    assert ["counts.value", "long", "Optional", ""] in rows
+
+
+def test_print_create_table_says_which_parts_are_empty(console):
+    print_create(console, "t", _table_metadata(NestedField(1, "id", LongType())))
+    output = console.export_text()
+
+    for part in ("Partitioning: none", "Sort order: none", "Properties: none"):
+        assert part in output
+
+
+def test_print_create_tells_a_column_with_a_dot_from_a_nested_field(console):
+    print_create(console, "t", _table_metadata(NestedField(1, "a.b", LongType())))
+
+    assert ['"a.b"', "long", "Optional", ""] in _rows(console.export_text())
+
+
+def test_print_create_shows_a_long_value_in_full_on_a_narrow_terminal():
+    narrow = Console(record=True, width=40)
+    value = "".join(f"{i:03d}" for i in range(50))
+
+    print_create(narrow, "db", _database_metadata({"p": value}))
+
+    assert "".join(row[-1] for row in _rows(narrow.export_text()) if row[0] in ("p", "")) == value
+
+
+@pytest.mark.parametrize(("data", "shown"), [(MARKUP, MARKUP), (CONTROL, "\\x1b[1A\\x1b[2K")])
+def test_print_create_shows_data_literally(data, shown):
+    console = Console(record=True, width=250)
+    struct = StructType(NestedField(2, f"nested{data}", StringType()))
+    meta = _table_metadata(
+        NestedField(1, f"col{data}", struct, doc=f"doc{data}"),
+        spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), f"part{data}")),
+        order=SortOrder(SortField(2, IdentityTransform())),
+        properties={f"key{data}": f"value{data}"},
+    )
+
+    print_create(console, f"table{data}", meta)
+    print_create(console, f"db{data}", _database_metadata({f"dbkey{data}": f"dbvalue{data}"}))
+    output = console.export_text()
+
+    assert "\x1b" not in output
+    for name in ("table", "col", "nested", "doc", "part", "key", "value", "db", "dbkey", "dbvalue"):
+        assert f"{name}{shown}" in output

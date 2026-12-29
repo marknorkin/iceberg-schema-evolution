@@ -10,7 +10,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 from pyiceberg.exceptions import CommitFailedException, NoSuchNamespaceError, NoSuchTableError
+from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table.sorting import SortOrder
 from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 from rich.console import Console
 
@@ -24,7 +26,12 @@ from iceberg_schema_evolution.main import (
     main,
     run_schema_evolution_pipeline,
 )
-from iceberg_schema_evolution.models import REFUSED_TABLE_PROPERTIES, IcebergIdentifier, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import (
+    REFUSED_TABLE_PROPERTIES,
+    IcebergIdentifier,
+    IcebergMetadata,
+    IcebergSupportedObjectType,
+)
 from iceberg_schema_evolution.plan import plan_file
 from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
@@ -664,6 +671,28 @@ def test_report_changes_prints_a_dropped_name_literally():
     _report_changes(out, [plan])
 
     assert "DROP DETECTED: db.[bold green]t[/bold green]" in out.export_text()
+
+
+@pytest.mark.parametrize("table", [None, "orders"])
+def test_report_changes_shows_a_create_plan_as_a_creation(table):
+    out = Console(record=True, width=200, file=io.StringIO())
+    kind = IcebergSupportedObjectType.TABLE if table else IcebergSupportedObjectType.NAMESPACE
+    desired = IcebergMetadata(
+        resource_type=kind,
+        schema=Schema(NestedField(1, "order_id", LongType(), required=True)) if table else None,
+        partition_spec=PartitionSpec() if table else None,
+        sort_order=SortOrder() if table else None,
+        properties={"team": "data-platform"},
+    )
+    ident = IcebergIdentifier(catalog=None, db="sales", table=table, type=kind)
+
+    _report_changes(out, [EvolutionPlan(identifier=ident, action=PlanAction.CREATE, desired_metadata=desired)])
+
+    text = out.export_text()
+    assert ("TABLE CREATE: sales.orders" if table else "DATABASE CREATE: sales") in text
+    assert "data-platform" in text
+    assert ("order_id" in text) == bool(table)
+    assert "Unknown diff type" not in text
 
 
 IDENT_WITH_MARKUP = "[bold green]t[/bold green]\x1b[2K"
