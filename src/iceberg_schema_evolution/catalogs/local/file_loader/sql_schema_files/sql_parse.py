@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.spark import Spark
-from sqlglot.errors import ParseError, TokenError
+from sqlglot.errors import TokenError
 from sqlglot.tokens import Token, TokenType
 
 from iceberg_schema_evolution.catalogs.local.file_loader.object_names import check_declared_name
@@ -17,6 +17,8 @@ from iceberg_schema_evolution.models import (
     is_reserved_namespace,
     reject_refused_table_properties,
 )
+
+_SUPPORTED_KINDS = frozenset({"DATABASE", "SCHEMA", "TABLE"})
 
 
 class DisallowedDDLError(ValueError):
@@ -42,6 +44,10 @@ def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) ->
                 f"allowed:\n {ddl_sql}"
             )
         raise ValueError(f"Not a CREATE statement, but {type(parsed)}: {ddl_sql}")
+
+    # Before the name is read: sqlglot gives an index or a function a target node without name parts.
+    if parsed.kind not in _SUPPORTED_KINDS:
+        raise DisallowedDDLError(f"Unsupported object type: {parsed.kind} in DDL:\n {ddl_sql}")
 
     # Unwraps the Schema to get the Table if columns are present, otherwise keeps parsed.this
     target_node = parsed.this.this if isinstance(parsed.this, exp.Schema) else parsed.this
@@ -71,9 +77,8 @@ def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) ->
             reject_refused_table_properties(identifier.fully_qualified_name, _key_value_properties(parsed))
             _check_table_ddl(parsed, identifier)
             return identifier
-        # Fallback for things that aren't supported (Index, Role, Sequence etc)
         case _:
-            raise DisallowedDDLError(f"Unsupported object type: {parsed.kind} in DDL:\n {ddl_sql}")
+            raise AssertionError(f"{parsed.kind} is in _SUPPORTED_KINDS, but nothing handles it")
 
 
 # Spark's CREATE DATABASE accepts both spellings of the property clause.
@@ -130,8 +135,8 @@ def _parse_property_list(properties_sql: str, clause: str, ddl_sql: str) -> dict
     # Same key/value grammar as TBLPROPERTIES, so databases and tables accept the same property syntax.
     try:
         parsed = sqlglot.parse_one(f"CREATE TABLE _ TBLPROPERTIES {properties_sql}", read="spark")
-    except ParseError as e:
-        raise ValueError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}") from e
+    except Exception as e:  # any exception, for the reason given in _parse_single_statement
+        raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}") from e
     properties = parsed.args.get("properties")
     entries = properties.expressions if properties else []
     if not entries or not all(type(p) is exp.Property and _is_property_entry(p) for p in entries):

@@ -17,7 +17,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     extract_iceberg_object_identifier,
 )
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import convert
-from iceberg_schema_evolution.catalogs.local.local_catalog import check_declared_ddl_with_spark
+from iceberg_schema_evolution.catalogs.local.local_catalog import _declared_fields, check_declared_ddl_with_spark
 from iceberg_schema_evolution.models import IcebergSupportedObjectType
 
 # No deadline: the first example pays for the start of Spark. No database: nothing is written to the checkout.
@@ -47,6 +47,8 @@ _NAMES = st.text("abc`'\".- \\1;", min_size=1, max_size=8)
 @_FAST
 @given(st.sampled_from(["", "CREATE DATABASE a ", "CREATE TABLE a.t (id INT) "]), _sql_text(_CLAUSES, max_size=6))
 @example("", "'")
+@example("", "CREATE INDEX idx ON sales.orders (id)")
+@example("CREATE DATABASE a ", "WITH DBPROPERTIES ('k'=map (int))")
 def test_random_sql_is_accepted_or_refused_with_a_value_error(start, clauses):
     try:
         extract_iceberg_object_identifier(start + clauses)
@@ -85,6 +87,8 @@ def test_spark_reads_random_yaml_values_as_declared(spark_session):
 
         assert check_declared_ddl_with_spark(spark_session, sql) == (database, table)
         plan = spark_session._jsparkSession.sessionState().sqlParser().parsePlan(sql)
+        columns = plan.columns() if "columns" in _declared_fields(plan) else plan.tableSchema()
+        assert [columns.apply(i).name() for i in range(columns.size())] == [column]
         assert _scala_map(plan.tableSpec().properties()) == properties
         read_comment = plan.tableSpec().comment()
         assert (read_comment.get() if read_comment.nonEmpty() else "") == comment
