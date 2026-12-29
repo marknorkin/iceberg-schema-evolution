@@ -122,9 +122,13 @@ def _new_session_with_own_catalog(owner, env_config_entry):
 
 
 def _set_active_session(session):
-    """PySpark has no public API for this. The package of the JVM class differs between Spark 3.5 and 4.x."""
+    """
+    Makes `session` the active one in the JVM and in PySpark, which keeps its own reference (SparkSession.active()
+    returns that one). There is no public API for this. The package of the JVM class differs between Spark 3.5 and 4.x.
+    """
     jvm_class = session._jsparkSession.getClass().getName()
     getattr(session._jvm, jvm_class).setActiveSession(session._jsparkSession)
+    type(session)._activeSession = session
 
 
 # STANDARD FIXTURES (Session Scope) - most of the test cases shall use session-scoped fixtures for fast execution
