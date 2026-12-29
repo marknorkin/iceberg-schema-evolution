@@ -155,7 +155,7 @@ skipping releases younger than 7 days (security updates skip that wait):
 |---|---|---|
 | uv, runtime dependencies, direct and transitive | `uv.lock` only (`lockfile-only`: ranges in `pyproject.toml` stay as they are) | `fix(deps):` |
 | uv, dev/test groups | `uv.lock` only | `chore(deps):` |
-| uv, release tools (`.github/release-tools/uv.lock`: semantic-release, packaging, pip-audit) | that lock only | `chore(deps):` |
+| uv, release tools (`release-tools/uv.lock`: semantic-release, packaging, pip-audit) | that lock only | `chore(deps):` |
 | GitHub Actions (workflows, `.github/actions/*`) | SHA pin and its `# vX.Y.Z` comment | `ci:` |
 | Docker | literal `FROM` images only; the Dockerfile's ARG base images are not seen | `fix(deps):` |
 
@@ -199,8 +199,8 @@ Push the change to a `beta/<topic>` branch (or `alpha/<topic>`). The release wor
 `X.Y.Z-beta.N[-sparkA.B]`. No floating tag moves. The person who asked for the version can try it on their platform
 before it reaches `main`.
 
-A push that changes nothing outside `.github/` (only workflows, or an empty commit) doesn't start the release
-workflow (`paths-ignore`). Start it by hand: `gh workflow run release.yaml --ref beta/<topic>`. Like every release, a
+A push that changes nothing outside `.github/` and `release-tools/` (only workflows or release tools, or an empty
+commit) doesn't start the release workflow (`paths-ignore`). Start it by hand: `gh workflow run release.yaml --ref beta/<topic>`. Like every release, a
 prerelease waits for approval in the `pypi` and `release` environments.
 
 ### How a release is published
@@ -330,11 +330,11 @@ published against an unchanged lock still opens the issue.
 
 [`dependency-audit.yaml`](../.github/workflows/dependency-audit.yaml) runs `pip-audit` over `uv.lock` for each Spark
 line, in two scopes: runtime (`--no-dev`, what the wheel and images ship) and all groups (plus the dev and test tools),
-and over `.github/release-tools/uv.lock` (the release and audit tools), which fails like the all-groups scope.
+and over `release-tools/uv.lock` (the release and audit tools), which fails like the all-groups scope.
 
 | Where | When it audits | What fails it |
 |---|---|---|
-| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes a `uv.lock` (root or `.github/release-tools`) or `dependency-audit.yaml` | any advisory |
+| `ci.yaml` on a PR (part of `ci-ok`) | only if the PR changes a `uv.lock` (root or `release-tools`) or `dependency-audit.yaml` | any advisory |
 | `ci.yaml` in a release | always | a runtime advisory; dev/test ones are only reported |
 | `upstream-canary.yaml`, weekly | always | any advisory (opens the canary issue) |
 

@@ -4,7 +4,7 @@ name: Dependency audit
 # images`), in two scopes:
 #   runtime     `--no-dev --extra sparkXY`: what the wheel and the line's image ship
 #   all-groups  `--all-groups --extra sparkXY`: plus the dev and test tools
-# and once over .github/release-tools/uv.lock (semantic-release, packaging, pip-audit itself), gated like all-groups.
+# and once over release-tools/uv.lock (semantic-release, packaging, pip-audit itself), gated like all-groups.
 # Reusable only, called by:
 #   ci.yaml, on PRs     changed-only: audits only when the PR changes a uv.lock (or this file), gate: all
 #   ci.yaml, releases   (release.yaml reuses ci.yaml) always audits, gate: runtime; dev/test advisories are only reported,
@@ -50,7 +50,7 @@ jobs:
         run: |
           case "$GATE" in all|runtime) ;; *) echo "::error::gate must be 'all' or 'runtime', got '$GATE'"; exit 1 ;; esac
           if [ "$CHANGED_ONLY" = true ] && [ "$EVENT" = pull_request ] \
-              && git diff --quiet HEAD^1 HEAD -- uv.lock .github/release-tools/uv.lock .github/workflows/dependency-audit.yaml; then
+              && git diff --quiet HEAD^1 HEAD -- uv.lock release-tools/uv.lock .github/workflows/dependency-audit.yaml; then
             echo "No uv.lock changed in this PR: nothing to audit." | tee -a "$GITHUB_STEP_SUMMARY"
             echo "audit=false" >> "$GITHUB_OUTPUT"
           else
@@ -69,7 +69,7 @@ jobs:
         with:
           version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
 
-      # pip-audit itself (and its dependencies) comes from .github/release-tools/uv.lock, pinned and hashed.
+      # pip-audit itself (and its dependencies) comes from release-tools/uv.lock, pinned and hashed.
       # The exports are fully pinned and hashed from uv.lock, so pip-audit checks them as they are (--no-deps) and
       # installs nothing (--disable-pip).
       - name: Audit uv.lock
@@ -86,7 +86,7 @@ jobs:
           audit() {
             echo "### $1" >> "$GITHUB_STEP_SUMMARY"
             # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is a list of flags
-            if uv run --project .github/release-tools --frozen pip-audit --disable-pip --no-deps --progress-spinner off \
+            if uv run --project release-tools --frozen pip-audit --disable-pip --no-deps --progress-spinner off \
                 -r "requirements-$1.txt" -f markdown -o "audit-$1.md" $PIP_AUDIT_ARGS; then
               echo "No known vulnerabilities." >> "$GITHUB_STEP_SUMMARY"
               return
@@ -108,7 +108,7 @@ jobs:
               audit "$extra-$scope" "$scope"
             done
           done
-          uv export --project .github/release-tools --frozen --no-emit-project --format requirements-txt \
+          uv export --project release-tools --frozen --no-emit-project --format requirements-txt \
             -o requirements-release-tools.txt > /dev/null
           audit release-tools tools
           exit "$status"

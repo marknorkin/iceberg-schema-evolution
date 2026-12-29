@@ -36,6 +36,7 @@ on:
     branches: [main, "alpha/**", "beta/**"]
     paths-ignore:
       - ".github/**"
+      - "release-tools/**"
   workflow_dispatch:
 
 concurrency:
@@ -84,11 +85,11 @@ jobs:
           version: "0.13.10" # same uv as UV_IMAGE in the Dockerfile
           enable-cache: false # no Actions cache in a job that publishes (cache poisoning)
 
-      # The release tools (python-semantic-release, packaging) are their own project, .github/release-tools, with its
+      # The release tools (python-semantic-release, packaging) are their own project, release-tools, with its
       # own uv.lock: exact versions and hashes, nothing resolved at release time. Run from the repo root, so
       # semantic-release reads the root pyproject.toml.
       - name: Install the release tools
-        run: uv sync --project .github/release-tools --frozen
+        run: uv sync --project release-tools --frozen
 
       - name: Determine next version
         id: semver
@@ -102,7 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NEXT_TAG=$(uv run --project .github/release-tools --frozen semantic-release version --print-tag)
+          NEXT_TAG=$(uv run --project release-tools --frozen semantic-release version --print-tag)
 
           TAG=
           RESUME=false
@@ -141,7 +142,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
-          uv run --project .github/release-tools --frozen
+          uv run --project release-tools --frozen
           semantic-release version --skip-build --no-commit --no-changelog --no-vcs-release
 
       - name: Build wheel and sdist
@@ -151,7 +152,7 @@ jobs:
         run: |
           uv build --out-dir dist
           # hatch-vcs builds a dev version if HEAD isn't exactly at the tag or the tree is dirty: never ship that.
-          EXPECTED=$(uv run --project .github/release-tools --frozen python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${TAG#v}")
+          EXPECTED=$(uv run --project release-tools --frozen python -c 'import sys; from packaging.version import Version; print(Version(sys.argv[1]))' "${TAG#v}")
           ls dist
           wheels=(dist/*-"${EXPECTED}"-*.whl)
           [ -e "${wheels[0]}" ] || { echo "::error::Wheel version is not ${EXPECTED}."; exit 1; }
@@ -242,7 +243,7 @@ jobs:
           TAG: ${{ steps.semver.outputs.tag }}
           PRERELEASE: ${{ steps.semver.outputs.prerelease }}
         run: |
-          uv run --project .github/release-tools --frozen python .github/scripts/release_notes.py "$TAG" notes.md
+          uv run --project release-tools --frozen python .github/scripts/release_notes.py "$TAG" notes.md
           { echo; echo; cat compatibility.md; } >> notes.md
           if STATE=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             [ "$STATE" = true ] || { echo "::error::$TAG is already published."; exit 1; }

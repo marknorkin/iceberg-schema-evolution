@@ -294,3 +294,19 @@ def test_the_canary_runs_the_shared_test_task():
     canary = yaml.safe_load((REPO / ".github" / "workflows" / "upstream-canary.yaml").read_text())
     steps = {step.get("name"): step.get("run") for step in canary["jobs"]["newest-deps"]["steps"]}
     assert steps["Unit and integration tests"] == "uv run --no-sync task test --no-cov"
+
+
+def test_dependabot_can_open_prs_for_every_directory():
+    """Under .github/, Dependabot accepts changes from few ecosystems: the job fails when it finds an update."""
+    uv_directories = set()
+    config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
+    for update in config["updates"]:
+        directories = update.get("directories") or [update["directory"]]
+        for directory in directories:
+            assert (REPO / directory.strip("/").removesuffix("/*")).is_dir(), directory
+            if update["package-ecosystem"] != "github-actions":
+                assert not directory.startswith("/.github"), directory
+            if update["package-ecosystem"] == "uv":
+                uv_directories.add(directory)
+    # Both projects with a uv.lock. Without its entry, a lockfile gets no scheduled updates.
+    assert uv_directories >= {"/", "/release-tools"}

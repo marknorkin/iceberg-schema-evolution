@@ -3,7 +3,7 @@
 # updates ignore the cooldown and the schedule, but use the same commit prefixes.
 #
 # Commit prefixes follow docs/versioning.md: a bump that changes what the wheel or images ship is `fix(deps):` and
-# cuts a patch release on merge; workflows, dev/test tools and .github/release-tools are `ci:` / `chore(deps):` and
+# cuts a patch release on merge; workflows, dev/test tools and release-tools are `ci:` / `chore(deps):` and
 # release nothing.
 # Dependabot adds the colon itself.
 #
@@ -61,7 +61,9 @@ updates:
 
   - package-ecosystem: uv
     # The release and audit tools' own project (semantic-release, packaging, pip-audit): nothing here ships.
-    directory: "/.github/release-tools"
+    # Not under .github/: Dependabot refuses to open a PR there for most ecosystems, uv included
+    # (dependabot/dependabot-core#15721).
+    directory: "/release-tools"
     schedule:
       interval: weekly
       day: monday
