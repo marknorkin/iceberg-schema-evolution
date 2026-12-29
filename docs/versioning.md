@@ -170,8 +170,9 @@ Dockerfile default, kept equal by `test_compat.py`) and Trivy (version and sha25
 `.github/actions/setup-trivy`).
 
 `UV_IMAGE` and the `# syntax` image are pinned by digest. Change the version and the digest together.
-`docker buildx imagetools inspect <image>:<version>` prints the digest of the multi-platform index. `PYTHON_IMAGE` and
-`JAVA_IMAGE` are not pinned on purpose: every release pulls their latest security fixes, and nothing would bump a pin.
+`docker buildx imagetools inspect <image>:<version>` prints the digest of the multi-platform index. The `docker` job in
+CI fails if a digest is not the version in its tag. `PYTHON_IMAGE` and `JAVA_IMAGE` are not pinned on purpose: every
+release pulls their latest security fixes, and nothing would bump a pin.
 
 ### Adding or changing a version
 
