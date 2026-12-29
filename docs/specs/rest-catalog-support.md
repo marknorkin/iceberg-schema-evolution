@@ -95,6 +95,7 @@ There is no policy file. The schema directory holds only the desired state, so t
 **Object names** (both backends; finished for JDBC in PR 44, v0.3.9, see [section 6.9](#69-names-that-pyiceberg-reads-as-another-object)):
 
 - The loaders refuse a namespace or a table whose name holds a dot, before Spark starts. The local catalog cannot tell `("na.me", "orders")` from `("na", "me", "orders")`.
+- The loaders also refuse an empty namespace name, before Spark starts (finished in PR 56, v0.3.16).
 - The tool gives PyIceberg a tuple for each object, never a string with dots.
 - **Whitespace at the start or the end of a namespace name.** PyIceberg removes it on a JDBC catalog, also from a tuple, and then acts on another namespace.
   - The loaders refuse such a namespace on both backends, before Spark starts, because the local catalog is a JDBC catalog.
@@ -103,7 +104,7 @@ There is no policy file. The schema directory holds only the desired state, so t
 - A listing of the tables or views of a namespace must return names with exactly two parts, and the first part must be that namespace. Otherwise the run stops before any write, and the error names the namespace. The listing of the REST fixture for a namespace with a dot is one example.
 - An undeclared table can have a dot in its name, because another tool can create it. The tool shows and records a part in double quotes if it holds a dot, or whitespace at its start or end: `na."me.orders"`. It does the same for a part that is empty, that holds a double quote or a control character, or that holds a backslash at its end or before a `[`. Inside the quotes, each double quote and each backslash is doubled.
 - **Other names that the tool refuses to drop.** On a JDBC target, these are a namespace with a backslash in its name, because PyIceberg cannot list its nested namespaces on Postgres, and a namespace with an empty first part, such as `.x`. The rules for `--allow-drops` are the same as for whitespace.
-- **Names that sqlglot and Spark read differently.** The tool compares both readings before it runs a statement locally, and stops if they differ. This check runs after Spark starts, but before the tool reads the target.
+- **Names that sqlglot and Spark read differently.** The tool compares both readings before it runs a statement locally, and stops if they differ. This check runs after Spark starts, but before the tool reads a namespace, a table or a view of the target. On REST, discovery and login can already have occurred ([section 3.2](#32-destinations-and-transport)).
 
 **When a saved plan is stale** (zero writes at P-check):
 
@@ -623,7 +624,7 @@ A forbidden item anywhere in the plan means zero writes.
   Evolution runs refuse anything but `provisioned`: "provision the catalog first with `catalog init-tables`". `partial` and `inspection failed` refuse everything.
 - **Provisioning is a separate operation:** `catalog init-tables`, JDBC only. It runs only from `unprovisioned`. It creates the catalog tables, reports the resulting schema version, then exits. Evolution runs **never** write catalog DDL.
   - On a v1 schema, it also reports that PyIceberg cannot list views on this catalog, so a namespace drop warns about hidden views ([section 3.11](#311-namespace-inventory)).
-  - PyIceberg 0.10 creates v0 and 0.12 creates v1 with the same construction settings. The [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs) task adds both to the operator guide and to the [compatibility record](../catalogs/compatibility-record.md).
+  - PyIceberg 0.10 creates v0 and 0.12 creates v1 with the same construction settings. The [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs) task adds both to the README and to the [compatibility record](../catalogs/compatibility-record.md).
 - **Confirmation for `catalog init-tables`.**
   - The destination fingerprint is the first 32 hex characters of sha256 over **canonical JSON** (sorted keys, no whitespace, UTF-8) of these non-secret fields, shown before confirmation:
     - `operation: "init-tables"`;
@@ -764,7 +765,7 @@ In each case the namespace stays listed. In the two-job case, failed updates are
 | PR to `main`, before the [stable REST release](#stable-rest-release) | The base jobs | – |
 | PR to `feat/reviewed-drops` (after [CI for the integration branch](#ci-for-the-integration-branch)) | The same rows as a PR to `main` | – |
 | PR `feat/reviewed-drops` → `main` ([reviewed-drops release](#reviewed-drops-release)) | The same rows as a PR to `main` | – |
-| PR to `beta/rest` | The base jobs + fixture newest and oldest (from the [REST backend](#rest-backend) task on) + polaris-newest (from the [Polaris support](#polaris-support) task on) | The full window matrix, and Lakekeeper and Nessie (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on), when paths match |
+| PR to `beta/rest` | The base jobs + fixture newest and oldest (from the [REST backend](#rest-backend) task on) + polaris-newest (from the [Polaris support](#polaris-support) task on) | The rest of the full window matrix, and Lakekeeper and Nessie (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on), when paths match |
 | PR `beta/rest` → `main` ([stable REST release](#stable-rest-release)) | The base jobs + the full window matrix (it includes fixture newest and oldest, and polaris-newest) + Lakekeeper and Nessie | – |
 | PR to `main`, after the [stable REST release](#stable-rest-release) | The base jobs + fixture newest and oldest + polaris-newest | The rest of the full window matrix, and Lakekeeper and Nessie, when paths match |
 | PR with the label `all-catalogs` (from the [Lakekeeper and Nessie support](#lakekeeper-and-nessie-support) task on) | The rows of its base branch + Lakekeeper and Nessie | As for its base branch |
@@ -812,7 +813,7 @@ These criteria are normative. The [stable REST release](#stable-rest-release) mu
 | The systems configured to receive credentials are identifiable | Dry-run prints the catalog URI, the issuer and the effective catalog URI ([section 3.2](#32-destinations-and-transport) tests). [Section 3.4](#34-output-and-sensitive-data) secret-sentinel tests on every output channel. What the server does with the credentials is outside the tool ([Responsibilities](../security.md#responsibilities)). |
 | Safe recovery from a lost response | [Section 3.6](#36-preflight-order-and-outcomes) tests: a lost commit response is `unknown`, the run stops, and it sends no further writes. If the catalog committed the update, a fresh dry-run shows no pending change for it. If not, a fresh dry-run shows the update again; an ambiguous success followed by a conflict stays `unknown`. |
 | Supported combinations only | [Section 4](#4-ci-event-matrix), the row for the PR from `beta/rest` to `main`: the full matrix is required on that PR, Lakekeeper and Nessie included. The release push runs the product tests of all four servers on the commit that ships. |
-| A namespace update is reported as it happened | [Section 3.6](#36-preflight-order-and-outcomes) tests: one for each cell of the outcome table, and a second dry-run that converges on each supported catalog ([section 3.7](#37-property-policy) tests) |
+| A namespace update is reported as it happened | [Section 3.6](#36-preflight-order-and-outcomes) tests: one for each cell of the outcome table. On each supported catalog, the second dry-run shows no change after a normal update, and after an update that the tool splits ([section 3.7](#37-property-policy) tests). One exception: an update with sets and removals on Polaris with `generic`. There, the second dry-run shows only the removals, and the dry-run after the next apply shows no change ([Polaris support](#polaris-support)). |
 | Exclusivity procedure works | [Section 2.1](#21-phases) rehearsal: two competing jobs with recorded write intervals that don't overlap, for GitHub and Airflow |
 
 ### 6.2 Rules for every task
@@ -963,7 +964,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 #### Read-only opening of JDBC catalogs
 
 - **Base:** `feat/reviewed-drops`. **Type:** `feat!:`. **Depends on:** [destination and table identities](#destination-and-table-identities).
-- **Scope:** open JDBC without writes ([section 3.10](#310-opening-the-target-without-writing-jdbc)), `catalog init-tables` with its confirmation ([section 3.10](#310-opening-the-target-without-writing-jdbc)) and its Docker dispatch ([section 3.9](#39-docker-entrypoint)), and the catalog-table states. Document which schema version each PyIceberg release creates, in the operator guide and in the compatibility record ([section 3.10](#310-opening-the-target-without-writing-jdbc)).
+- **Scope:** open JDBC without writes ([section 3.10](#310-opening-the-target-without-writing-jdbc)), `catalog init-tables` with its confirmation ([section 3.10](#310-opening-the-target-without-writing-jdbc)) and its Docker dispatch ([section 3.9](#39-docker-entrypoint)), and the catalog-table states. Document which schema version each PyIceberg release creates, in the README and in the compatibility record ([section 3.10](#310-opening-the-target-without-writing-jdbc)).
 - **Acceptance:**
   - every [section 3.10](#310-opening-the-target-without-writing-jdbc) case: zero target DDL, no new file, including the implicit `schema_version: v1` case;
   - `catalog init-tables`: confirmation, cancellation, exit without evolution, in the CLI and in Docker; it reports the schema version (v0 on PyIceberg 0.10, v1 on 0.12);
@@ -1183,7 +1184,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 
 | # | Given | Then |
 |---|---|---|
-| 1 | Each property in a SQL file and in a YAML file, in lower case and in mixed case | Exit 1 before Spark starts. No class is imported, and the target is not read. One exception: the oldest supported sqlglot does not decode an escape in a key. The tool then refuses the key after Spark starts, but before the statement runs and before it reads the target. |
+| 1 | Each property in a SQL file and in a YAML file, in lower case and in mixed case | Exit 1 before Spark starts. No class is imported, and the target is not read. One exception: the oldest supported sqlglot does not decode an escape in a key. The tool then refuses the key after Spark starts, but before the statement runs and before it reads a namespace, a table or a view of the target. On REST, discovery and login can already have occurred. |
 | 2 | The error in case 1 | It names the table and the property. For `py-io-impl` and `s3.retry-strategy-impl`, it says to use the configuration of the catalog. For the location provider, it says to set the property on the table with another tool. |
 | 3 | An ordinary property, such as `team` | Accepted in both formats. |
 | 4 | A target table that has these properties, and a schema file that does not | The dry-run shows no change for them. |
