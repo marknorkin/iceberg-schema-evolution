@@ -11,7 +11,8 @@ import re
 _LINE_BREAKS = frozenset("\n")
 
 # Rich gives a meaning to a "[" and to the backslashes directly before a "[". The "[" can also come after the value.
-_MARKUP_SYNTAX = re.compile(r"(\\*)\[|(\\+)\Z")
+# The lookbehind makes a match start only at the start of a run of backslashes: the time stays linear for a long run.
+_MARKUP_SYNTAX = re.compile(r"(?<!\\)(?:(\\*)\[|(\\+)\Z)")
 # A style tag around nothing. It has no effect on the output, but it separates a value from the text that follows it.
 _EMPTY_TAG = "[none][/none]"
 
