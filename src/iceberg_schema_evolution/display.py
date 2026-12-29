@@ -5,10 +5,16 @@ through Rich markup nor through terminal control sequences (ESC/CSI cursor movem
 zero-width characters, ...), which Rich passes through to the terminal.
 """
 
-from rich.markup import escape
+import re
 
 # Kept as they are in multi-line text such as an exception message or a traceback.
 _LINE_BREAKS = frozenset("\n")
+
+# Rich gives a meaning to a "[" and to the backslashes directly before a "[". The "[" can also come after the value.
+# The lookbehind makes a match start only at the start of a run of backslashes: the time stays linear for a long run.
+_MARKUP_SYNTAX = re.compile(r"(?<!\\)(?:(\\*)\[|(\\+)\Z)")
+# A style tag around nothing. It has no effect on the output, but it separates a value from the text that follows it.
+_EMPTY_TAG = "[none][/none]"
 
 
 def visible(value, *, multiline: bool = False) -> str:
@@ -19,8 +25,18 @@ def visible(value, *, multiline: bool = False) -> str:
 
 
 def as_markup_text(value, *, multiline: bool = False) -> str:
-    """A data value to interpolate into a Rich markup string: control characters visible, markup escaped."""
-    return escape(visible(value, multiline=multiline))
+    """A data value to interpolate into a Rich markup string: control characters visible, markup escaped.
+
+    The console shows exactly visible(value), whatever text or tag comes after the value. rich.markup.escape does not
+    do this: it loses some backslashes, and a value that ends with a backslash can turn the next tag into text."""
+    return _MARKUP_SYNTAX.sub(_literal, visible(value, multiline=multiline))
+
+
+def _literal(match: re.Match[str]) -> str:
+    """Before a tag, Rich shows each pair of backslashes as one. A "[" directly before a tag cannot start a tag."""
+    backslashes = match[1] or match[2]
+    escaped = backslashes * 2 + _EMPTY_TAG if backslashes else ""
+    return escaped if match[2] else f"{escaped}[{_EMPTY_TAG}"
 
 
 def _escaped(c: str) -> str:
