@@ -181,7 +181,7 @@ def _report_changes(console: Console, plans: list[EvolutionPlan], allow_drops: b
             if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
                 _report_namespace_tables(console, plan, allow_drops)
         elif plan.action == PlanAction.CREATE:
-            print_create(console, plan.identifier.fully_qualified_name, plan.desired_metadata)
+            print_create(console, plan.identifier, plan.desired_metadata)
         else:
             print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
 

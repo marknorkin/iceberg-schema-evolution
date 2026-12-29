@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -6,7 +8,7 @@ from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransfor
 from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType, TimestampType
 from rich.console import Console
 
-from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
 from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
@@ -290,13 +292,21 @@ def _database_metadata(properties):
     return IcebergMetadata(resource_type=IcebergSupportedObjectType.NAMESPACE, schema=None, properties=properties)
 
 
+def _table(name):
+    return IcebergIdentifier(catalog=None, db="db", table=name, type=IcebergSupportedObjectType.TABLE)
+
+
+def _database(name):
+    return IcebergIdentifier(catalog=None, db=name, table=None, type=IcebergSupportedObjectType.NAMESPACE)
+
+
 def _rows(output):
     """The cells of each data row in the Rich tables."""
     return [[cell.strip() for cell in line.strip("│").split("│")] for line in output.splitlines() if line[:1] == "│"]
 
 
 def test_print_create_database(console):
-    print_create(console, "sales", _database_metadata({"owner-team": "data", "comment": "Sales data"}))
+    print_create(console, _database("sales"), _database_metadata({"owner-team": "data", "comment": "Sales data"}))
     output = console.export_text()
 
     assert "DATABASE CREATE: sales" in output
@@ -307,7 +317,7 @@ def test_print_create_database(console):
 
 
 def test_print_create_database_without_properties(console):
-    print_create(console, "sales", _database_metadata({}))
+    print_create(console, _database("sales"), _database_metadata({}))
 
     assert "Properties: none" in console.export_text()
 
@@ -328,7 +338,7 @@ def test_print_create_table_shows_the_whole_definition(console):
         properties={"write.format.default": "parquet"},
     )
 
-    print_create(console, "db.events", meta)
+    print_create(console, _table("events"), meta)
     output = console.export_text()
 
     assert "TABLE CREATE: db.events" in output
@@ -352,7 +362,9 @@ def test_print_create_table_shows_the_nullability_inside_lists_and_maps(console)
     items = ListType(3, StructType(NestedField(4, "sku", StringType(), required=True)), element_required=True)
     counts = MapType(6, StringType(), 7, LongType(), value_required=False)
 
-    print_create(console, "t", _table_metadata(NestedField(1, "items", items), NestedField(2, "counts", counts)))
+    print_create(
+        console, _table("t"), _table_metadata(NestedField(1, "items", items), NestedField(2, "counts", counts))
+    )
 
     rows = _rows(console.export_text())
     assert ["items.element", "struct<sku: string>", "Required", ""] in rows
@@ -362,7 +374,7 @@ def test_print_create_table_shows_the_nullability_inside_lists_and_maps(console)
 
 
 def test_print_create_table_says_which_parts_are_empty(console):
-    print_create(console, "t", _table_metadata(NestedField(1, "id", LongType())))
+    print_create(console, _table("t"), _table_metadata(NestedField(1, "id", LongType())))
     output = console.export_text()
 
     for part in ("Partitioning: none", "Sort order: none", "Properties: none"):
@@ -370,7 +382,7 @@ def test_print_create_table_says_which_parts_are_empty(console):
 
 
 def test_print_create_tells_a_column_with_a_dot_from_a_nested_field(console):
-    print_create(console, "t", _table_metadata(NestedField(1, "a.b", LongType())))
+    print_create(console, _table("t"), _table_metadata(NestedField(1, "a.b", LongType())))
 
     assert ['"a.b"', "long", "Optional", ""] in _rows(console.export_text())
 
@@ -379,7 +391,7 @@ def test_print_create_shows_a_long_value_in_full_on_a_narrow_terminal():
     narrow = Console(record=True, width=40)
     value = "".join(f"{i:03d}" for i in range(50))
 
-    print_create(narrow, "db", _database_metadata({"p": value}))
+    print_create(narrow, _database("db"), _database_metadata({"p": value}))
 
     assert "".join(row[-1] for row in _rows(narrow.export_text()) if row[0] in ('"p"', "")) == f'"{value}"'
 
@@ -395,8 +407,8 @@ def test_print_create_shows_data_literally(data):
         properties={f"key{data}": f"value{data}"},
     )
 
-    print_create(console, f"table{data}", meta)
-    print_create(console, f"db{data}", _database_metadata({f"dbkey{data}": f"dbvalue{data}"}))
+    print_create(console, _table(f"table{data}"), meta)
+    print_create(console, _database(f"db{data}"), _database_metadata({f"dbkey{data}": f"dbvalue{data}"}))
     output = console.export_text()
 
     assert "\x1b" not in output
@@ -406,9 +418,10 @@ def test_print_create_shows_data_literally(data):
         assert f'"{text}{data}"'.replace("\x1b", "\\u001b") in output
 
 
-def _create_output(meta):
+def _create_output(meta, name="x"):
     console = Console(record=True, width=80)
-    print_create(console, "x", meta)
+    is_table = meta.resource_type == IcebergSupportedObjectType.TABLE
+    print_create(console, _table(name) if is_table else _database(name), meta)
     return console.export_text()
 
 
@@ -455,9 +468,54 @@ def test_print_create_tells_an_empty_comment_from_no_comment():
     assert output("") != output(None)
 
 
-def test_print_create_tells_partition_field_names_with_outer_spaces_apart():
-    def output(name):
-        spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), name))
-        return _create_output(_table_metadata(NestedField(1, "id", LongType()), spec=spec))
+LONG = "normalized_for_monthly_reports_of_all_regions_and_countries"
 
-    assert output("part") != output("part ")
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (f"customer_name {LONG}", f"customer_name  {LONG}"),
+        (f"customer_name {LONG}", f"customer_name{LONG}"),
+        ("a" * 70 + " b", "a" * 70 + "  b"),
+        ("a b", "a\\u0020b"),
+        ("a b", '"a\\u0020b"'),
+        ("part", "part "),
+        ('a "b', 'a ""b'),
+    ],
+)
+def test_print_create_shows_different_names_differently(first, second):
+    def outputs(name):
+        column = NestedField(1, "id", LongType())
+        named = NestedField(1, name, LongType())
+        struct = NestedField(1, "s", StructType(NestedField(2, name, LongType())))
+        spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), name))
+        source = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "p"))
+        order = SortOrder(SortField(1, IdentityTransform()))
+        return (
+            _create_output(_table_metadata(named)),
+            _create_output(_table_metadata(struct)),
+            _create_output(_table_metadata(column, spec=spec)),
+            _create_output(_table_metadata(named, spec=source)).split("Partitioning")[1],
+            _create_output(_table_metadata(named, order=order)).split("Sort order")[1],
+            _create_output(_table_metadata(column), name),
+            _create_output(_database_metadata({}), name),
+        )
+
+    for shown_first, shown_second in zip(outputs(first), outputs(second), strict=True):
+        assert shown_first != shown_second
+
+
+@pytest.mark.parametrize(
+    "text", ["a\u00a0b", "a\u202eb\x7f", "a  b\tc", 'say "hi" \\x09', "größe\nñ 日本", "\U000e0001"]
+)
+def test_print_create_shows_free_text_as_valid_json(console, text):
+    print_create(console, _database("db"), _database_metadata({"p": text}))
+
+    _, shown = _rows(console.export_text())[-1]
+    assert json.loads(shown) == text
+
+
+def test_print_create_keeps_printable_characters_next_to_a_line_break(console):
+    print_create(console, _database("db"), _database_metadata({"p": "größe\n日本"}))
+
+    assert '"größe\\n日本"' in console.export_text()

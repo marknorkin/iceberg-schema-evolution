@@ -9,7 +9,12 @@ from rich.panel import Panel
 from rich.table import Table
 
 from iceberg_schema_evolution.display import as_markup_text
-from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType, qualified_name
+from iceberg_schema_evolution.models import (
+    IcebergIdentifier,
+    IcebergMetadata,
+    IcebergSupportedObjectType,
+    qualified_name,
+)
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, describe_type
 
@@ -30,15 +35,16 @@ def print_visual_diff(console: Console, resource_name: str, diff):
         console.print(f"[bold red]Unknown diff type for {_data(resource_name)}[/bold red]")
 
 
-def print_create(console: Console, resource_name: str, desired: IcebergMetadata):
+def print_create(console: Console, identifier: IcebergIdentifier, desired: IcebergMetadata):
     """
     Shows a database or table that the plan creates, with everything that apply sends to the target catalog.
     A CREATE has no diff, because there is no current state. As above, every name and value goes through _data.
     """
+    name = _data(_shown_name(identifier.path))
     if desired.resource_type == IcebergSupportedObjectType.NAMESPACE:
-        console.print(Panel(f"[bold green]DATABASE CREATE:[/bold green] {_data(resource_name)}", expand=False))
+        console.print(Panel(f"[bold green]DATABASE CREATE:[/bold green] {name}", expand=False))
     else:
-        console.print(Panel(f"[bold green]TABLE CREATE:[/bold green] {_data(resource_name)}", expand=False))
+        console.print(Panel(f"[bold green]TABLE CREATE:[/bold green] {name}", expand=False))
         _print_table_definition(console, desired)
 
     properties = ((_quoted(key), _quoted(value)) for key, value in sorted(desired.properties.items()))
@@ -51,7 +57,7 @@ def _print_table_definition(console: Console, desired: IcebergMetadata):
         console.print(f"Format version: {_data(desired.format_version)}")
 
     fields = list(_all_fields(desired.schema))
-    names = {field.field_id: qualified_name(path) for path, field in fields}
+    names = {field.field_id: _shown_name(path) for path, field in fields}
 
     def source(field_id: int) -> str:
         return names.get(field_id, f"<unknown field id {field_id}>")
@@ -62,7 +68,7 @@ def _print_table_definition(console: Console, desired: IcebergMetadata):
         ("Column", "Type", "Nullability", "Comment"),
         (
             (
-                qualified_name(path),
+                _shown_name(path),
                 describe_type(f.field_type),
                 "Required" if f.required else "Optional",
                 "" if f.doc is None else _quoted(f.doc),
@@ -74,7 +80,7 @@ def _print_table_definition(console: Console, desired: IcebergMetadata):
         console,
         "Partitioning",
         ("Partition field", "Source column", "Transform"),
-        ((qualified_name((f.name,)), source(f.source_id), f.transform) for f in desired.partition_spec.fields),
+        ((_shown_name((f.name,)), source(f.source_id), f.transform) for f in desired.partition_spec.fields),
     )
     _print_definition_part(
         console,
@@ -223,13 +229,29 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
     console.print("")  # Spacing
 
 
+def _shown_name(path: Iterable[str]) -> str:
+    """
+    qualified_name for the CREATE output, with each space as an escape, because Rich hides spaces where a line wraps.
+    A part with a space is in quotes, and its backslashes are doubled: a typed "\\u0020" then looks different. The plan
+    file keeps qualified_name. The result still needs _data.
+    """
+
+    def shown(part: str) -> str:
+        if " " not in part:
+            return qualified_name((part,))
+        return '"' + part.replace("\\", "\\\\").replace('"', '""').replace(" ", "\\u0020") + '"'
+
+    return ".".join(shown(part) for part in path)
+
+
 def _quoted(text: str) -> str:
     """
     Free text as a JSON string, so that two different texts do not look the same: the quotes show spaces at the ends,
-    and a tab differs from a typed "\\x09". Each repeated space is an escape, because Rich hides spaces where a line
-    wraps. The result still needs _data.
+    and a tab differs from a typed "\\t". Each repeated space is an escape, because Rich hides spaces where a line
+    wraps. Non-printable characters are JSON escapes too, so _data, which the result still needs, does not change them.
     """
-    return re.sub("(?<= ) ", r"\\u0020", json.dumps(text, ensure_ascii=False))
+    shown = "".join(c if c.isprintable() else json.dumps(c)[1:-1] for c in json.dumps(text, ensure_ascii=False))
+    return re.sub("(?<= ) ", r"\\u0020", shown)
 
 
 def _data(value) -> str:
