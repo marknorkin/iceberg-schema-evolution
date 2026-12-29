@@ -1,8 +1,20 @@
+import json
+import re
+from collections.abc import Iterable, Iterator
+
+from pyiceberg.schema import Schema
+from pyiceberg.types import ListType, MapType, NestedField, StructType
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from iceberg_schema_evolution.display import as_markup_text
+from iceberg_schema_evolution.models import (
+    IcebergIdentifier,
+    IcebergMetadata,
+    IcebergSupportedObjectType,
+    qualified_name,
+)
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff, describe_type
 
@@ -21,6 +33,95 @@ def print_visual_diff(console: Console, resource_name: str, diff):
         _print_database_diff(console, resource_name, diff)
     else:
         console.print(f"[bold red]Unknown diff type for {_data(resource_name)}[/bold red]")
+
+
+def print_create(console: Console, identifier: IcebergIdentifier, desired: IcebergMetadata):
+    """
+    Shows a database or table that the plan creates, with everything that apply sends to the target catalog.
+    A CREATE has no diff, because there is no current state. As above, every name and value goes through _data.
+    """
+    name = _data(_shown_name(identifier.path))
+    if desired.resource_type == IcebergSupportedObjectType.NAMESPACE:
+        console.print(Panel(f"[bold green]DATABASE CREATE:[/bold green] {name}", expand=False))
+    else:
+        console.print(Panel(f"[bold green]TABLE CREATE:[/bold green] {name}", expand=False))
+        _print_table_definition(console, desired)
+
+    properties = ((_quoted(key), _quoted(value)) for key, value in sorted(desired.properties.items()))
+    _print_definition_part(console, "Properties", ("Property", "Value"), properties)
+    console.print("")  # Spacing
+
+
+def _print_table_definition(console: Console, desired: IcebergMetadata):
+    if desired.format_version is not None:
+        console.print(f"Format version: {_data(desired.format_version)}")
+
+    fields = list(_all_fields(desired.schema))
+    names = {field.field_id: _shown_name(path) for path, field in fields}
+
+    def source(field_id: int) -> str:
+        return names.get(field_id, f"<unknown field id {field_id}>")
+
+    _print_definition_part(
+        console,
+        "Columns",
+        ("Column", "Type", "Nullability", "Comment"),
+        (
+            (
+                _shown_name(path),
+                describe_type(f.field_type),
+                "Required" if f.required else "Optional",
+                "" if f.doc is None else _quoted(f.doc),
+            )
+            for path, f in fields
+        ),
+    )
+    _print_definition_part(
+        console,
+        "Partitioning",
+        ("Partition field", "Source column", "Transform"),
+        ((_shown_name((f.name,)), source(f.source_id), f.transform) for f in desired.partition_spec.fields),
+    )
+    _print_definition_part(
+        console,
+        "Sort order",
+        ("Source column", "Transform", "Direction", "Null order"),
+        ((source(f.source_id), f.transform, f.direction, f.null_order) for f in desired.sort_order.fields),
+    )
+
+
+def _all_fields(schema: Schema) -> Iterator[tuple[tuple[str, ...], NestedField]]:
+    """Each column, followed by the fields nested in it: the type text does not show their nullability or comment."""
+
+    def walk(parent: tuple[str, ...], fields: Iterable[NestedField]):
+        for field in fields:
+            path = (*parent, field.name)
+            yield path, field
+            match field.field_type:
+                case StructType() as struct:
+                    yield from walk(path, struct.fields)
+                case ListType() as list_type:
+                    yield from walk(path, (list_type.element_field,))
+                case MapType() as map_type:
+                    yield from walk(path, (map_type.key_field, map_type.value_field))
+
+    return walk((), schema.fields)
+
+
+def _print_definition_part(console: Console, title: str, headers: tuple[str, ...], rows: Iterable[tuple]):
+    """A table with the rows, or "<title>: none"."""
+    rows = list(rows)
+    if not rows:
+        console.print(f"{title}: none")
+        return
+    # The lines between rows show whether the next line is a new row or the rest of a value that wraps.
+    table = Table(title=title, show_header=True, header_style="bold green", show_lines=True)
+    for header in headers:
+        # "fold": by default Rich cuts off a long word that does not fit, and the reviewer must see the full value.
+        table.add_column(header, overflow="fold")
+    for row in rows:
+        table.add_row(*(_data(value) for value in row))
+    console.print(table)
 
 
 def _print_database_diff(console: Console, db_name: str, diff: DatabaseDiff):
@@ -126,6 +227,31 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
         console.print(prop_table)
 
     console.print("")  # Spacing
+
+
+def _shown_name(path: Iterable[str]) -> str:
+    """
+    qualified_name for the CREATE output, with each space as an escape, because Rich hides spaces where a line wraps.
+    A part with a space is in quotes, and its backslashes are doubled: a typed "\\u0020" then looks different. The plan
+    file keeps qualified_name. The result still needs _data.
+    """
+
+    def shown(part: str) -> str:
+        if " " not in part:
+            return qualified_name((part,))
+        return '"' + part.replace("\\", "\\\\").replace('"', '""').replace(" ", "\\u0020") + '"'
+
+    return ".".join(shown(part) for part in path)
+
+
+def _quoted(text: str) -> str:
+    """
+    Free text as a JSON string, so that two different texts do not look the same: the quotes show spaces at the ends,
+    and a tab differs from a typed "\\t". Each repeated space is an escape, because Rich hides spaces where a line
+    wraps. Non-printable characters are JSON escapes too, so _data, which the result still needs, does not change them.
+    """
+    shown = "".join(c if c.isprintable() else json.dumps(c)[1:-1] for c in json.dumps(text, ensure_ascii=False))
+    return re.sub("(?<= ) ", r"\\u0020", shown)
 
 
 def _data(value) -> str:
