@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 ###############################################################################
 # Schema Evolution CLI for Apache Iceberg: runner image
 #
@@ -72,7 +72,9 @@
 # (`compat images`, python_image): 3.5 -> 3.11, 4.0 -> 3.13, 4.1 -> 3.14.
 ARG PYTHON_IMAGE=python:3.14-slim-trixie
 ARG JAVA_IMAGE=eclipse-temurin:17-jre
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10
+# The build tools (UV_IMAGE and the `# syntax` image on line 1) are pinned by digest: bump the version and the digest
+# together. PYTHON_IMAGE and JAVA_IMAGE float on purpose, so that every release ships their latest security fixes.
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f
 # Spark line of the image: one of SPARK_LINES in catalogs/local/config.py. Default: the newest.
 ARG SPARK_LINE=4.1
 

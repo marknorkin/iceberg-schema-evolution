@@ -165,8 +165,14 @@ also come as `fix(deps):` and cut a patch release: harmless, since nothing that 
 
 Bumped by hand, not by Dependabot: the Spark jar pins, the pyspark/PyIceberg/sqlglot ranges (above), the uv
 version (`UV_IMAGE` in the Dockerfile and setup-uv's `version:` in the workflows, kept equal by
-`test_workflows.py`), the images' base (`PYTHON_IMAGE` in `compat.py` and the Dockerfile default, kept equal by
-`test_compat.py`) and Trivy (version and sha256 in `.github/actions/setup-trivy`).
+`test_workflows.py`), the Dockerfile's `# syntax` image, the images' base (`PYTHON_IMAGE` in `compat.py` and the
+Dockerfile default, kept equal by `test_compat.py`) and Trivy (version and sha256 in
+`.github/actions/setup-trivy`).
+
+`UV_IMAGE` and the `# syntax` image are pinned by digest. Change the version and the digest together.
+`docker buildx imagetools inspect <image>:<version>` prints the digest of the multi-platform index. The `docker` job in
+CI fails if a digest is not the version in its tag. `PYTHON_IMAGE` and `JAVA_IMAGE` are not pinned on purpose: every
+release pulls their latest security fixes, and nothing would bump a pin.
 
 ### Adding or changing a version
 
