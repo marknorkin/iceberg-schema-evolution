@@ -84,6 +84,39 @@ class IcebergSupportedObjectType(StrEnum):
     TABLE = "TABLE"
 
 
+def has_outer_whitespace(name: str) -> bool:
+    """PyIceberg trims the namespace name on a JDBC catalog, also in a tuple, and then acts on another namespace."""
+    return name != name.strip()
+
+
+def qualified_name(parts: Iterable[str]) -> str:
+    """
+    The name of an object for the output and the plan file, never for a PyIceberg call.
+
+    A part is in double quotes if it is empty, holds a dot, a double quote or a control character, starts or ends with
+    whitespace, or holds a backslash at its end or before a [. So na."me.orders" is not na.me.orders. Inside the quotes,
+    each double quote and backslash is doubled. Two different names then never look the same on the console, where
+    `display.visible` shows a tab as \\x09, and Rich removes a backslash before a [ or a style tag.
+    """
+    return ".".join(_quoted(p) if _needs_quotes(p) else p for p in parts)
+
+
+def _needs_quotes(part: str) -> bool:
+    return (
+        not part
+        or not part.isprintable()
+        or "." in part
+        or '"' in part
+        or has_outer_whitespace(part)
+        or part.endswith("\\")
+        or "\\[" in part
+    )
+
+
+def _quoted(part: str) -> str:
+    return '"' + part.replace("\\", "\\\\").replace('"', '""') + '"'
+
+
 @dataclass(frozen=True)
 class IcebergIdentifier:
     catalog: str | None
@@ -93,14 +126,21 @@ class IcebergIdentifier:
     type: IcebergSupportedObjectType
 
     @property
-    def fully_qualified_name(self):
+    def path(self) -> tuple[str, ...]:
+        """The identifier for PyIceberg. Never give it a string: PyIceberg splits a string at each dot."""
         match self.type:
             case IcebergSupportedObjectType.NAMESPACE:
-                return f"{self.catalog}.{self.db}" if self.catalog else self.db
+                return (self.db,)
             case IcebergSupportedObjectType.TABLE:
-                return f"{self.catalog}.{self.db}.{self.table}" if self.catalog else f"{self.db}.{self.table}"
+                return (self.db, self.table)
             case _:
                 raise ValueError(f"Unsupported object type: {self.type}")
+
+    @property
+    def fully_qualified_name(self) -> str:
+        """The name for the output."""
+        parts = (self.catalog, *self.path) if self.catalog else self.path
+        return qualified_name(str(p) for p in parts)
 
 
 @dataclass

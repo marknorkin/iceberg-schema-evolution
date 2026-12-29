@@ -695,3 +695,56 @@ def test_overlapping_namespace_updates_fail_one_run_and_a_retry_converges(unique
 
     _execute_plans(console, catalog_client, [removal_of("b")], allow_drops=False)
     assert catalog_client.load_namespace_properties(unique_db_name) == {"exists": "true"}
+
+
+@pytest.mark.e2e
+def test_drops_never_change_another_object_with_a_similar_name(
+    e2e_infrastructure, tmp_path, unique_db_name, catalog_client, capsys
+):
+    schemas_dir = tmp_path / "schemas"
+    schemas_dir.mkdir()
+    database_file, table_file = schemas_dir / "db.sql", schemas_dir / "kept.sql"
+    database_file.write_text(f"CREATE DATABASE {unique_db_name} WITH DBPROPERTIES ('team' = 'data')")
+    table_file.write_text(f"CREATE TABLE local_iceberg.{unique_db_name}.kept (id BIGINT) USING iceberg")
+    schema = Schema(NestedField(1, "id", IntegerType()))
+    dotted, nested = (unique_db_name, "sub.orders"), (unique_db_name, "sub", "orders")
+    catalog_client.create_namespace((unique_db_name,), properties={"team": "data"})
+    catalog_client.create_namespace(nested[:2], properties={"level": "nested"})
+    catalog_client.create_table(dotted, schema=schema)
+    uuid = catalog_client.create_table(nested, schema=schema).metadata.table_uuid
+    apply = build_cli_args(schemas_dir, e2e_infrastructure, ddl_format="sql", allow_drops=True)
+
+    def execute(statement: str) -> None:
+        with catalog_client.engine.begin() as connection:
+            connection.execute(
+                sqlalchemy.text(statement), {"catalog": TARGET_CATALOG_NAME, "namespace": f"{unique_db_name} "}
+            )
+
+    def output() -> str:
+        return " ".join(capsys.readouterr().out.split())  # the console wraps long lines
+
+    try:
+        # A dot in the name of a table
+        assert run_main_safe(apply) == 0
+        assert f'{unique_db_name}."sub.orders"' in output()
+        assert catalog_client.list_tables((unique_db_name,)) == [(unique_db_name, "kept")]
+        assert catalog_client.load_table(nested).metadata.table_uuid == uuid
+
+        # Whitespace at the end of the name of a namespace. PyIceberg would trim it, so the row needs SQL.
+        execute("INSERT INTO iceberg_namespace_properties VALUES (:catalog, :namespace, 'raw', 'yes')")
+        assert run_main_safe(apply) == 1
+        assert "starts or ends with whitespace" in output()
+        execute("DELETE FROM iceberg_namespace_properties WHERE catalog_name = :catalog AND namespace = :namespace")
+
+        # A nested namespace in a namespace that is no longer declared
+        database_file.unlink()
+        table_file.unlink()
+        assert run_main_safe(apply) == 1
+        assert f"{unique_db_name}.sub: is a nested namespace" in output()
+        assert catalog_client.list_tables((unique_db_name,)) == [(unique_db_name, "kept")]
+        assert catalog_client.load_namespace_properties((unique_db_name,))["team"] == "data"
+    finally:
+        # The catalog is shared by the session, and the fixture does not clean up these objects.
+        execute("DELETE FROM iceberg_namespace_properties WHERE catalog_name = :catalog AND namespace = :namespace")
+        catalog_client.drop_table(nested)
+        catalog_client.drop_namespace(nested[:2])
