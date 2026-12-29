@@ -300,8 +300,8 @@ def test_print_create_database(console):
     output = console.export_text()
 
     assert "DATABASE CREATE: sales" in output
-    assert ["owner-team", "data"] in _rows(output)
-    assert ["comment", "Sales data"] in _rows(output)
+    assert ['"owner-team"', '"data"'] in _rows(output)
+    assert ['"comment"', '"Sales data"'] in _rows(output)
     assert "Columns" not in output
     assert "Unknown diff type" not in output
 
@@ -335,15 +335,15 @@ def test_print_create_table_shows_the_whole_definition(console):
     assert "Format version: 2" in output
     rows = _rows(output)
     for row in (
-        ["id", "long", "Required", "Primary key"],
+        ["id", "long", "Required", '"Primary key"'],
         ["ts", "timestamp", "Optional", ""],
         ["device", "struct<os: string>", "Optional", ""],
-        ["device.os", "string", "Required", "OS name"],
+        ["device.os", "string", "Required", '"OS name"'],
         ["ts_day", "ts", "day"],
         ["id_bucket", "id", "bucket[16]"],
         ["device.os", "identity", "DESC", "NULLS LAST"],
         ["id", "identity", "ASC", "NULLS FIRST"],
-        ["write.format.default", "parquet"],
+        ['"write.format.default"', '"parquet"'],
     ):
         assert row in rows
 
@@ -381,11 +381,11 @@ def test_print_create_shows_a_long_value_in_full_on_a_narrow_terminal():
 
     print_create(narrow, "db", _database_metadata({"p": value}))
 
-    assert "".join(row[-1] for row in _rows(narrow.export_text()) if row[0] in ("p", "")) == value
+    assert "".join(row[-1] for row in _rows(narrow.export_text()) if row[0] in ('"p"', "")) == f'"{value}"'
 
 
-@pytest.mark.parametrize(("data", "shown"), [(MARKUP, MARKUP), (CONTROL, "\\x1b[1A\\x1b[2K")])
-def test_print_create_shows_data_literally(data, shown):
+@pytest.mark.parametrize("data", [MARKUP, CONTROL])
+def test_print_create_shows_data_literally(data):
     console = Console(record=True, width=250)
     struct = StructType(NestedField(2, f"nested{data}", StringType()))
     meta = _table_metadata(
@@ -400,5 +400,64 @@ def test_print_create_shows_data_literally(data, shown):
     output = console.export_text()
 
     assert "\x1b" not in output
-    for name in ("table", "col", "nested", "doc", "part", "key", "value", "db", "dbkey", "dbvalue"):
-        assert f"{name}{shown}" in output
+    for name in ("table", "col", "nested", "part", "db"):
+        assert name + data.replace("\x1b", "\\x1b") in output
+    for text in ("doc", "key", "value", "dbkey", "dbvalue"):  # free text is shown as a JSON string
+        assert f'"{text}{data}"'.replace("\x1b", "\\u001b") in output
+
+
+def _create_output(meta):
+    console = Console(record=True, width=80)
+    print_create(console, "x", meta)
+    return console.export_text()
+
+
+def test_print_create_tells_a_wrapped_property_from_two_properties():
+    a, b, x, y = "a" * 36, "b" * 36, "x" * 37, "y" * 37
+
+    one = _create_output(_database_metadata({a + b: x + y}))
+    two = _create_output(_database_metadata({a: x, b: y}))
+
+    assert one.count("├") == 0
+    assert two.count("├") == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("data", "data "),
+        ("data", " data"),
+        ("a\tb", "a\\x09b"),
+        ("a\tb", "a\\tb"),
+        ("a\u202eb", "a\\u202eb"),
+        ("a b", "a\u00a0b"),
+        ("a  b", "a \\u0020b"),
+        ("a" * 60 + " " + "b" * 60, "a" * 60 + "  " + "b" * 60),  # the spaces are where the line wraps
+    ],
+)
+def test_print_create_shows_different_texts_differently(first, second):
+    def outputs(text):
+        column = NestedField(1, "id", LongType(), doc=text)
+        return (
+            _create_output(_database_metadata({"team": text})),
+            _create_output(_database_metadata({text: "team"})),
+            _create_output(_table_metadata(column)),
+        )
+
+    for shown_first, shown_second in zip(outputs(first), outputs(second), strict=True):
+        assert shown_first != shown_second
+
+
+def test_print_create_tells_an_empty_comment_from_no_comment():
+    def output(doc):
+        return _create_output(_table_metadata(NestedField(1, "id", LongType(), doc=doc)))
+
+    assert output("") != output(None)
+
+
+def test_print_create_tells_partition_field_names_with_outer_spaces_apart():
+    def output(name):
+        spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), name))
+        return _create_output(_table_metadata(NestedField(1, "id", LongType()), spec=spec))
+
+    assert output("part") != output("part ")

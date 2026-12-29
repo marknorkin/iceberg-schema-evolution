@@ -1,3 +1,5 @@
+import json
+import re
 from collections.abc import Iterable, Iterator
 
 from pyiceberg.schema import Schema
@@ -39,7 +41,8 @@ def print_create(console: Console, resource_name: str, desired: IcebergMetadata)
         console.print(Panel(f"[bold green]TABLE CREATE:[/bold green] {_data(resource_name)}", expand=False))
         _print_table_definition(console, desired)
 
-    _print_definition_part(console, "Properties", ("Property", "Value"), sorted(desired.properties.items()))
+    properties = ((_quoted(key), _quoted(value)) for key, value in sorted(desired.properties.items()))
+    _print_definition_part(console, "Properties", ("Property", "Value"), properties)
     console.print("")  # Spacing
 
 
@@ -58,7 +61,12 @@ def _print_table_definition(console: Console, desired: IcebergMetadata):
         "Columns",
         ("Column", "Type", "Nullability", "Comment"),
         (
-            (qualified_name(path), describe_type(f.field_type), "Required" if f.required else "Optional", f.doc or "")
+            (
+                qualified_name(path),
+                describe_type(f.field_type),
+                "Required" if f.required else "Optional",
+                "" if f.doc is None else _quoted(f.doc),
+            )
             for path, f in fields
         ),
     )
@@ -66,7 +74,7 @@ def _print_table_definition(console: Console, desired: IcebergMetadata):
         console,
         "Partitioning",
         ("Partition field", "Source column", "Transform"),
-        ((f.name, source(f.source_id), f.transform) for f in desired.partition_spec.fields),
+        ((qualified_name((f.name,)), source(f.source_id), f.transform) for f in desired.partition_spec.fields),
     )
     _print_definition_part(
         console,
@@ -100,7 +108,8 @@ def _print_definition_part(console: Console, title: str, headers: tuple[str, ...
     if not rows:
         console.print(f"{title}: none")
         return
-    table = Table(title=title, show_header=True, header_style="bold green")
+    # The lines between rows show whether the next line is a new row or the rest of a value that wraps.
+    table = Table(title=title, show_header=True, header_style="bold green", show_lines=True)
     for header in headers:
         # "fold": by default Rich cuts off a long word that does not fit, and the reviewer must see the full value.
         table.add_column(header, overflow="fold")
@@ -212,6 +221,15 @@ def _print_table_diff(console: Console, table_name: str, diff: TableDiff):
         console.print(prop_table)
 
     console.print("")  # Spacing
+
+
+def _quoted(text: str) -> str:
+    """
+    Free text as a JSON string, so that two different texts do not look the same: the quotes show spaces at the ends,
+    and a tab differs from a typed "\\x09". Each repeated space is an escape, because Rich hides spaces where a line
+    wraps. The result still needs _data.
+    """
+    return re.sub("(?<= ) ", r"\\u0020", json.dumps(text, ensure_ascii=False))
 
 
 def _data(value) -> str:
