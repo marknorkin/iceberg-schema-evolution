@@ -4,13 +4,13 @@ import pytest
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
-from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, VoidTransform
 from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType, TimestampType
 from rich.console import Console
 
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
-from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff
+from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff, calculate_table_diff
 from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
 
 
@@ -27,7 +27,7 @@ def test_print_visual_diff_database_properties(console):
         has_changes=True, properties_to_set={"owner": "data-team", "ttl": "30d"}, properties_to_remove=["legacy_tag"]
     )
 
-    print_visual_diff(console, "test_db", diff)
+    print_visual_diff(console, _database("test_db"), diff)
     output = console.export_text()
 
     assert "DATABASE UPDATE: test_db" in output
@@ -35,7 +35,7 @@ def test_print_visual_diff_database_properties(console):
     # Check Set
     assert "owner" in output
     assert "SET" in output
-    assert "'data-team'" in output
+    assert 'SET "data-team"' in output
     # Check Remove
     assert "legacy_tag" in output
     assert "REMOVED" in output
@@ -45,7 +45,7 @@ def test_print_visual_diff_database_no_properties(console):
     """Verifies output format when a DB diff exists but has no property changes."""
     diff = DatabaseDiff(has_changes=True)  # Defaults to empty sets
 
-    print_visual_diff(console, "empty_db_diff", diff)
+    print_visual_diff(console, _database("empty_db_diff"), diff)
     output = console.export_text()
 
     assert "DATABASE UPDATE: empty_db_diff" in output
@@ -61,10 +61,10 @@ def test_print_visual_diff_table_schema_add_drop(console):
     )
     diff = TableDiff(has_changes=True, schema_diff=schema_diff)
 
-    print_visual_diff(console, "schema_table", diff)
+    print_visual_diff(console, _table("schema_table"), diff)
     output = console.export_text()
 
-    assert "TABLE UPDATE: schema_table" in output
+    assert "TABLE UPDATE: db.schema_table" in output
     assert "Schema Evolution" in output
     # Add
     assert "new_col" in output
@@ -87,7 +87,7 @@ def test_print_visual_diff_table_schema_alter(console):
     )
     diff = TableDiff(has_changes=True, schema_diff=schema_diff)
 
-    print_visual_diff(console, "alter_table", diff)
+    print_visual_diff(console, _table("alter_table"), diff)
     output = console.export_text()
 
     # Alter 1
@@ -98,7 +98,7 @@ def test_print_visual_diff_table_schema_alter(console):
 
     # Alter 2
     assert "desc" in output
-    assert "Doc updated" in output
+    assert 'Comment -> "new description"' in output
 
 
 def test_print_visual_diff_table_properties(console):
@@ -110,7 +110,7 @@ def test_print_visual_diff_table_properties(console):
         properties_to_remove=["obsolete-prop"],
     )
 
-    print_visual_diff(console, "prop_table", diff)
+    print_visual_diff(console, _table("prop_table"), diff)
     output = console.export_text()
 
     assert "Table Properties" in output
@@ -121,23 +121,54 @@ def test_print_visual_diff_table_properties(console):
 
 
 def test_print_visual_diff_table_partitioning(console):
-    """Verifies warning message for partition spec changes."""
-    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff([], [], []), partition_spec_changed=True)
+    """Shows the old and the new partition spec, each with the column names of its own schema."""
+    current = _table_metadata(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "ts", TimestampType()),
+        spec=PartitionSpec(
+            PartitionField(2, 1000, DayTransform(), "ts_day"), PartitionField(1, 1001, VoidTransform(), "old_id")
+        ),
+    )
+    desired = _table_metadata(
+        NestedField(1, "ts", TimestampType()),
+        NestedField(2, "id", LongType()),
+        spec=PartitionSpec(PartitionField(2, 1000, BucketTransform(16), "id_bucket")),
+    )
+    diff = calculate_table_diff(current, desired)
 
-    print_visual_diff(console, "part_table", diff)
+    print_visual_diff(console, _table("part_table"), diff)
     output = console.export_text()
 
     assert "Partition Spec Update Detected" in output
+    old, new = output.split("New partitioning")
+    assert "Current partitioning" in old
+    assert _rows(old)[1:] == [["ts_day", "ts", "day"]]  # the first row is the panel; the void field is not shown
+    assert _rows(new) == [["id_bucket", "id", "bucket[16]"]]
 
 
 def test_print_visual_diff_table_sort_order(console):
-    """Verifies warning message for sort order changes."""
-    diff = TableDiff(has_changes=True, schema_diff=SchemaDiff([], [], []), sort_order_changed=True)
+    """Shows the current and the desired sort order, and says that apply does not change it."""
+    column = NestedField(1, "id", LongType())
+    order = SortOrder(SortField(1, IdentityTransform(), SortDirection.DESC, NullOrder.NULLS_LAST))
+    is_sorted, is_unsorted = _table_metadata(column, order=order), _table_metadata(column)
+    row = ["id", "identity", "DESC", "NULLS LAST"]
 
-    print_visual_diff(console, "sort_table", diff)
+    print_visual_diff(console, _table("sort_table"), calculate_table_diff(is_unsorted, is_sorted))
     output = console.export_text()
 
-    assert "Sort Order Update Detected" in output
+    assert "Sort Order Difference Detected" in output
+    assert "apply leaves the target order unchanged" in output
+    assert "Current sort order: none" in output
+    assert row in _rows(output.split("Desired sort order")[1])
+
+    # An empty local order does not mean that the operator wants to clear the target order: no command is suggested
+    print_visual_diff(console, _table("sort_table"), calculate_table_diff(is_sorted, is_unsorted))
+    output = console.export_text()
+
+    assert "apply leaves the target order unchanged" in output
+    assert row in _rows(output.split("Current sort order")[1])
+    assert "Desired sort order: none" in output
+    assert "WRITE ORDERED BY" not in output
 
 
 def test_print_visual_diff_unknown_type(console):
@@ -146,10 +177,10 @@ def test_print_visual_diff_unknown_type(console):
     class UnknownDiff:
         pass
 
-    print_visual_diff(console, "weird_resource", UnknownDiff())
+    print_visual_diff(console, _table("weird_resource"), UnknownDiff())
     output = console.export_text()
 
-    assert "Unknown diff type for weird_resource" in output
+    assert "Unknown diff type for db.weird_resource" in output
 
 
 def test_print_table_diff_format_version_upgrade_and_downgrade(console):
@@ -158,8 +189,8 @@ def test_print_table_diff_format_version_upgrade_and_downgrade(console):
     downgrade = TableDiff(has_changes=True, current_format_version=2, desired_format_version=1)
 
     # when
-    print_visual_diff(console, "db.up", upgrade)
-    print_visual_diff(console, "db.down", downgrade)
+    print_visual_diff(console, _table("up"), upgrade)
+    print_visual_diff(console, _table("down"), downgrade)
 
     # then
     output = console.export_text()
@@ -184,7 +215,7 @@ def test_print_visual_diff_table_shows_markup_in_data_literally(console):
         properties_to_remove=[f"gone_{MARKUP}"],
     )
 
-    print_visual_diff(console, f"db.{MARKUP}", diff)
+    print_visual_diff(console, _table(MARKUP), diff)
     output = console.export_text()
 
     for literal in (
@@ -205,12 +236,12 @@ def test_print_visual_diff_database_shows_markup_in_data_literally(console):
         has_changes=True, properties_to_set={f"k_{MARKUP}": MARKUP}, properties_to_remove=[f"gone_{MARKUP}"]
     )
 
-    print_visual_diff(console, f"db_{MARKUP}", diff)
+    print_visual_diff(console, _database(f"db_{MARKUP}"), diff)
     output = console.export_text()
 
     assert f"DATABASE UPDATE: db_{MARKUP}" in output
     assert f"k_{MARKUP}" in output
-    assert f"SET '{MARKUP}'" in output
+    assert f'SET "{MARKUP}"' in output
     assert f"gone_{MARKUP}" in output
 
 
@@ -219,7 +250,7 @@ def test_print_visual_diff_value_cannot_forge_a_row(console):
     forged = "x[/green] [red]REMOVED[/red]"
     diff = TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": forged})
 
-    print_visual_diff(console, "t", diff)
+    print_visual_diff(console, _table("t"), diff)
 
     assert forged in console.export_text()
 
@@ -236,11 +267,11 @@ def test_print_visual_diff_shows_control_sequences_in_data_instead_of_sending_th
         properties_to_remove=[f"gone{CONTROL}"],
     )
 
-    print_visual_diff(console, f"db.t{CONTROL}", diff)
+    print_visual_diff(console, _table(f"t{CONTROL}"), diff)
     output = console.export_text()
 
     assert "\x1b" not in output
-    for literal in ("db.t\\x1b[1A\\x1b[2K", "c\\x1b[1A", "harmless\\x1b[1A", "gone\\x1b[1A"):
+    for literal in ('db."t\\x1b[1A\\x1b[2K"', "c\\x1b[1A", "harmless\\u001b[1A", "gone\\u001b[1A"):
         assert literal in output
 
 
@@ -250,7 +281,7 @@ def test_shared_console_leaves_emoji_codes_in_data_as_text():
     with shared_console.capture() as captured:
         print_visual_diff(
             shared_console,
-            "t",
+            _table("t"),
             TableDiff(has_changes=True, schema_diff=SchemaDiff(), properties_to_set={"p": ":white_check_mark:"}),
         )
 
@@ -268,7 +299,7 @@ def test_print_visual_diff_nested_changes_without_field_ids(console):
     )
     diff = TableDiff(has_changes=True, schema_diff=schema_diff)
 
-    print_visual_diff(console, "nested_table", diff)
+    print_visual_diff(console, _table("nested_table"), diff)
     output = console.export_text()
 
     assert "struct<os: string, version: string>" in output
@@ -519,3 +550,180 @@ def test_print_create_keeps_printable_characters_next_to_a_line_break(console):
     print_create(console, _database("db"), _database_metadata({"p": "größe\n日本"}))
 
     assert '"größe\\n日本"' in console.export_text()
+
+
+def _update_output(diff, name="x", width=80):
+    console = Console(record=True, width=width)
+    print_visual_diff(console, _table(name) if isinstance(diff, TableDiff) else _database(name), diff)
+    return console.export_text()
+
+
+def _property_diffs(to_set, to_remove=()):
+    return [
+        DatabaseDiff(has_changes=True, properties_to_set=to_set, properties_to_remove=list(to_remove)),
+        TableDiff(has_changes=True, properties_to_set=to_set, properties_to_remove=list(to_remove)),
+    ]
+
+
+ID = NestedField(1, "id", LongType())
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("data", "data "),
+        ("data", " data"),
+        ("a\tb", "a\\x09b"),
+        ("a\tb", "a\\tb"),
+        ("a\u202eb", "a\\u202eb"),
+        ("a b", "a\u00a0b"),
+        ("a  b", "a \\u0020b"),
+        ("a" * 60 + " " + "b" * 60, "a" * 60 + "  " + "b" * 60),  # the spaces are where the line wraps
+        ("a" * 200 + "b", "a" * 200 + "c"),
+        ("", None),
+    ],
+)
+def test_print_update_shows_different_texts_differently(first, second):
+    def outputs(text):
+        commented = NestedField(1, "id", LongType(), doc=text)
+        nested = NestedField(1, "s", StructType(NestedField(2, "f", LongType(), doc=text)))
+        diffs = [
+            calculate_table_diff(
+                _table_metadata(NestedField(1, "id", LongType(), doc="old")), _table_metadata(commented)
+            ),
+            calculate_table_diff(_table_metadata(), _table_metadata(commented)),
+            calculate_table_diff(_table_metadata(), _table_metadata(nested)),
+        ]
+        if first and second:  # a property has no None
+            diffs += _property_diffs({"team": text}) + _property_diffs({text: "team"}) + _property_diffs({}, [text])
+        return [_update_output(diff) for diff in diffs]
+
+    for shown_first, shown_second in zip(outputs(first), outputs(second), strict=True):
+        assert shown_first != shown_second
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (f"customer_name {LONG}", f"customer_name  {LONG}"),
+        ("a b", "a\\u0020b"),
+        ("part", "part "),
+        (LONG * 3 + "a", LONG * 3 + "b"),
+    ],
+)
+def test_print_update_shows_different_names_differently(first, second):
+    def outputs(name):
+        named = NestedField(1, name, LongType())
+        required = NestedField(1, name, LongType(), required=True)
+        spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "p"))
+        spec_name = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), name))
+        order = SortOrder(SortField(1, IdentityTransform()))
+        diffs = [
+            calculate_table_diff(_table_metadata(), _table_metadata(named)),
+            calculate_table_diff(_table_metadata(named), _table_metadata()),
+            calculate_table_diff(_table_metadata(required), _table_metadata(named)),
+            calculate_table_diff(_table_metadata(named), _table_metadata(named, spec=spec)),
+            calculate_table_diff(_table_metadata(named, spec=spec), _table_metadata(named)),
+            calculate_table_diff(_table_metadata(ID), _table_metadata(ID, spec=spec_name)),
+            calculate_table_diff(_table_metadata(named), _table_metadata(named, order=order)),
+            calculate_table_diff(_table_metadata(named, order=order), _table_metadata(named)),
+        ]
+        titles = [_update_output(diff, name) for diff in _property_diffs({"p": "v"})]
+        return [_update_output(diff) for diff in diffs] + titles
+
+    for shown_first, shown_second in zip(outputs(first), outputs(second), strict=True):
+        assert shown_first != shown_second
+
+
+def test_print_update_tells_a_wrapped_property_from_two_properties():
+    a, b, x, y = "a" * 36, "b" * 36, "x" * 37, "y" * 37
+
+    for one, two in zip(_property_diffs({a + b: x + y}), _property_diffs({a: x, b: y}), strict=True):
+        assert _update_output(one).count("├") == 0
+        assert _update_output(two).count("├") == 1
+
+
+def test_print_update_shows_a_long_value_in_full_on_a_narrow_terminal():
+    value = "".join(f"{i:03d}" for i in range(50))
+
+    for diff in _property_diffs({"p": value}):
+        rows = _rows(_update_output(diff, width=40))[1:]
+        # _rows strips the space after SET, where the line wraps
+        assert "".join(row[-1] for row in rows).removeprefix("SET").strip() == f'"{value}"'
+
+
+def test_print_update_tells_a_removed_property_from_a_value():
+    for removed, value in zip(_property_diffs({}, ["p"]), _property_diffs({"p": "REMOVED"}), strict=True):
+        assert _update_output(removed) != _update_output(value)
+
+
+def test_print_update_shows_the_nullability_and_comment_of_each_added_field(console):
+    struct = StructType(NestedField(3, "os", StringType(), required=True, doc="OS name"))
+    diff = TableDiff(
+        has_changes=True,
+        schema_diff=SchemaDiff(
+            columns_to_add=[NestedField(2, "device", struct)],
+            nested_columns_to_add=[(("event", "kind"), NestedField(5, "kind", StringType(), doc=""))],
+        ),
+    )
+
+    print_visual_diff(console, _table("t"), diff)
+
+    rows = _rows(console.export_text())
+    assert ["device", "ADD", "struct<os: string>, Optional"] in rows
+    assert ["device.os", "ADD", 'string, Required, Comment "OS name"'] in rows
+    assert ["event.kind", "ADD", 'string, Optional, Comment ""'] in rows
+
+
+def test_print_update_says_that_apply_does_not_remove_a_comment(console):
+    def output(doc):
+        current = _table_metadata(NestedField(1, "id", LongType(), doc="old"))
+        diff = calculate_table_diff(current, _table_metadata(NestedField(1, "id", LongType(), doc=doc)))
+        print_visual_diff(console, _table("t"), diff)
+        return console.export_text()
+
+    assert "Comment -> none (apply leaves the current comment unchanged)" in output(None)
+    assert 'Comment -> ""' in (empty := output(""))
+    assert "unchanged" not in empty
+
+
+def test_print_update_tells_a_column_with_a_dot_from_a_nested_field():
+    """Checks an added, a dropped and an altered column."""
+
+    def outputs(column, without, required):
+        full = _table_metadata(column)
+        return [
+            _update_output(calculate_table_diff(_table_metadata(*without), full)),
+            _update_output(calculate_table_diff(full, _table_metadata(*without))),
+            _update_output(calculate_table_diff(_table_metadata(required), full)),
+        ]
+
+    def struct(*fields):
+        return NestedField(1, "a", StructType(NestedField(3, "id", LongType()), *fields))
+
+    nested = outputs(
+        struct(NestedField(2, "b", LongType())), [struct()], struct(NestedField(2, "b", LongType(), required=True))
+    )
+    dotted = outputs(NestedField(1, "a.b", LongType()), [], NestedField(1, "a.b", LongType(), required=True))
+
+    for shown_nested, shown_dotted in zip(nested, dotted, strict=True):
+        assert "│ a.b " in shown_nested
+        assert '│ "a.b" ' in shown_dotted
+
+
+@pytest.mark.parametrize("data", [MARKUP, CONTROL])
+def test_print_update_shows_specs_and_comments_literally(data):
+    column = NestedField(1, f"col{data}", LongType(), doc="old")
+    current = _table_metadata(
+        column,
+        spec=PartitionSpec(PartitionField(1, 1000, IdentityTransform(), f"part{data}")),
+        order=SortOrder(SortField(1, IdentityTransform())),
+    )
+    desired = _table_metadata(NestedField(1, f"col{data}", LongType(), doc=f"doc{data}"))
+
+    output = _update_output(calculate_table_diff(current, desired), width=250)
+
+    assert "\x1b" not in output
+    assert output.count(f"col{data}".replace("\x1b", "\\x1b")) == 3  # altered column, partition source, sort source
+    assert f"part{data}".replace("\x1b", "\\x1b") in output
+    assert f'Comment -> "doc{data}"'.replace("\x1b", "\\u001b") in output
