@@ -339,10 +339,10 @@ def create_table_meta(schema: Schema, partition_spec: PartitionSpec | None = Non
     )
 
 
-def test_apply_leaves_a_removed_comment_unchanged(target_ice_catalog, unique_db_name):
+def test_apply_stores_an_empty_string_for_a_removed_comment(target_ice_catalog, unique_db_name):
     """
-    Known limit: PyIceberg reads doc=None as "not given". The plan output says so (diff_print._print_column_changes):
-    change that text too when apply can remove a comment.
+    PyIceberg reads doc=None as "not given", so apply writes "". The plan output says so
+    (diff_print._print_column_changes): change that text too if this behavior changes.
     """
     # given
     current_schema = Schema(
@@ -358,8 +358,9 @@ def test_apply_leaves_a_removed_comment_unchanged(target_ice_catalog, unique_db_
     # then
     updated = target_ice_catalog.load_table((unique_db_name, "removed_comment")).schema()
     assert updated.find_field("id").field_type == LongType()
-    assert updated.find_field("id").doc == "Primary key"
+    assert updated.find_field("id").doc == ""
     assert updated.find_field("name").doc == "new"
+    assert not calculate_table_diff(create_table_meta(updated), create_table_meta(desired_schema)).has_changes
 
 
 def test_apply_partition_on_nested_field_resolves_the_full_path(target_ice_catalog, unique_db_name):

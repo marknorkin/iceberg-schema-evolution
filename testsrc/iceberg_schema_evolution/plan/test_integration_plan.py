@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
 from pyiceberg.schema import Schema
-from pyiceberg.types import IntegerType, NestedField, StringType
+from pyiceberg.types import IntegerType, LongType, NestedField, StringType
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
     LoadedDatabase,
@@ -256,6 +256,72 @@ def test_plan_field_added_inside_struct_column_is_added_by_path(
 
     target_schema = target_ice_catalog.load_table(f"{unique_db_name}.user_events").schema()
     assert target_schema.find_field("device.browser").field_type == StringType()
+    assert _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name).action == (
+        PlanAction.NO_OP
+    )
+
+
+def test_plan_removed_column_comments_are_removed_from_the_target(
+    spark_session, source_ice_catalog, target_ice_catalog, source_test_catalog_name, unique_db_name
+):
+    """
+    Scenario: The schema file removes comments: of top-level and nested columns, alone and together with a type or
+              nullability change. One comment stays.
+    Result: The apply removes these comments only, and a re-plan is a NO_OP.
+    """
+    # given
+    _create_user_events(
+        spark_session,
+        source_test_catalog_name,
+        unique_db_name,
+        """
+        event_time TIMESTAMP NOT NULL COMMENT 'kept',
+        user_id    BIGINT NOT NULL,
+        category   STRING COMMENT 'old',
+        clicks     INT COMMENT 'old',
+        event_id   STRING NOT NULL COMMENT 'old',
+        score      INT NOT NULL COMMENT 'old',
+        device     STRUCT<os: STRING COMMENT 'old', cores: INT NOT NULL COMMENT 'old'> COMMENT 'old',
+        items      ARRAY<STRUCT<qty: INT COMMENT 'old'>> COMMENT 'old',
+        geo        MAP<STRING, STRUCT<lat: STRING COMMENT 'old'>> COMMENT 'old'""",
+    )
+    v1 = source_ice_catalog.load_table(f"{unique_db_name}.user_events")
+    target_ice_catalog.create_namespace(unique_db_name)
+    target_ice_catalog.create_table(f"{unique_db_name}.user_events", schema=v1.schema(), partition_spec=v1.spec())
+    _create_user_events(
+        spark_session,
+        source_test_catalog_name,
+        unique_db_name,
+        """
+        event_time TIMESTAMP NOT NULL COMMENT 'kept',
+        user_id    BIGINT NOT NULL,
+        category   STRING,
+        clicks     BIGINT,
+        event_id   STRING,
+        score      BIGINT,
+        device     STRUCT<os: STRING, cores: BIGINT>,
+        items      ARRAY<STRUCT<qty: BIGINT>>,
+        geo        MAP<STRING, STRUCT<lat: STRING>>""",
+    )
+
+    # when
+    tbl_plan = _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name)
+
+    # then
+    assert tbl_plan.action == PlanAction.UPDATE
+    changed = [
+        *("category", "clicks", "event_id", "score", "device", "device.os", "device.cores"),
+        *("items", "items.element.qty", "geo", "geo.value.lat"),
+    ]
+    assert {c["column"] for c in tbl_plan.table_diff.schema_diff.columns_to_alter if "doc" in c} == set(changed)
+
+    target_schema = target_ice_catalog.load_table(f"{unique_db_name}.user_events").schema()
+    assert {name: target_schema.find_field(name).doc for name in changed if target_schema.find_field(name).doc} == {}
+    assert target_schema.find_field("event_time").doc == "kept"
+    for name in ("clicks", "score", "device.cores", "items.element.qty"):
+        assert target_schema.find_field(name).field_type == LongType()
+    for name in ("event_id", "score", "device.cores"):
+        assert target_schema.find_field(name).required is False
     assert _plan_and_apply_user_events(source_ice_catalog, target_ice_catalog, unique_db_name).action == (
         PlanAction.NO_OP
     )
