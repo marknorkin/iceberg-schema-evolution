@@ -347,6 +347,23 @@ jobs:
           PYTHONPATH: src
         run: python -m iceberg_schema_evolution.jars fetch --dest "$RUNNER_TEMP/spark-jars" --spark-line "$SPARK_LINE"
 
+      # Docker ignores the tag of an image that also has a digest. So a bump of the version alone keeps the old tool.
+      - name: Check that the pinned build tools match their tags
+        if: matrix.default
+        run: |
+          check() {
+            image=$1; shift
+            tag=${image%@*}; version=${tag##*:}
+            output=$(docker run --rm --network none "$image" "$@")
+            echo "$image: $output"
+            case " $output " in
+              *[\ /]"$version"\ *) ;;
+              *) echo "::error file=Dockerfile::The digest of $tag is not version $version. Update both."; exit 1 ;;
+            esac
+          }
+          check "$(sed -n 's/^ARG UV_IMAGE=//p' Dockerfile)" --version
+          check "$(sed -n '1s/^# syntax=//p' Dockerfile)" -version
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:

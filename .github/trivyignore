@@ -49,6 +49,9 @@ CVE-2026-2332 exp:2027-06-30
 # JVM parses only the reviewed schema files' SQL and the JSON/Avro/Parquet files the same run wrote into its private
 # 0700 directory. Nothing from the target, the network or other users reaches it: PyIceberg (Python) reads and writes
 # the target. These are DoS or deserialization issues that need attacker-controlled input to those parsers.
+# CVE-2026-93452 is in Snappy.compress(ByteBuffer, ByteBuffer). Spark runs only CREATE DATABASE and CREATE TABLE here,
+# so it writes no table data to compress. If --spark-conf turns on event logs with Snappy compression, Spark uses
+# SnappyOutputStream, which calls the byte-array overload of Snappy.compress, not the affected one.
 CVE-2022-42003 exp:2027-06-30
 CVE-2022-42004 exp:2027-06-30
 CVE-2025-52999 exp:2027-06-30
@@ -76,6 +79,7 @@ CVE-2024-47561 exp:2027-06-30
 CVE-2025-12183 exp:2027-06-30
 CVE-2026-108106 exp:2027-06-30
 CVE-2026-93451 exp:2027-06-30
+CVE-2026-93452 exp:2027-06-30
 
 # Cluster and service components the local session never starts or calls: ZooKeeper, Mesos, Kerby KDC, Derby (Hive
 # metastore DB; the catalog is Iceberg's JdbcCatalog on SQLite, no Hive), Thrift (Hive metastore/Thrift server),
@@ -100,6 +104,7 @@ CVE-2025-14813 exp:2027-06-30
 CVE-2026-13506 exp:2027-06-30
 CVE-2026-5598 exp:2027-06-30
 CVE-2026-8763 exp:2027-06-30
+CVE-2026-12860 exp:2027-06-30
 CVE-2026-56740 exp:2027-06-30
 CVE-2026-56741 exp:2027-06-30
 CVE-2026-77422 exp:2027-06-30
