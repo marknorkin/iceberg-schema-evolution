@@ -117,7 +117,8 @@ def _apply_schema_changes(diff: TableDiff, txn: Transaction) -> None:
             if "desired" in mismatch:
                 schema_txn.update_column(col_name, field_type=mismatch["desired"])
             if "doc" in mismatch:
-                schema_txn.update_column(col_name, doc=mismatch["doc"])
+                # PyIceberg reads doc=None as "not given" and keeps the old comment. An empty one removes it.
+                schema_txn.update_column(col_name, doc=mismatch["doc"] or "")
             if "required" in mismatch:
                 schema_txn.update_column(col_name, required=mismatch["required"])
 
