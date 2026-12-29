@@ -183,7 +183,7 @@ def _report_changes(console: Console, plans: list[EvolutionPlan], allow_drops: b
         elif plan.action == PlanAction.CREATE:
             print_create(console, plan.identifier, plan.desired_metadata)
         else:
-            print_visual_diff(console, plan.identifier.fully_qualified_name, plan.table_diff or plan.database_diff)
+            print_visual_diff(console, plan.identifier, plan.table_diff or plan.database_diff)
 
     if not changes_found:
         console.print("[dim]No changes detected.[/dim]")

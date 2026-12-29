@@ -56,14 +56,19 @@ class TableDiff:
 
     # 3. Partitioning
     partition_spec_changed: bool = False
+    current_partition_spec: PartitionSpec | None = None
     desired_partition_spec: PartitionSpec | None = None
 
     # 4. Sorting
     sort_order_changed: bool = False
+    current_sort_order: SortOrder | None = None
     desired_sort_order: SortOrder | None = None
 
     # Helper: Holds the full desired schema object (useful for partition ID resolution)
     desired_schema: Schema | None = None
+
+    # The schema of the target table: names the columns of the current spec and sort order in the output
+    current_schema: Schema | None = None
 
     # 5. Format version (a metadata field, not a property). Both set only when they differ.
     current_format_version: int | None = None
@@ -85,6 +90,7 @@ def calculate_table_diff(current: IcebergMetadata, desired: IcebergMetadata) -> 
     """
     diff = TableDiff()
     diff.desired_schema = desired.schema
+    diff.current_schema = current.schema
 
     # 1. Schema
     diff.schema_diff = _calculate_schema_diff(current.schema, desired.schema)
@@ -241,6 +247,7 @@ def _check_partition_changes(diff: TableDiff, current: IcebergMetadata, desired:
     """Updates the diff object if partition specs differ, compared by source column name (see _source_name)."""
     if _partition_fields(current) != _partition_fields(desired):
         diff.partition_spec_changed = True
+        diff.current_partition_spec = current.partition_spec
         diff.desired_partition_spec = desired.partition_spec
         return True
     return False
@@ -250,6 +257,7 @@ def _check_sort_order_changes(diff: TableDiff, current: IcebergMetadata, desired
     """Updates the diff object if sort orders differ, compared by source column name (see _source_name)."""
     if _sort_fields(current) != _sort_fields(desired):
         diff.sort_order_changed = True
+        diff.current_sort_order = current.sort_order
         diff.desired_sort_order = desired.sort_order
         return True
     return False
