@@ -120,9 +120,9 @@ The tool narrows what a schema file can do:
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
 - **Ambiguous names.** A schema file is rejected before Spark starts if it declares a database or a table with a dot in
-  its name, a nested namespace, or a database name that starts or ends with whitespace. The error names the file.
-  sqlglot and Spark can also read one name differently: sqlglot 28.5 reads two backslashes in a quoted name as one. The
-  tool compares both readings before it runs a statement locally, and stops if they differ.
+  its name, a nested namespace, or a database name that is empty or that starts or ends with whitespace. The error names
+  the file. sqlglot and Spark can also read one name differently: sqlglot 28.5 reads two backslashes in a quoted name as
+  one. The tool compares both readings before it runs a statement locally, and stops if they differ.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
   process environment once the arguments are parsed. `AWS_*` and `PG*` variables are hidden while the Spark JVM
   starts, so it never sees them. (They are restored afterwards for PyArrow and libpq, which run in the Python

@@ -124,6 +124,14 @@ SQL_FILES = [
     pytest.param("CREATE DATABASE `na `", 'Database "na "', id="whitespace_at_the_end"),
     pytest.param("CREATE DATABASE ` na`", 'Database " na"', id="whitespace_at_the_start"),
     pytest.param("CREATE TABLE `na `.t (id INT) USING iceberg", 'Table "na ".t', id="table_in_such_a_namespace"),
+    pytest.param("CREATE DATABASE ``;", 'Database ""', id="empty"),
+    pytest.param("CREATE DATABASE local_iceberg.``;", 'Database local_iceberg.""', id="empty_after_the_prefix"),
+    pytest.param("CREATE TABLE ``.t (id INT) USING iceberg", 'Table "".t', id="table_in_an_empty_namespace"),
+    pytest.param(
+        "CREATE TABLE local_iceberg.``.t (id INT) USING iceberg",
+        'Table local_iceberg."".t',
+        id="table_in_an_empty_namespace_after_the_prefix",
+    ),
 ]
 _TABLE = "kind: Table\nformat: iceberg\ncolumns: [{name: id, type: int}]\n"
 YAML_FILES = [
@@ -131,6 +139,8 @@ YAML_FILES = [
     pytest.param(f"{_TABLE}database_name: na\ntable_name: me.orders\n", f"Table {SHOWN}", id="table_with_a_dot"),
     pytest.param('kind: Database\ndatabase_name: "na "\n', 'Database "na "', id="whitespace_at_the_end"),
     pytest.param('kind: Database\ndatabase_name: " na"\n', 'Database " na"', id="whitespace_at_the_start"),
+    pytest.param('kind: Database\ndatabase_name: ""\n', 'Database ""', id="empty"),
+    pytest.param(f'{_TABLE}database_name: ""\ntable_name: t\n', 'Table "".t', id="table_in_an_empty_namespace"),
 ]
 
 
