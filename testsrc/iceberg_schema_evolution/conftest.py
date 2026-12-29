@@ -102,6 +102,35 @@ def _create_spark_session_helper(env_config_entry):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _new_session_with_own_catalog(owner, env_config_entry):
+    """
+    Returns a new session on the Spark context of `owner`. Its default catalog is the one in env_config_entry, with the
+    settings that create_spark_session gave the catalog of `owner`, except for the database and the warehouse.
+    """
+    context_conf = dict(owner.sparkContext.getConf().getAll())
+    owner_prefix = f"spark.sql.catalog.{context_conf['spark.sql.defaultCatalog']}"
+    prefix = f"spark.sql.catalog.{env_config_entry['name']}"
+
+    session = owner.newSession()
+    for key, value in context_conf.items():
+        if key == owner_prefix or key.startswith(f"{owner_prefix}."):
+            session.conf.set(prefix + key.removeprefix(owner_prefix), value)
+    session.conf.set(f"{prefix}.uri", env_config_entry["jdbc"])
+    session.conf.set(f"{prefix}.warehouse", env_config_entry["warehouse"])
+    session.conf.set("spark.sql.defaultCatalog", env_config_entry["name"])
+    return session
+
+
+def _set_active_session(session):
+    """
+    Makes `session` the active one in the JVM and in PySpark, which keeps its own reference (SparkSession.active()
+    returns that one). There is no public API for this. The package of the JVM class differs between Spark 3.5 and 4.x.
+    """
+    jvm_class = session._jsparkSession.getClass().getName()
+    getattr(session._jvm, jvm_class).setActiveSession(session._jsparkSession)
+    type(session)._activeSession = session
+
+
 # STANDARD FIXTURES (Session Scope) - most of the test cases shall use session-scoped fixtures for fast execution
 
 
@@ -121,6 +150,7 @@ def env_config(tmp_path_factory, worker_id):
 
 @pytest.fixture(scope="session")
 def spark_session(env_config):
+    """Owns the Spark context of the worker: no other fixture or test may stop it."""
     spark = _create_spark_session_helper(env_config["source"])
     yield spark
     spark.stop()
@@ -150,8 +180,7 @@ def target_test_catalog_name(env_config):
     return env_config["target"]["name"]
 
 
-# ISOLATED FIXTURES (Function Scoped) - when test definitively requires isolated resource
-# e.g. not shared spark session for example
+# ISOLATED FIXTURES (Function Scoped) - when a test needs its own catalog instead of the shared one
 
 
 @pytest.fixture(scope="function")
@@ -164,10 +193,14 @@ def isolated_env_config(tmp_path):
 
 
 @pytest.fixture(scope="function")
-def isolated_spark_session(isolated_env_config):
-    spark = _create_spark_session_helper(isolated_env_config["source"])
-    yield spark
-    spark.stop()
+def isolated_spark_session(spark_session, isolated_env_config):
+    """A session with its own catalog and SQL settings, on the Spark context that `spark_session` owns. Spark allows
+    one context per JVM, so this fixture must not stop it: that would break every later test of the worker."""
+    session = _new_session_with_own_catalog(spark_session, isolated_env_config["source"])
+    # As in the CLI, where the only session is the active one: Iceberg's SQL parser reads the active session.
+    _set_active_session(session)
+    yield session
+    _set_active_session(spark_session)
 
 
 @pytest.fixture(scope="function")

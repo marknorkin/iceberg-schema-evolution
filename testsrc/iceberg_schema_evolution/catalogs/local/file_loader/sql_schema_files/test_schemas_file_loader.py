@@ -3,9 +3,30 @@ from pathlib import Path
 import pytest
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
+    extract_iceberg_object_identifier,
+)
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_schemas_file_loader import (
     load_schemas_from_directory,
 )
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["first_file_first", "second_file_first"])
+@pytest.mark.parametrize("names", [("sales", "sales"), ("`a\\z`", "`a\\\\z`")], ids=["same_name", "backslashes"])
+def test_a_second_file_for_a_database_is_never_ignored(tmp_path, monkeypatch, names, reverse):
+    """sqlglot 28.5 reads both names with backslashes as one. Newer versions read two databases."""
+    files = [tmp_path / "db1.sql", tmp_path / "db2.sql"]
+    for file, name in zip(files, names, strict=True):
+        file.write_text(f"CREATE DATABASE {name}")
+    monkeypatch.setattr(Path, "rglob", lambda *_: sorted(files, reverse=reverse))
+    read_as_one = len({extract_iceberg_object_identifier(f.read_text()).db for f in files}) == 1
+
+    if read_as_one:
+        with pytest.raises(ValueError, match="is declared in two files") as error:
+            load_schemas_from_directory(str(tmp_path))
+        assert f"{files[0]} and {files[1]}" in str(error.value)
+    else:
+        assert len(load_schemas_from_directory(str(tmp_path)).databases) == 2
 
 
 def test_load_schemas_from_directory_success(tmp_path: Path):

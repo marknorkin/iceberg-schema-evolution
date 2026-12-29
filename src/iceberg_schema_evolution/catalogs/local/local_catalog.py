@@ -22,7 +22,13 @@ from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_pa
     DisallowedDDLError,
 )
 from iceberg_schema_evolution.jars import JarError, cached_jars, resolve_local_jars
-from iceberg_schema_evolution.models import is_refused_table_property, refused_table_properties_advice
+from iceberg_schema_evolution.models import (
+    IcebergIdentifier,
+    IcebergSupportedObjectType,
+    is_refused_table_property,
+    qualified_name,
+    refused_table_properties_advice,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -348,9 +354,16 @@ def apply_ddl_locally(spark: SparkSession, ddl_statement: str):
     spark.sql(ddl_statement)
 
 
-def apply_declared_ddl_locally(spark: SparkSession, ddl_statement: str):
-    """Apply a DDL statement from a schema file, after checking how Spark itself reads it."""
-    check_declared_ddl_with_spark(spark, ddl_statement)
+def apply_declared_ddl_locally(
+    spark: SparkSession, ddl_statement: str, declared: tuple[IcebergIdentifier, Path] | None = None
+):
+    """
+    Apply a DDL statement from a schema file, after checking how Spark itself reads it.
+    declared: the name that the loader read, and the file. Spark must read the same name.
+    """
+    name = check_declared_ddl_with_spark(spark, ddl_statement)
+    if declared is not None:
+        _check_same_name(name, *declared)
     spark.sql(ddl_statement)
 
 
@@ -390,12 +403,24 @@ _KNOWN_METADATA_KEYS = {
 _TRANSFORM_ARGUMENTS = frozenset({"FieldReference", "LiteralValue"})
 
 
-def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> None:
+def _check_same_name(spark_name: tuple[str, ...], identifier: IcebergIdentifier, file: Path) -> None:
+    """The plan uses the loader's name. If Spark creates another one, a declared table looks like an orphan."""
+    declared = (identifier.catalog, *identifier.path) if identifier.catalog else identifier.path
+    if spark_name != declared:
+        kind = "Database" if identifier.type is IcebergSupportedObjectType.NAMESPACE else "Table"
+        raise DisallowedDDLError(
+            f"{kind} {identifier.fully_qualified_name} (in {file}): Spark reads the name as "
+            f"{qualified_name(spark_name)}. The two readings can differ for a name with a backslash. Use another "
+            "name, or upgrade sqlglot."
+        )
+
+
+def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> tuple[str, ...]:
     """
     Parses the statement with the session's own parser, which does not execute anything, and raises
     DisallowedDDLError unless it is a plain CREATE DATABASE or a CREATE TABLE of an Iceberg table: provider iceberg or
     none, no OPTIONS, SerDe, EXTERNAL, LOCATION, constraints or collations, columns without defaults, generated or
-    identity values, and Iceberg partition transforms only.
+    identity values, and Iceberg partition transforms only. Returns every part of the name, as Spark reads it.
 
     The loaders already check every statement with sqlglot (sql_parse), which gives precise error messages. This check
     is the authoritative one, because Spark executes the text, and it does not rely on sqlglot: it accepts only what it
@@ -410,13 +435,16 @@ def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> No
     try:
         if plan_class == _CREATE_TABLE:
             problems = _create_table_problems(plan)
+            name = plan.name().nameParts()
         elif plan_class == _CREATE_NAMESPACE:
             problems = _unknown_fields(plan, _CREATE_NAMESPACE_FIELDS, "CREATE DATABASE")
+            name = plan.name().multipartIdentifier()
         else:
             plan_name = plan.getClass().getSimpleName()
             raise DisallowedDDLError(
                 f"Spark reads this statement as {plan_name}, not as a declaration:\n {ddl_statement}"
             )
+        name_parts = tuple(name.apply(i) for i in range(name.size()))
     except Py4JError as e:
         # A plan this check cannot read (for example a Spark API change) is rejected, never waved through.
         raise DisallowedDDLError(
@@ -425,6 +453,7 @@ def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> No
 
     if problems:
         raise DisallowedDDLError(f"Spark reads this statement with {', '.join(problems)}:\n {ddl_statement}")
+    return name_parts
 
 
 def _declared_fields(java_object) -> set[str]:
