@@ -3,7 +3,7 @@ from enum import Enum
 
 from pyiceberg.table import Table
 
-from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata
+from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, qualified_name
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 
@@ -28,7 +28,7 @@ class NamespaceTable:
 
     @property
     def name(self) -> str:
-        return ".".join(self.identifier)
+        return qualified_name(self.identifier)
 
 
 @dataclass

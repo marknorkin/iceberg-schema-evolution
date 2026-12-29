@@ -7,7 +7,24 @@ from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergMetadata,
     IcebergSupportedObjectType,
+    qualified_name,
 )
+
+
+class UnexpectedListingError(Exception):
+    """The catalog lists a table outside the requested namespace. It is raised before the first change."""
+
+
+def list_table_identifiers(catalog: Catalog, namespace: str) -> list[tuple[str, str]]:
+    """Lists the tables of a namespace. Each name must have two parts, and the first one must be the namespace."""
+    identifiers = catalog.list_tables((namespace,))
+    for identifier in identifiers:
+        if len(identifier) != 2 or identifier[0] != namespace:
+            raise UnexpectedListingError(
+                f"Namespace {qualified_name((namespace,))}: the catalog lists {qualified_name(identifier)}, which is "
+                "not the name of a table in this namespace. Nothing was applied."
+            )
+    return identifiers
 
 
 def extract_full_metadata(catalog: Catalog, identifier: IcebergIdentifier) -> IcebergMetadata:
@@ -18,12 +35,12 @@ def extract_full_metadata(catalog: Catalog, identifier: IcebergIdentifier) -> Ic
                 schema=None,
                 properties={
                     k: v
-                    for k, v in catalog.load_namespace_properties(identifier.db).items()
+                    for k, v in catalog.load_namespace_properties(identifier.path).items()
                     if k not in CATALOG_MANAGED_NAMESPACE_PROPERTIES
                 },
             )
         case IcebergSupportedObjectType.TABLE:
-            return table_metadata(catalog.load_table(f"{identifier.db}.{identifier.table}"))
+            return table_metadata(catalog.load_table(identifier.path))
 
         case _:
             raise ValueError(f"Unknown type: {identifier.type}")

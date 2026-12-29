@@ -28,7 +28,7 @@ def materialize_local_state(spark: SparkSession, loaded_ddls: LoadedDDLs, ddls_f
                 loaded_db.file_info.file_content, IcebergSupportedObjectType.NAMESPACE
             )
 
-        apply_declared_ddl_locally(spark, db_ddl)
+        apply_declared_ddl_locally(spark, db_ddl, (loaded_db.identifier, loaded_db.file_info.file_path))
 
         # 2. Create Tables within this Database
         for loaded_table in loaded_db.tables:
@@ -39,6 +39,6 @@ def materialize_local_state(spark: SparkSession, loaded_ddls: LoadedDDLs, ddls_f
                     loaded_table.file_info.file_content, IcebergSupportedObjectType.TABLE
                 )
 
-            apply_declared_ddl_locally(spark, table_ddl)
+            apply_declared_ddl_locally(spark, table_ddl, (loaded_table.identifier, loaded_table.file_info.file_path))
 
     logger.info("✓ Local state materialized successfully.")

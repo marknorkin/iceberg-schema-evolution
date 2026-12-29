@@ -23,7 +23,7 @@ The tool calculates the difference between your local definitions and the target
 
 | Feature | Create | Update | Drop | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. A drop also removes the tables that the plan lists for the database (see Safety below). Names that start with `_schema_evolution` (in any letter case) are reserved for the tool: it never drops these databases, and it rejects them in the schema files. |
+| **Database** | ✅ | — | ✅ | Drops require `--allow-drops` flag. A drop also removes the tables that the plan lists for the database (see Safety below). Names that start with `_schema_evolution` (in any letter case) are reserved for the tool: it never drops these databases, and it rejects them in the schema files. See [Object names](#object-names) for the names that the schema files cannot use. |
 | **Properties** | ✅ | ✅ | ✅ | Can add, update, or remove DB properties (incl. `location`, `comment`). `owner` and `exists` are reserved: set by Spark / the catalog, never diffed, rejected in the schema files. The plan can show `exists = true` for a database that loses a property or a table: the JDBC catalog lists a database only while it has a property or a table, so the tool adds `exists` to keep it listed. |
 
 ### Table Operations
@@ -46,8 +46,13 @@ This tool distinguishes between **cleaning up resources** and **destroying data*
     If a table exists in the Target Catalog but is removed from your local YAML, the tool treats it as an "Orphan."
   * **Without `--allow-drops`:** The tool **Skips** the drop and logs a warning. The run is considered successful (Exit 0).
   * **With `--allow-drops`:** The table is permanently deleted.
-  * **Databases:** The dry-run lists the tables of each database to drop. `apply` drops only the listed tables. If a table is added, removed or replaced before the first change, `apply` changes nothing and exits 1. It also refuses the drop if the database holds an object that the tool cannot identify, for example a table whose metadata file is missing.
+  * **Databases:** The dry-run lists the tables of each database to drop. `apply` drops only the listed tables. If a table is added, removed or replaced before the first change, `apply` changes nothing and exits 1. It also refuses the drop if the database holds an object that the tool cannot identify, for example a table whose metadata file is missing. A database that contains a nested namespace is also not dropped.
   * **Known limits:** On PyIceberg 0.12, the tool cannot see a view, so the view stays but the database loses its properties. The tool also cannot detect a table that another job replaces while `apply` runs. Do not drop a database with the tool if it can hold a view, and stop other jobs that write to it first. See [docs/security.md](docs/security.md#responsibilities).
+
+  * <a id="object-names"></a>**Object names:** A JDBC catalog stores a database name as one string, so some names can mean two objects. The tool refuses these names and never guesses:
+    * The schema files cannot declare a database or a table with a dot in its name, a nested namespace, or a database name that starts or ends with whitespace. The run exits 1 before Spark starts. In SQL, the only accepted prefix before the database name is `local_iceberg`. Two SQL files cannot declare the same database.
+    * If the target catalog contains a database whose name starts or ends with whitespace, `apply --allow-drops` and `dry-run --plan-out --allow-drops` change nothing and exit 1. Without `--allow-drops`, the tool skips that database with a warning. The same rule applies to a database that is not declared, if it contains a nested namespace, if its name contains a backslash, or if the first part of its name is empty.
+    * The output and the plan file show an ambiguous part of a name in double quotes, and double each double quote and backslash in it. For example, `na."me.orders"` is the table `me.orders` in the database `na`.
 
 2.  **Destructive Changes (Column Drops):**
     If a column exists in the Target Table but is removed from your local YAML, the tool treats it as a **Schema Violation**.
