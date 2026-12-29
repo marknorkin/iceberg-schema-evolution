@@ -83,9 +83,8 @@ def test_spark_reads_random_yaml_values_as_declared(spark_session):
         except ValueError:
             return
 
-        check_declared_ddl_with_spark(spark_session, sql)
-        plan = _spark_plan(spark_session, sql)
-        assert _scala_list(plan.name().nameParts()) == [database, table]
+        assert check_declared_ddl_with_spark(spark_session, sql) == (database, table)
+        plan = spark_session._jsparkSession.sessionState().sqlParser().parsePlan(sql)
         assert _scala_map(plan.tableSpec().properties()) == properties
         read_comment = plan.tableSpec().comment()
         assert (read_comment.get() if read_comment.nonEmpty() else "") == comment
@@ -111,24 +110,15 @@ def test_spark_reads_the_same_table_name_from_random_sql(spark_session):
         sql = f"CREATE TABLE {name} (id INT, ts TIMESTAMP) {clauses}"
         try:
             identifier = extract_iceberg_object_identifier(sql)
-            check_declared_ddl_with_spark(spark_session, sql)
+            spark_name = check_declared_ddl_with_spark(spark_session, sql)
         except ValueError:
             return
 
-        declared = [part for part in (identifier.catalog, identifier.db, identifier.table) if part]
-        assert _scala_list(_spark_plan(spark_session, sql).name().nameParts()) == declared
+        assert spark_name == tuple(part for part in (identifier.catalog, identifier.db, identifier.table) if part)
         compared.append(sql)
 
     check()
     assert len(compared) > 20
-
-
-def _spark_plan(spark_session, sql):
-    return spark_session._jsparkSession.sessionState().sqlParser().parsePlan(sql)
-
-
-def _scala_list(values) -> list[str]:
-    return [values.apply(i) for i in range(values.size())]
 
 
 def _scala_map(values) -> dict[str, str]:
