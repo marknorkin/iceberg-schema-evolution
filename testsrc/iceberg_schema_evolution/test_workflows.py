@@ -12,8 +12,12 @@ WORKFLOWS_AND_ACTIONS = [*WORKFLOWS, *sorted((REPO / ".github" / "actions").glob
 
 
 def _dockerfile_uv_version() -> str:
-    match = re.search(r"^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:(\S+)$", (REPO / "Dockerfile").read_text(), re.MULTILINE)
-    assert match, "ARG UV_IMAGE=ghcr.io/astral-sh/uv:<version> not found in the Dockerfile"
+    match = re.search(
+        r"^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:([\d.]+)@sha256:[0-9a-f]{64}$",
+        (REPO / "Dockerfile").read_text(),
+        re.MULTILINE,
+    )
+    assert match, "ARG UV_IMAGE=ghcr.io/astral-sh/uv:<version>@sha256:<digest> not found in the Dockerfile"
     return match.group(1)
 
 
@@ -35,6 +39,11 @@ def _setup_uv_steps() -> list[tuple[str, str]]:
                 block.append(following)
             steps.append((workflow.name, "\n".join(block)))
     return steps
+
+
+def test_dockerfile_syntax_image_is_pinned():
+    first_line = (REPO / "Dockerfile").read_text().splitlines()[0]
+    assert re.fullmatch(r"# syntax=docker/dockerfile:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", first_line)
 
 
 def test_workflows_use_setup_uv():
