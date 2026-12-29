@@ -147,17 +147,27 @@ def test_print_visual_diff_table_partitioning(console):
 
 
 def test_print_visual_diff_table_sort_order(console):
-    """Shows the old and the new sort order."""
+    """Shows the current and the desired sort order, and says that apply does not change it."""
     column = NestedField(1, "id", LongType())
     order = SortOrder(SortField(1, IdentityTransform(), SortDirection.DESC, NullOrder.NULLS_LAST))
-    diff = calculate_table_diff(_table_metadata(column), _table_metadata(column, order=order))
+    is_sorted, is_unsorted = _table_metadata(column, order=order), _table_metadata(column)
+    row = ["id", "identity", "DESC", "NULLS LAST"]
 
-    print_visual_diff(console, _table("sort_table"), diff)
+    print_visual_diff(console, _table("sort_table"), calculate_table_diff(is_unsorted, is_sorted))
     output = console.export_text()
 
-    assert "Sort Order Update Detected" in output
+    assert "Sort Order Difference Detected" in output
+    assert "apply leaves the target order unchanged" in output
     assert "Current sort order: none" in output
-    assert ["id", "identity", "DESC", "NULLS LAST"] in _rows(output.split("New sort order")[1])
+    assert row in _rows(output.split("Desired sort order")[1])
+
+    # The schema file does not declare the sort order of the target
+    print_visual_diff(console, _table("sort_table"), calculate_table_diff(is_sorted, is_unsorted))
+    output = console.export_text()
+
+    assert "apply leaves the target order unchanged" in output
+    assert row in _rows(output.split("Current sort order")[1])
+    assert "Desired sort order: none" in output
 
 
 def test_print_visual_diff_unknown_type(console):
@@ -662,6 +672,18 @@ def test_print_update_shows_the_nullability_and_comment_of_each_added_field(cons
     assert ["device", "ADD", "struct<os: string>, Optional"] in rows
     assert ["device.os", "ADD", 'string, Required, Comment "OS name"'] in rows
     assert ["event.kind", "ADD", 'string, Optional, Comment ""'] in rows
+
+
+def test_print_update_says_that_apply_does_not_remove_a_comment(console):
+    def output(doc):
+        current = _table_metadata(NestedField(1, "id", LongType(), doc="old"))
+        diff = calculate_table_diff(current, _table_metadata(NestedField(1, "id", LongType(), doc=doc)))
+        print_visual_diff(console, _table("t"), diff)
+        return console.export_text()
+
+    assert "Comment -> none (apply leaves the current comment unchanged)" in output(None)
+    assert 'Comment -> ""' in (empty := output(""))
+    assert "unchanged" not in empty
 
 
 def test_print_update_tells_a_column_with_a_dot_from_a_nested_field():

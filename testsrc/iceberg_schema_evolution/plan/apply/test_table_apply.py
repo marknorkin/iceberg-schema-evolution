@@ -337,6 +337,29 @@ def create_table_meta(schema: Schema, partition_spec: PartitionSpec | None = Non
     )
 
 
+def test_apply_leaves_a_removed_comment_unchanged(target_ice_catalog, unique_db_name):
+    """
+    Known limit: PyIceberg reads doc=None as "not given". The plan output says so (diff_print._print_column_changes):
+    change that text too when apply can remove a comment.
+    """
+    # given
+    current_schema = Schema(
+        NestedField(1, "id", IntegerType(), doc="Primary key"), NestedField(2, "name", StringType(), doc="old")
+    )
+    table = create_target_table(target_ice_catalog, unique_db_name, "removed_comment", current_schema)
+    desired_schema = Schema(NestedField(1, "id", LongType()), NestedField(2, "name", StringType(), doc="new"))
+    diff = calculate_table_diff(create_table_meta(table.schema()), create_table_meta(desired_schema))
+
+    # when
+    apply_diff_to_table(table, diff, allow_drops=False)
+
+    # then
+    updated = target_ice_catalog.load_table((unique_db_name, "removed_comment")).schema()
+    assert updated.find_field("id").field_type == LongType()
+    assert updated.find_field("id").doc == "Primary key"
+    assert updated.find_field("name").doc == "new"
+
+
 def test_apply_partition_on_nested_field_resolves_the_full_path(target_ice_catalog, unique_db_name):
     """
     Scenario: Partition an unpartitioned table by identity(device.os). The desired spec's source id is the local

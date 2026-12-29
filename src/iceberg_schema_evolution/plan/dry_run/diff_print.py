@@ -198,10 +198,11 @@ def _print_table_diff(console: Console, diff: TableDiff):
     # 3. Sort Order Changes
     if diff.sort_order_changed:
         console.print(
-            "[bold yellow]⚠️  Sort Order Update Detected[/bold yellow] (Only applied via Spark SQL if critical)"
+            "[bold yellow]⚠️  Sort Order Difference Detected[/bold yellow] "
+            "(apply leaves the target order unchanged; to change it, run ALTER TABLE ... WRITE ORDERED BY in Spark)"
         )
         _print_sort_order(console, "Current sort order", diff.current_schema, diff.current_sort_order)
-        _print_sort_order(console, "New sort order", diff.desired_schema, diff.desired_sort_order)
+        _print_sort_order(console, "Desired sort order", diff.desired_schema, diff.desired_sort_order)
 
     # 4. Property Changes
     _print_property_changes(console, "Table Properties", diff)
@@ -239,7 +240,9 @@ def _print_column_changes(console: Console, diff: TableDiff):
         if "required" in alter:
             details.append(f"Nullability -> {_nullability(alter['required'])}")
         if "doc" in alter:
-            details.append(f"Comment -> {'none' if alter['doc'] is None else _quoted(alter['doc'])}")
+            # PyIceberg reads doc=None as "not given", so apply cannot remove a comment.
+            removed = "none (apply leaves the current comment unchanged)"
+            details.append(f"Comment -> {removed if alter['doc'] is None else _quoted(alter['doc'])}")
         table.add_row(shown_column(alter["column"]), "[yellow]ALTER[/yellow]", _data(", ".join(details)))
 
     console.print(table)
