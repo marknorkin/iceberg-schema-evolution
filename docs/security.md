@@ -119,8 +119,9 @@ The tool narrows what a schema file can do:
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
-- **Ambiguous names.** A schema file is rejected before Spark starts if it declares a database or a table with a dot in
-  its name, a nested namespace, or a database name that starts or ends with whitespace. The error names the file.
+- **Ambiguous names.** A schema file cannot declare a nested namespace, or a database or a table with a dot in its name. A
+  database name cannot be empty, and it cannot start or end with whitespace. The tool rejects such a file before Spark
+  starts, and the error names the file.
   sqlglot and Spark can also read one name differently: sqlglot 28.5 reads two backslashes in a quoted name as one. The
   tool compares both readings before it runs a statement locally, and stops if they differ.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
