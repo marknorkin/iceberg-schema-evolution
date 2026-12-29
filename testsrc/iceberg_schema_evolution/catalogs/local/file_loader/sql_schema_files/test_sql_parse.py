@@ -565,3 +565,41 @@ def test_extract_iceberg_object_identifier_similar_database_name_is_accepted(db)
 def test_extract_iceberg_object_identifier_a_table_name_is_not_reserved(name):
     ddl = f"CREATE TABLE {name} (id INT) USING iceberg"
     assert extract_iceberg_object_identifier(ddl).table == "_schema_evolution"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE DATABASE sales COMMENT 'not closed",
+        "CREATE TABLE sales.orders (id INT) COMMENT 'not closed",
+        'CREATE TABLE sales.orders (id INT) COMMENT "not closed',
+        "CREATE TABLE sales.`orders (id INT)",
+    ],
+)
+def test_unclosed_quote_is_reported_with_the_statement(sql):
+    with pytest.raises(DisallowedDDLError, match="Could not parse DDL") as error:
+        extract_iceberg_object_identifier(sql)
+    assert sql in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "start, clause", [("CREATE DATABASE sales", "DBPROPERTIES"), ("CREATE SCHEMA sales", "PROPERTIES")]
+)
+def test_malformed_namespace_property_is_reported_with_the_statement(start, clause):
+    sql = f"{start} WITH {clause} ('k'=map (int))"  # sqlglot 28.5 fails with an IndexError on it
+    with pytest.raises(DisallowedDDLError, match=f"Invalid WITH {clause} clause") as error:
+        extract_iceberg_object_identifier(sql)
+    assert sql in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "kind, sql",
+    [
+        ("INDEX", "CREATE INDEX idx ON sales.orders (id)"),
+        ("FUNCTION", "CREATE TEMPORARY FUNCTION f(x INT) RETURNS INT RETURN x"),
+    ],
+)
+def test_unsupported_object_type_is_reported_with_the_statement(kind, sql):
+    with pytest.raises(DisallowedDDLError, match=f"Unsupported object type: {kind}") as error:
+        extract_iceberg_object_identifier(sql)
+    assert sql in str(error.value)
