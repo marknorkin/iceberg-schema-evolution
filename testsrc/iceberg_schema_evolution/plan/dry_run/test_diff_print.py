@@ -161,13 +161,14 @@ def test_print_visual_diff_table_sort_order(console):
     assert "Current sort order: none" in output
     assert row in _rows(output.split("Desired sort order")[1])
 
-    # The schema file does not declare the sort order of the target
+    # An empty local order does not mean that the operator wants to clear the target order: no command is suggested
     print_visual_diff(console, _table("sort_table"), calculate_table_diff(is_sorted, is_unsorted))
     output = console.export_text()
 
     assert "apply leaves the target order unchanged" in output
     assert row in _rows(output.split("Current sort order")[1])
     assert "Desired sort order: none" in output
+    assert "WRITE ORDERED BY" not in output
 
 
 def test_print_visual_diff_unknown_type(console):

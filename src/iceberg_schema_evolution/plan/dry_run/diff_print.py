@@ -198,8 +198,7 @@ def _print_table_diff(console: Console, diff: TableDiff):
     # 3. Sort Order Changes
     if diff.sort_order_changed:
         console.print(
-            "[bold yellow]⚠️  Sort Order Difference Detected[/bold yellow] "
-            "(apply leaves the target order unchanged; to change it, run ALTER TABLE ... WRITE ORDERED BY in Spark)"
+            "[bold yellow]⚠️  Sort Order Difference Detected[/bold yellow] (apply leaves the target order unchanged)"
         )
         _print_sort_order(console, "Current sort order", diff.current_schema, diff.current_sort_order)
         _print_sort_order(console, "Desired sort order", diff.desired_schema, diff.desired_sort_order)

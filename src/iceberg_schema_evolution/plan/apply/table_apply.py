@@ -63,9 +63,8 @@ def apply_diff_to_table(table: Table, diff: TableDiff, allow_drops: bool, allow_
         # 4. Apply Sort Order Changes
         if diff.sort_order_changed:
             logger.warning(
-                f"! SKIPPING Sort Order update for {table.name()}. "
-                "PyIceberg Transaction API does not yet support 'replace_sort_order'. "
-                "If critical, please run 'ALTER TABLE ... WRITE ORDERED BY ...' in Spark."
+                f"! SKIPPING Sort Order update for {table.name()}: apply leaves the target order unchanged. "
+                "PyIceberg Transaction API does not yet support 'replace_sort_order'."
             )
 
     logger.info(f"Transaction committed successfully for {table.name()}.")

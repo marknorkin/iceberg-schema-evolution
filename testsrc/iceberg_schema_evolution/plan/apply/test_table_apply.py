@@ -170,6 +170,8 @@ def test_apply_sort_order_logs_warning(target_ice_catalog, unique_db_name, caplo
 
     # then
     assert "SKIPPING Sort Order update" in caplog.text
+    assert "apply leaves the target order unchanged" in caplog.text
+    assert "WRITE ORDERED BY" not in caplog.text
 
 
 def test_no_changes_returns_early(target_ice_catalog, unique_db_name, caplog):
