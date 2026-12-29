@@ -6,7 +6,7 @@ semantic-release would have posted, through its own `changelog --post-to-release
 effects replaced: no changelog file is written and nothing is posted.
 
 Run from the repo root, so semantic-release reads the root pyproject.toml:
-    uv run --project .github/release-tools --frozen python .github/scripts/release_notes.py vX.Y.Z notes.md
+    uv run --project release-tools --frozen python .github/scripts/release_notes.py vX.Y.Z notes.md
 """
 
 import sys

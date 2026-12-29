@@ -2,7 +2,7 @@
 # pip-audit (dependency-audit.yaml). They are a project of their own, with their own uv.lock (exact versions and
 # hashes), so their dependency caps never constrain the resolution of the tool itself (the repo root's uv.lock).
 # Run from the repo root, so semantic-release still reads the root pyproject.toml:
-#   uv run --project .github/release-tools --frozen semantic-release ...
+#   uv run --project release-tools --frozen semantic-release ...
 # Dependabot bumps this lock (chore(deps):, no release).
 [project]
 name = "release-tools"
