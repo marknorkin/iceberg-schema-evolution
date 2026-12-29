@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
     DDLsFileFormat,
     FileInfo,
@@ -7,11 +9,32 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
+from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import DisallowedDDLError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_schemas_file_loader import (  # noqa: E501
     load_schemas_from_directory,
 )
 from iceberg_schema_evolution.catalogs.local.schemas_local_materializer import materialize_local_state
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergSupportedObjectType
+
+
+@pytest.mark.parametrize("wrong", ["database", "table"])
+def test_a_name_that_spark_reads_differently_stops_the_run(spark_session, source_ice_catalog, unique_db_name, wrong):
+    """The loader's name is wrong here on purpose, so the test does not depend on the sqlglot version."""
+    db = "other" if wrong == "database" else unique_db_name
+    table = LoadedTable(
+        identifier=IcebergIdentifier(None, unique_db_name, "other", IcebergSupportedObjectType.TABLE),
+        file_info=FileInfo(Path("table.sql"), f"CREATE TABLE {unique_db_name}.t (id INT) USING iceberg"),
+    )
+    database = LoadedDatabase(
+        identifier=IcebergIdentifier(None, db, None, IcebergSupportedObjectType.NAMESPACE),
+        file_info=FileInfo(Path("database.sql"), f"CREATE DATABASE {unique_db_name}"),
+        tables=[table],
+    )
+
+    with pytest.raises(DisallowedDDLError, match=rf"\(in {wrong}\.sql\): Spark reads the name as {unique_db_name}"):
+        materialize_local_state(spark_session, LoadedDDLs({db: database}), DDLsFileFormat.SQL)
+
+    assert not source_ice_catalog.table_exists((unique_db_name, "t"))
 
 
 def test_materialize_local_state_sql_happy_path(spark_session, unique_db_name, source_test_catalog_name):

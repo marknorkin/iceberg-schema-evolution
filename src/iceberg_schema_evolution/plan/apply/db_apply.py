@@ -18,6 +18,6 @@ def apply_diff_to_database(catalog: Catalog, db_name: str, diff: DatabaseDiff) -
     # This single call applies ALL updates (including location/comment) and removals,
     # update_namespace_properties is an atomic operation
     catalog.update_namespace_properties(
-        db_name, updates=diff.properties_to_set, removals=set(diff.properties_to_remove)
+        (db_name,), updates=diff.properties_to_set, removals=set(diff.properties_to_remove)
     )
     logger.info(f"Applied updates to database {db_name}")

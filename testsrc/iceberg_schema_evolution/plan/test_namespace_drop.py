@@ -47,6 +47,7 @@ class Tool:
         (self.schemas / "customers.sql").write_text(
             f"CREATE TABLE {KEPT}.customers (id BIGINT, name STRING) USING iceberg"
         )
+        self.spark = None  # if set, the run materializes the schema files with it, and `local` must read its catalog
         self.local = self.open("local")
         self.other = self.open("target")
         for catalog, schema in ((self.local, SCHEMA_WITH_NAME), (self.other, SCHEMA)):
@@ -125,8 +126,9 @@ class Tool:
         with self.monkeypatch.context() as m, pytest.raises(SystemExit) as exit_info:
             m.setattr(main_module, "setup_logging", lambda _level: None)
             m.setattr(main_module, "shared_console", out)
-            m.setattr(main_module, "create_spark_session", lambda *_: nullcontext())
-            m.setattr(main_module, "materialize_local_state", lambda *_: None)
+            m.setattr(main_module, "create_spark_session", lambda *_: nullcontext(self.spark))
+            if self.spark is None:
+                m.setattr(main_module, "materialize_local_state", lambda *_: None)
             m.setattr(main_module, "load_local_catalog", lambda *_: self.local)
             m.setattr(main_module, "_init_target_catalog", lambda _args: target or self.open("target"))
             m.setattr(main_module, "_report_changes", report_then_interfere)
@@ -166,7 +168,11 @@ def test_dry_run_lists_the_tables_and_the_saved_plan_holds_their_uuids(tool):
 
     assert "tables" not in _drop_entry(tool.save_plan())
     assert _drop_entry(tool.save_plan("--allow-drops"))["tables"] == [
-        {"name": f"{OLD}.{t}", "uuid": str(tool.other.load_table(f"{OLD}.{t}").metadata.table_uuid)}
+        {
+            "name": f"{OLD}.{t}",
+            "identifier": [OLD, t],
+            "uuid": str(tool.other.load_table(f"{OLD}.{t}").metadata.table_uuid),
+        }
         for t in ("t1", "t2")
     ]
 
@@ -179,7 +185,7 @@ def test_the_order_of_the_listing_does_not_change_the_saved_plan(tool):
         listed = sorted(target.list_tables(OLD), reverse=reverse)
         real = target.list_tables
         with patch.object(
-            target, "list_tables", lambda ns, listed=listed, real=real: listed if ns == OLD else real(ns)
+            target, "list_tables", lambda ns, listed=listed, real=real: listed if ns == (OLD,) else real(ns)
         ):
             code, _ = tool.run("dry-run", "--allow-drops", "--plan-out", str(tool.plan), target=target)
         assert code == 0
@@ -203,14 +209,14 @@ def test_a_namespace_without_tables_says_so_and_is_dropped(tool):
 
 def test_a_plan_in_the_previous_format_is_refused_before_spark_starts(tool):
     document = tool.save_plan()
-    body = {k: v for k, v in document.items() if k != "digest"} | {"format_version": 2}
+    body = {k: v for k, v in document.items() if k != "digest"} | {"format_version": 3}
     tool.plan.write_text(plan_file.render({**body, "digest": plan_file._digest(body)}))
 
     # `run` replaces create_spark_session, so step 2 in the output shows whether the run got that far.
     code, text = tool.apply_saved()
 
     assert code == 1
-    assert "format version 2; this tool reads only version 3" in text
+    assert "format version 3; this tool reads only version 4" in text
     assert "Materializing Local State" not in text
 
 
@@ -395,7 +401,7 @@ def test_one_blocked_namespace_blocks_the_drop_of_every_namespace(tool, blocked)
         code, text = tool.run(mode, "--allow-drops", *flags)
         assert code == 1
         # The refusal itself, not the second read before the first write.
-        assert "Cannot drop a namespace that holds an object the tool cannot identify" in text
+        assert "Cannot drop a namespace safely" in text
         assert f"{blocked}.blocker: cannot be read" in text.split("CRITICAL FAILURE")[1]
     assert not tool.plan.exists()
     assert tool.rows() == before
@@ -419,7 +425,7 @@ def test_a_failed_listing_is_a_warning_without_allow_drops(tool):
     real = target.list_tables
 
     def list_tables(namespace):
-        if namespace == OLD:
+        if namespace == (OLD,):
             raise NoSuchNamespaceError("listing failed")
         return real(namespace)
 
@@ -461,7 +467,7 @@ def test_an_unchanged_plan_drops_the_listed_tables_and_the_namespace(tool):
 
     assert code == 0, text
     assert [".".join(call.args[0]) for call in drop_table.call_args_list] == listed == [f"{OLD}.t1", f"{OLD}.t2"]
-    drop_namespace.assert_called_once_with(OLD)
+    drop_namespace.assert_called_once_with((OLD,))
     assert tool.other.list_namespaces() == [(KEPT,)]
     assert tool.updated()
 
@@ -500,7 +506,7 @@ def test_a_table_dropped_from_another_namespace_does_not_hide_that_failure(tool)
     real_drop = target.drop_namespace
 
     def drop_namespace(namespace):
-        if namespace == OLD_2:
+        if namespace == (OLD_2,):
             tool.other.drop_namespace(OLD_2)
         real_drop(namespace)
 

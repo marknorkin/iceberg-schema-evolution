@@ -9,6 +9,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+LOCAL_ICEBERG_CATALOG_NAME = "local_iceberg"
+
 
 @dataclass(frozen=True)
 class MavenJar:

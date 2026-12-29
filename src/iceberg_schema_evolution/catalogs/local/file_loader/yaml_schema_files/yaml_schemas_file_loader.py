@@ -8,6 +8,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
+from iceberg_schema_evolution.catalogs.local.file_loader.object_names import check_declared_name
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import (
     extract_iceberg_object_identifier,
     parse_yaml,
@@ -29,6 +30,7 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
         raw_yaml_file_content: str = yaml_file.read_text()
         parsed_yaml_content: dict = parse_yaml(raw_yaml_file_content)
 
+        _check_declared_name(yaml_file, parsed_yaml_content)
         validate_yaml_schema(parsed_yaml_content)
 
         identifier: IcebergIdentifier = extract_iceberg_object_identifier(parsed_yaml_content)
@@ -64,6 +66,18 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
         result.databases[db_name].tables.append(loaded_table)
 
     return result
+
+
+def _check_declared_name(yaml_file: Path, content: object) -> None:
+    """Runs before the JSON Schema check, whose error does not name the file. That check reports every other problem."""
+    if isinstance(content, dict):
+        is_table = "table_name" in content
+        names = (
+            [content.get("database_name"), content.get("table_name")] if is_table else [content.get("database_name")]
+        )
+        if all(isinstance(name, str) for name in names):
+            object_type = IcebergSupportedObjectType.TABLE if is_table else IcebergSupportedObjectType.NAMESPACE
+            check_declared_name(yaml_file, object_type, names)
 
 
 def _find_files(schemas_dir: str, ddl_format: DDLsFileFormat) -> Generator[Path, None, None]:
