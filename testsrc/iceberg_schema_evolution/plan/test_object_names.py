@@ -6,6 +6,7 @@ name, or a nested namespace. The tests run main() against real SQLite catalogs a
 import sqlite3
 from contextlib import closing
 from itertools import product
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -172,6 +173,12 @@ def test_a_sql_file_with_an_ambiguous_name_is_refused_before_spark_starts(tool, 
 @pytest.mark.parametrize(("content", "shown"), YAML_FILES)
 def test_a_yaml_file_with_an_ambiguous_name_is_refused_before_spark_starts(tool, content, shown):
     _assert_file_refused(tool, "yaml", content, shown)
+
+
+@pytest.mark.parametrize(("name", "empty"), [("na.``", "table"), ("``.t", "database"), ("``.``", "database")])
+def test_the_error_says_which_name_is_empty(name, empty):
+    with pytest.raises(ValueError, match=f": a {empty} name cannot be empty"):
+        extract_iceberg_object_identifier(f"CREATE TABLE {name} (id INT) USING iceberg", Path("t.sql"))
 
 
 def test_the_name_of_the_local_catalog_is_accepted_as_a_prefix(tool):
