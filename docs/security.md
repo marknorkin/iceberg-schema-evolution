@@ -279,8 +279,10 @@ a class.
 **Status of the PyIceberg fixes** (issues [3931](https://github.com/apache/iceberg-python/issues/3931) and
 [3932](https://github.com/apache/iceberg-python/issues/3932)):
 
-- [PR 3951](https://github.com/apache/iceberg-python/pull/3951) makes PyIceberg check the type of a class before it
-  creates an object. It is open.
+- [PR 5104](https://github.com/apache/iceberg-python/pull/5104) makes PyIceberg check the type of a class before it
+  creates an object. It covers the three class properties in the JDBC row. It is merged, but no release contains it. It
+  replaces [PR 3951](https://github.com/apache/iceberg-python/pull/3951), which was closed without a merge. PR 5104 does
+  not check `auth.impl`, which names a class for the login to a REST catalog.
 - [PR 3956](https://github.com/apache/iceberg-python/pull/3956) gives the catalog configuration priority over table
   properties when PyIceberg opens files. It is merged, but no release contains it. The tool does not set these class
   names for the target, so this PR alone does not remove the JDBC risk. PR 3956 stops a table property from
