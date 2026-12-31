@@ -1,6 +1,6 @@
 """
 Refuses the declared names that a JDBC catalog, such as the local one, cannot tell from the name of another object,
-and an empty database name.
+and an empty name of a database or a table.
 
 The catalog stores a namespace as one string with dots, and PyIceberg trims that string.
 """
@@ -13,7 +13,7 @@ from iceberg_schema_evolution.models import IcebergSupportedObjectType, has_oute
 
 
 class AmbiguousNameError(ValueError):
-    """A schema file declares a name that can also mean another object, or an empty database name."""
+    """A schema file declares a name that can also mean another object, or an empty name."""
 
 
 def check_declared_name(file: Path, object_type: IcebergSupportedObjectType, parts: Sequence[str]) -> None:
@@ -31,6 +31,8 @@ def check_declared_name(file: Path, object_type: IcebergSupportedObjectType, par
         problem = "a dot in the name of a database or a table is not supported"
     elif "" in db:
         problem = "a database name cannot be empty"
+    elif "" in parts:
+        problem = "a table name cannot be empty"
     elif any(has_outer_whitespace(p) for p in db):
         problem = "a database name cannot start or end with whitespace"
     if problem:
