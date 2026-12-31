@@ -119,9 +119,9 @@ The tool narrows what a schema file can do:
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
-- **Ambiguous names.** A schema file cannot declare a nested namespace, or a database or a table with a dot in its name. A
-  database name cannot be empty, and it cannot start or end with whitespace. The tool rejects such a file before Spark
-  starts, and the error names the file.
+- **Ambiguous names.** A schema file cannot declare a nested namespace, or a database or a table with a dot in its name.
+  The name of a database or a table cannot be empty. A database name cannot start or end with whitespace. The tool
+  rejects such a file before Spark starts, and the error names the file.
   sqlglot and Spark can also read one name differently: sqlglot 28.5 reads two backslashes in a quoted name as one. The
   tool compares both readings before it runs a statement locally, and stops if they differ.
 - **Target credentials kept out of the JVM's environment.** The tool's own credential variables are removed from the
@@ -280,16 +280,19 @@ a class.
 [3932](https://github.com/apache/iceberg-python/issues/3932)):
 
 - [PR 5104](https://github.com/apache/iceberg-python/pull/5104) makes PyIceberg check the type of a class before it
-  creates an object. It is merged, but no release contains it. An earlier proposal,
-  [PR 3951](https://github.com/apache/iceberg-python/pull/3951), was closed without a merge.
+  creates an object. It covers the three class properties in the JDBC row. It is merged, but no release contains it. It
+  replaces [PR 3951](https://github.com/apache/iceberg-python/pull/3951), which was closed without a merge. PR 5104 does
+  not check `auth.impl`, which names a class for the login to a REST catalog. A REST server can set `auth.impl` in its
+  configuration response.
 - [PR 3956](https://github.com/apache/iceberg-python/pull/3956) gives the catalog configuration priority over table
   properties when PyIceberg opens files. It is merged, but no release contains it. The tool does not set these class
   names for the target, so this PR alone does not remove the JDBC risk. PR 3956 stops a table property from
   replacing `s3.endpoint`, which the tool sets. It does not stop `s3.proxy-uri`, which the tool does not set.
 - Neither PR stops a REST server from changing the catalog address or the login address. That part of the REST risk
   stays after both fixes.
-- After both fixes, PyIceberg still imports the module that a property names, and it still runs a class of the correct
-  type. Continue to limit who can change table properties in the target catalog.
+- After both fixes, a REST server can still name any class or function that Python can import, through `auth.impl`.
+- After both fixes, PyIceberg still imports the module that one of the three class properties names, and it still runs a
+  class of the correct type. Continue to limit who can change table properties in the target catalog.
 
 **What the team that runs the tool can do:**
 

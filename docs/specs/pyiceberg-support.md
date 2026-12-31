@@ -167,10 +167,10 @@ All open REST work uses the amended specification, starting with the destructive
 | REST specification heading | Rule after the amendment |
 |---|---|
 | Design summary | One client range for every backend from the reviewed-drops release on. No runtime check of the PyIceberg version. One wheel, and one image per Spark line. |
-| Authorization | An empty part in a namespace name is not supported on any backend. On REST, a destructive change in a namespace whose name needs URL encoding needs proof for that server. Each test has a task that owns it. |
+| Authorization | An empty part in a namespace name is not supported on any backend. On REST, a destructive change in a namespace whose name needs URL encoding needs proof for that server. The catalog profile holds the proof, and `generic` always refuses. Each test has a task that owns it. |
 | Branches at execution and namespace inventory | The 0.10 view-listing case retires after the transition. The 0.12 warning, the separate checks before and after a drop, and the separate outcomes for completed children stay. The check after a drop compares the stored properties, `exists` included. |
 | Destructive-change report | The report keeps the full CREATE definition and the distinct UPDATE details. It identifies skipped sort-order updates. It keeps the quoting and the literal backslashes in names and values. |
-| Output and sensitive data | The rule for sensitive properties also covers a CREATE and the desired state. |
+| Output and sensitive data | The rule for sensitive properties also covers a CREATE and the desired state. The report says that `apply` sets the hidden properties, and the plan holds their number. |
 | Preflight, order and outcomes | A skipped sort order is still "not converged". A removed column comment converges, and product tests check this on each REST server. |
 | Trusted configuration | No change. Lazy imports, the shared handler for the first PyIceberg import and the test that JDBC never imports the REST backend stay. They protect startup and backend isolation. |
 | Opening the target without writing | Tests open existing JDBC catalog schemas v0 and v1. Automatic creation and migration stay disabled during evolution. The explicit `catalog init-tables` reports the actual schema: v1 with 0.12.0. The creation of v0 by older clients stays as historical evidence. |
@@ -271,6 +271,8 @@ Run `uv run --no-sync task test --no-cov` after installing the candidate. Keep r
 ### Change the package and tests
 
 Update the requirement and regenerate the lock. Update the [CI configuration](../../.github/workflows/ci.yaml), compatibility tests and dependency comments.
+Update [versioning](../versioning.md), the [README](../../README.md), [security guidance](../security.md) and `AGENTS.md`. Write the part of `docs/upgrading.md` about this change.
+In these files, separate the PyIceberg rule from the SQLGlot rule.
 Remove `needs_pyiceberg_0_12` from the [contract tests](../../testsrc/iceberg_schema_evolution/contract).
 Replace version-based skips in the JDBC tests with assertions for the supported behavior.
 Preserve the earlier two-client results in the PR evidence. Run the full promotion suite again on the final range.
@@ -284,11 +286,12 @@ Preserve the earlier two-client results in the PR evidence. Run the full promoti
 - [ ] Injected REST tests run on both dependency resolutions. Real-server scripts remain in `task contract`.
 - [ ] The release notes and manifest match the wheel. Each image reports the locked patch through `--version`.
 - [ ] The range change leaves saved-plan contents and format unchanged relative to the preceding integration commit.
+- [ ] No document still tells users or maintainers that a passing CI run widens the PyIceberg range. `docs/versioning.md` states the rule of this policy.
 
 ### Qualify and release
 
-Update [versioning](../versioning.md), the [README](../../README.md), [security guidance](../security.md), `docs/upgrading.md` and `AGENTS.md`.
-Separate the PyIceberg rule from SQLGlot. Document the last release that supports the old range once known.
+Complete `docs/upgrading.md`. The [package change](#change-the-package-and-tests) updates the other documents.
+Name the last release that supports the old range in the upgrade guide and the release notes.
 
 **Acceptance criteria**
 
