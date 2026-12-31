@@ -10,8 +10,9 @@ Allow compatible patches in the wheel. Test and ship one exact patch in all Dock
 
 **Rollout** — The REST specification is published, and it includes the amendment for this policy.
 Work on the destructive-change report starts after the review and merge of that amendment.
+The report ships first, as a separate breaking release. It keeps the current PyIceberg range and creates `docs/upgrading.md`.
 Keep the current range through the four reviewed-drop changes. Narrow it in a final PR to `feat/reviewed-drops`.
-Promote all five changes together after the JDBC and package checks pass.
+Promote all five changes together, as one later breaking release, after the JDBC and package checks pass.
 
 ## Context and problem
 
@@ -226,7 +227,7 @@ Apply the [section edits](#amended-sections) in the follow-up PR. Leave package 
 ### Verify JDBC drop outcomes
 
 Use the existing reviewed-drop tests. Compare stored properties through the public catalog API before filtering managed keys.
-Never print the property values. Check the final catalog rows independently of the report.
+Compare the sensitive properties too. Never print a property value, or the key of a sensitive property ([output rules](rest-catalog-support.md#34-output-and-sensitive-data)). Check the final catalog rows independently of the report.
 
 **Acceptance criteria**
 
@@ -239,6 +240,7 @@ Never print the property values. Check the final catalog rows independently of t
 |---|---|
 | A user property disappears | `partially applied` |
 | Only `exists=true` was present and it disappears | `partially applied` |
+| Only a sensitive property disappears | `partially applied`. The output shows neither its key nor its value. |
 | No properties change | `rejected` |
 | Verification fails | `unknown` |
 
@@ -271,7 +273,7 @@ Run `uv run --no-sync task test --no-cov` after installing the candidate. Keep r
 ### Change the package and tests
 
 Update the requirement and regenerate the lock. Update the [CI configuration](../../.github/workflows/ci.yaml), compatibility tests and dependency comments.
-Update [versioning](../versioning.md), the [README](../../README.md), [security guidance](../security.md) and `AGENTS.md`. Write the part of `docs/upgrading.md` about this change.
+Update [versioning](../versioning.md), the [README](../../README.md), [security guidance](../security.md) and `AGENTS.md`. Add a part about this change to `docs/upgrading.md`, which the destructive-change report creates.
 In these files, separate the PyIceberg rule from the SQLGlot rule.
 Remove `needs_pyiceberg_0_12` from the [contract tests](../../testsrc/iceberg_schema_evolution/contract).
 Replace version-based skips in the JDBC tests with assertions for the supported behavior.
@@ -290,7 +292,7 @@ Preserve the earlier two-client results in the PR evidence. Run the full promoti
 
 ### Qualify and release
 
-Complete `docs/upgrading.md`. The [package change](#change-the-package-and-tests) updates the other documents.
+Complete `docs/upgrading.md` for the reviewed-drops release. Keep the part about the earlier destructive-change report release. The [package change](#change-the-package-and-tests) updates the other documents.
 Name the last release that supports the old range in the upgrade guide and the release notes.
 
 **Acceptance criteria**
