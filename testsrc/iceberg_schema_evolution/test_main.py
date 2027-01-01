@@ -828,7 +828,8 @@ def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monke
 
 
 def _run_main(pipeline_args, monkeypatch, pipeline) -> tuple[int, str]:
-    out = Console(record=True, width=200, file=io.StringIO())
+    # Wide: an error names the schema file, and a line must not wrap at a place that depends on the temporary path.
+    out = Console(record=True, width=2000, file=io.StringIO())
     monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
     monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
     pipeline_args.log_level = "INFO"
