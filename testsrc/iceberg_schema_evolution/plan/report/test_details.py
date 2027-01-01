@@ -11,7 +11,16 @@ from rich.console import Console
 from iceberg_schema_evolution.models import IcebergIdentifier, IcebergMetadata, IcebergSupportedObjectType
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import SchemaDiff, TableDiff, calculate_table_diff
-from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
+from iceberg_schema_evolution.plan.report.details import create_details, update_details
+from iceberg_schema_evolution.plan.report.terminal import print_blocks
+
+
+def print_visual_diff(console, identifier, diff):
+    print_blocks(console, update_details(identifier, diff))
+
+
+def print_create(console, identifier, desired):
+    print_blocks(console, create_details(identifier, desired))
 
 
 @pytest.fixture
@@ -169,18 +178,6 @@ def test_print_visual_diff_table_sort_order(console):
     assert row in _rows(output.split("Current sort order")[1])
     assert "Desired sort order: none" in output
     assert "WRITE ORDERED BY" not in output
-
-
-def test_print_visual_diff_unknown_type(console):
-    """Verifies handling of unknown diff objects."""
-
-    class UnknownDiff:
-        pass
-
-    print_visual_diff(console, _table("weird_resource"), UnknownDiff())
-    output = console.export_text()
-
-    assert "Unknown diff type for db.weird_resource" in output
 
 
 def test_print_table_diff_format_version_upgrade_and_downgrade(console):

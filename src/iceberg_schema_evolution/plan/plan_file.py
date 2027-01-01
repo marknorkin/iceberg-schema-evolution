@@ -25,14 +25,21 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
-from iceberg_schema_evolution.models import IcebergMetadata, IcebergSupportedObjectType, qualified_name
+from iceberg_schema_evolution.models import (
+    IcebergMetadata,
+    IcebergSupportedObjectType,
+    hidden_property_count,
+    qualified_name,
+    shown_properties,
+)
 from iceberg_schema_evolution.plan.diff.db_diff import DatabaseDiff
 from iceberg_schema_evolution.plan.diff.table_diff import TableDiff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 
 # Bump on any change to what the file holds or how it is rendered. Files of another version are refused.
 # 1: v0.3.0. 2: changes.add_nested_columns. 3: tables of a namespace DROP. 4: quoted table names, and their parts.
-PLAN_FILE_FORMAT_VERSION = 4
+# 5: no hidden properties, and their number for a CREATE.
+PLAN_FILE_FORMAT_VERSION = 5
 # A plan file is read before anything else is done: refuse a huge one rather than parse it.
 MAX_PLAN_FILE_BYTES = 64 * 1024 * 1024
 
@@ -195,6 +202,9 @@ def _plan_entry(plan: EvolutionPlan, allow_drops: bool) -> dict[str, Any]:
     match plan.action:
         case PlanAction.CREATE:
             entry["desired"] = _metadata(plan.desired_metadata)
+            # Apply sets them, so a new or a missing one makes the plan stale. Never their names or values, or a hash.
+            # An UPDATE and a DROP hold no number: there, the properties are not part of the change.
+            entry["sensitive_properties"] = hidden_property_count(plan.desired_metadata.properties)
         case PlanAction.UPDATE:
             # The changes are computed against this state, so a change to it makes the plan stale.
             entry["current"] = _metadata(plan.current_metadata)
@@ -217,7 +227,7 @@ def _metadata(meta: IcebergMetadata | None) -> dict[str, Any] | None:
     if meta is None:
         return None
     return {
-        "properties": dict(meta.properties),
+        "properties": shown_properties(meta.properties),
         "schema": _model(meta.schema),
         "partition_spec": _model(meta.partition_spec),
         "sort_order": _model(meta.sort_order),
@@ -260,17 +270,6 @@ def _database_diff(diff: DatabaseDiff) -> dict[str, Any]:
 
 
 # --- Writing ---------------------------------------------------------------------------------------------------------
-
-
-def write_plan_file(path: str, document: dict[str, Any]) -> None:
-    """Writes atomically (temp file in the same dir, then rename): a reader never sees half a plan."""
-    target = Path(path)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(render(document), encoding="ascii")
-        os.replace(tmp, target)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 # --- Reading (untrusted input) ---------------------------------------------------------------------------------------

@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
 
+import pyarrow as pa
 import pytest
 import sqlalchemy
 import yaml
@@ -499,20 +500,23 @@ def test_plan_file_applies_the_reviewed_plan_and_holds_no_secrets(
     schemas_dir.mkdir()
     create_database_file(schemas_dir, unique_db_name)
     create_schema_file(schemas_dir / "orders.yaml", unique_db_name, "orders", [{"name": "id", "type": "long"}])
-    plan = tmp_path / "plan.json"
+    plan, report = tmp_path / "plan.json", tmp_path / "report.md"
 
-    dry_run = ["--plan-out", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run")
-    assert run_main_safe(dry_run) == 0
+    dry_run = build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", log_level="DEBUG")
+    assert run_main_safe(["--plan-out", str(plan), "--report-out", str(report), *dry_run]) == 0
     with pytest.raises(NoSuchTableError):
         catalog_client.load_table(f"{unique_db_name}.orders")
 
     content = plan.read_text()
-    assert_no_secrets(content)
-    for credential in (PG_USER, S3_ACCESS_KEY):
-        assert credential not in content
+    for text in (content, report.read_text()):
+        assert_no_secrets(text)
+        for credential in (PG_USER, S3_ACCESS_KEY):
+            assert credential not in text
     document = json.loads(content)
     assert document["target"]["catalog_name"] == TARGET_CATALOG_NAME
     assert document["target"]["uri"] == e2e_infrastructure["PG_URI"]
+    assert "### TABLE CREATE: " in report.read_text()
+    assert_no_secrets(capsys.readouterr().out)
 
     assert run_main_safe(["--plan", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure)) == 0
     out = capsys.readouterr().out
@@ -559,14 +563,21 @@ def test_plan_file_binds_the_tables_of_a_dropped_namespace(
     schemas_dir.mkdir()
     schema = Schema(NestedField(1, "id", IntegerType()))
     catalog_client.create_namespace(unique_db_name, properties={"team": "data"})
-    catalog_client.create_table(f"{unique_db_name}.orders", schema=schema)
-    plan = tmp_path / "plan.json"
+    orders = catalog_client.create_table(
+        f"{unique_db_name}.orders", schema=schema, properties={"demo.password": "sentinel-4711"}
+    )
+    orders.append(pa.table({"id": pa.array([1, 2, 3], pa.int32())}))
+    plan, report = tmp_path / "plan.json", tmp_path / "report.md"
     dry_run = build_cli_args(schemas_dir, e2e_infrastructure, mode="dry-run", allow_drops=True)
-    dry_run = ["--plan-out", str(plan)] + dry_run
+    dry_run = ["--plan-out", str(plan), "--report-out", str(report)] + dry_run
     apply = ["--plan", str(plan)] + build_cli_args(schemas_dir, e2e_infrastructure, allow_drops=True)
 
     assert run_main_safe(dry_run) == 0
-    assert f"- table {unique_db_name}.orders" in capsys.readouterr().out
+    out = " ".join(capsys.readouterr().out.split())
+    assert "DESTRUCTIVE CHANGES: 2 (2 permitted, 0 skipped, 0 violations)" in out
+    assert "orders DROP TABLE rows: 3, last snapshot: 2" in out
+    assert "1 sensitive property omitted from this report" in out
+    assert "sentinel-4711" not in out + plan.read_text() + report.read_text()
     catalog_client.create_table(f"{unique_db_name}.late", schema=schema)
 
     assert run_main_safe(apply) == 1
@@ -578,7 +589,7 @@ def test_plan_file_binds_the_tables_of_a_dropped_namespace(
     # the namespace from the catalog.
     catalog_client.update_namespace_properties(unique_db_name, removals={"team"})
     assert run_main_safe(dry_run) == 0
-    assert f"- table {unique_db_name}.late" in capsys.readouterr().out
+    assert " late DROP TABLE rows: unknown" in " ".join(capsys.readouterr().out.split())
     assert run_main_safe(apply) == 0
     assert (unique_db_name,) not in catalog_client.list_namespaces()
 

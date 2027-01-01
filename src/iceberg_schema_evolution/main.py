@@ -1,14 +1,14 @@
 import logging
+import os
 import signal
 import sys
-import traceback
 from collections.abc import Sequence
-from pathlib import Path
 
 from pyiceberg.exceptions import NoSuchNamespaceError
 from rich.console import Console
 
 from iceberg_schema_evolution import termination
+from iceberg_schema_evolution.catalogs.common_catalog_functions import load_table
 from iceberg_schema_evolution.catalogs.local.config import LOCAL_ICEBERG_CATALOG_NAME, local_run_dir
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import DDLsFileFormat
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files import sql_schemas_file_loader
@@ -25,13 +25,21 @@ from iceberg_schema_evolution.display import as_markup_text, visible
 from iceberg_schema_evolution.logging import console as shared_console
 from iceberg_schema_evolution.logging import setup_logging
 from iceberg_schema_evolution.models import FORMAT_VERSION_PROPERTY, IcebergSupportedObjectType
+from iceberg_schema_evolution.output_files import check_output_paths, write_files
 from iceberg_schema_evolution.plan import namespace_drop, plan_file
 from iceberg_schema_evolution.plan.apply import db_apply, table_apply
-
-# Ensure you have the diff_print module created as shown below
-from iceberg_schema_evolution.plan.dry_run.diff_print import print_create, print_visual_diff
 from iceberg_schema_evolution.plan.models import EvolutionPlan, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
+from iceberg_schema_evolution.plan.report.build import build_report
+from iceberg_schema_evolution.plan.report.markdown import render_markdown
+from iceberg_schema_evolution.plan.report.model import Report
+from iceberg_schema_evolution.plan.report.terminal import print_report
+from iceberg_schema_evolution.sensitive import (
+    error_text,
+    error_traceback,
+    forget_hidden_values,
+    remember_hidden_spark_conf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +53,8 @@ def main(argv: list[str] = None):
         args = parse_args(argv)
     # The credentials are in args now; keep them out of the environment the local Spark JVM inherits.
     scrub_secret_env()
+    forget_hidden_values()
+    remember_hidden_spark_conf(dict(getattr(args, "spark_conf", None) or []))
 
     setup_logging(args.log_level)
     console = shared_console
@@ -83,14 +93,14 @@ def main(argv: list[str] = None):
         if signum is not None:
             # A signal interrupted a call into Spark (py4j): the error it left behind is a consequence, not the cause.
             _print_terminated(console, signum)
-            logger.debug(f"Error after the termination signal: {e}")
+            logger.debug(f"Error after the termination signal: {error_text(e)}")
             sys.exit(termination.exit_code(signum))
         console.print("\n[bold red]💥 CRITICAL FAILURE[/bold red]")
         # Exception text carries data (names, values, paths) from the schema files and the target: never markup or
         # control sequences.
-        console.print(f"Error: {as_markup_text(e, multiline=True)}")
+        console.print(f"Error: {as_markup_text(error_text(e), multiline=True)}")
         if args.mode == "apply":
-            sys.stderr.write(visible(traceback.format_exc(), multiline=True))
+            sys.stderr.write(visible(error_traceback(e), multiline=True))
         sys.exit(1)
 
 
@@ -100,16 +110,16 @@ def _print_terminated(console: Console, signum: int) -> None:
 
 def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
     plan_in, plan_out = getattr(args, "plan", None), getattr(args, "plan_out", None)
+    report_out = getattr(args, "report_out", None)
     # Everything a plan file can be refused for without a Spark session is checked before one starts.
     saved_plan = plan_file.read_plan_file(plan_in, tool_version()) if plan_in else None
-    if plan_out and not Path(plan_out).resolve().parent.is_dir():
-        raise plan_file.PlanFileError(f"Cannot write the plan file {plan_out}: its directory does not exist.")
+    check_output_paths({"--report-out": report_out, "--plan-out": plan_out})
 
     console.print("[bold]1. Loading Local Definitions...[/bold]")
     loaded_ddls = _load_ddl_files(args.schemas_dir, args.ddl_format)
     console.print(f"   Found {len(loaded_ddls.databases)} databases to process.")
 
-    context = plan_file.plan_context(args, loaded_ddls, tool_version()) if (plan_in or plan_out) else None
+    context = plan_file.plan_context(args, loaded_ddls, tool_version())
     if saved_plan is not None:
         plan_file.check_context(saved_plan, context)
 
@@ -132,22 +142,29 @@ def run_schema_evolution_pipeline(args, console: Console, allow_drops: bool):
         )
         console.print(f"   Generated {len(plans)} execution plans.\n")
 
-        _report_changes(console, plans, allow_drops)
+        document = plan_file.build_plan_document(context, plans)
+        report = build_report(
+            plans, context.target, os.environ.get("SCHEMAS_GIT_SHA"), document["digest"], context.options
+        )
+        _report_changes(console, report)
         if allow_drops and (plan_out or args.mode == "apply"):
             namespace_drop.check_drops_are_possible(plans)
 
-        if context is not None:
-            document = plan_file.build_plan_document(context, plans)
-            if saved_plan is not None:
-                # All or nothing: any difference and nothing is applied. Only the recomputed plans are executed.
-                plan_file.check_plans(saved_plan, document)
-                console.print(f"\n[green]✓ Plan file matches the target ({document['digest']}).[/green]")
-            if plan_out:
-                plan_file.write_plan_file(plan_out, document)
-                console.print(
-                    f"\nPlan written to [bold]{as_markup_text(plan_out)}[/bold] ({document['digest']}). "
-                    "Apply exactly this plan with [bold]--mode apply --plan[/bold]."
-                )
+        if saved_plan is not None:
+            # All or nothing: any difference and nothing is applied. Only the recomputed plans are executed.
+            plan_file.check_plans(saved_plan, document)
+            console.print(f"\n[green]✓ Plan file matches the target ({document['digest']}).[/green]")
+        outputs = {report_out: render_markdown(report)} if report_out else {}
+        if plan_out:
+            outputs[plan_out] = plan_file.render(document)
+        write_files(outputs)
+        if report_out:
+            console.print(f"\nReport written to [bold]{as_markup_text(report_out)}[/bold].")
+        if plan_out:
+            console.print(
+                f"\nPlan written to [bold]{as_markup_text(plan_out)}[/bold] ({document['digest']}). "
+                "Apply exactly this plan with [bold]--mode apply --plan[/bold]."
+            )
 
         if args.mode == "apply":
             _execute_plans(console, target_catalog, plans, allow_drops, getattr(args, "allow_format_upgrade", False))
@@ -169,36 +186,9 @@ def _init_target_catalog(args):
     raise ValueError(f"Unsupported target catalog type {args.target_catalog_type}")
 
 
-def _report_changes(console: Console, plans: list[EvolutionPlan], allow_drops: bool = False):
+def _report_changes(console: Console, report: Report) -> None:
     console.rule("[bold]Detected Changes[/bold]")
-    changes_found = False
-    for plan in plans:
-        if plan.action == PlanAction.NO_OP:
-            continue
-        changes_found = True
-        if plan.action == PlanAction.DROP:
-            console.print(f"[bold red]DROP DETECTED[/bold red]: {as_markup_text(plan.identifier.fully_qualified_name)}")
-            if plan.identifier.type == IcebergSupportedObjectType.NAMESPACE:
-                _report_namespace_tables(console, plan, allow_drops)
-        elif plan.action == PlanAction.CREATE:
-            print_create(console, plan.identifier, plan.desired_metadata)
-        else:
-            print_visual_diff(console, plan.identifier, plan.table_diff or plan.database_diff)
-
-    if not changes_found:
-        console.print("[dim]No changes detected.[/dim]")
-
-
-def _report_namespace_tables(console: Console, plan: EvolutionPlan, allow_drops: bool) -> None:
-    for table in plan.namespace_tables:
-        console.print(f"  [red]- table {as_markup_text(table.name)}[/red]")
-    for error in plan.errors:
-        if allow_drops:
-            console.print(f"  [bold red]✗ {as_markup_text(error)} (apply fails)[/bold red]")
-        else:
-            console.print(f"  [yellow]⚠️  {as_markup_text(error)}[/yellow]")
-    if not plan.namespace_tables and not plan.errors:
-        console.print("  [dim]no tables are visible[/dim]")
+    print_report(console, report)
 
 
 def _report_dry_run_summary(console: Console, plans: list[EvolutionPlan]):
@@ -309,7 +299,7 @@ def _handle_update(catalog, plan: EvolutionPlan, allow_drops: bool, allow_format
         db_apply.apply_diff_to_database(catalog, plan.identifier.db, plan.database_diff)
     else:
         # The table as planned: its transaction then fails if the schema or spec changed since it was diffed.
-        table = plan.target_table or catalog.load_table(plan.identifier.path)
+        table = plan.target_table or load_table(catalog, plan.identifier.path)
         table_apply.apply_diff_to_table(table, plan.table_diff, allow_drops, allow_format_upgrade)
 
 

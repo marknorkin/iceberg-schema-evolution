@@ -345,5 +345,16 @@ def test_plan_out_is_for_dry_run_and_plan_for_apply(jdbc_args, capsys):
         parse_args(base + ["--mode", "apply", "--plan-out", "p.json", "jdbc"] + jdbc_args + _CREDS)
     assert "--plan-out is for --mode dry-run" in capsys.readouterr().err
     with pytest.raises(SystemExit):
+        parse_args(base + ["--mode", "apply", "--report-out", "r.md", "jdbc"] + jdbc_args + _CREDS)
+    assert "--report-out is for --mode dry-run" in capsys.readouterr().err
+    assert parse_args(base + ["--report-out", "r.md", "jdbc"] + jdbc_args + _CREDS).report_out == "r.md"
+    with pytest.raises(SystemExit):
         parse_args(base + ["--plan", "p.json", "jdbc"] + jdbc_args + _CREDS)
     assert "--plan is for --mode apply" in capsys.readouterr().err
+
+
+def test_a_malformed_spark_conf_is_not_quoted(global_args, jdbc_args, capsys):
+    with pytest.raises(SystemExit):
+        parse_args(global_args + ["--spark-conf", "demo.password sentinel", "jdbc"] + jdbc_args + _CREDS)
+    error = capsys.readouterr().err
+    assert "expected KEY=VALUE" in error and "sentinel" not in error
