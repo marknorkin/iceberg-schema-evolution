@@ -18,10 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from iceberg_schema_evolution.models import is_refused_table_property
+from iceberg_schema_evolution import models
 
-SENSITIVE_WORDS = {"password", "passwd", "secret", "token", "credential", "credentials", "apikey"}
-SENSITIVE_PAIRS = {("api", "key"), ("access", "key"), ("private", "key")}
 # The only request headers that a trace shows.
 SHOWN_REQUEST_HEADERS = ("X-Iceberg-Access-Delegation", "Polaris-Realm")
 # Exactly these fields may reach a file. A new field needs a rule here and a check in test_trace_safety.py.
@@ -48,20 +46,15 @@ def is_sensitive_key(key: str) -> bool:
     """
     True for a key whose value must not be published.
 
-    The words between '.', '-' and '_' count, as for a catalog property. Traces also need a rule for HTTP fields such
+    The rule for a catalog property applies (models.is_sensitive_key). Traces also need a rule for HTTP fields such
     as `clientSecret` and `pageToken`, so here the parts of a camelCase word count too. That extra rule is only for
     traces: do not copy it into a check of catalog properties.
     """
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", key)
-    for text in (key, spaced):
-        words = [word.lower() for word in re.split(r"[.\-_]", text)]
-        if SENSITIVE_WORDS.intersection(words) or SENSITIVE_PAIRS.intersection(zip(words, words[1:], strict=False)):
-            return True
-    return False
+    return models.is_sensitive_key(key) or models.is_sensitive_key(re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", key))
 
 
 def _is_hidden_key(key: str) -> bool:
-    return is_sensitive_key(key) or is_refused_table_property(key)
+    return is_sensitive_key(key) or models.is_refused_table_property(key)
 
 
 def sanitize(value: Any) -> Any:

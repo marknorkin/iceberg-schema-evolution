@@ -3,14 +3,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from jsonschema import validate
+from jsonschema import Draft7Validator, ValidationError
+from jsonschema.exceptions import best_match
 
+from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import InvalidYamlError
 from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_NAMESPACE_PROPERTIES,
     CATALOG_MANAGED_TABLE_PROPERTIES,
     RESERVED_NAMESPACE_PREFIX,
+    IcebergSupportedObjectType,
     is_reserved_namespace,
-    reject_refused_table_properties,
+    qualified_name,
+    reject_hidden_properties,
 )
 
 SCHEMA_DIR = Path(__file__).parent
@@ -33,25 +37,55 @@ def get_schemas() -> dict[str, Any]:
 
 
 def validate_yaml_schema(parsed_yaml_content: dict) -> None:
-    kind = parsed_yaml_content.get("kind").upper()
+    kind = str(parsed_yaml_content.get("kind")).upper()
 
     # Call the cached function
     schemas = get_schemas()
 
     if kind not in schemas:
-        raise ValueError(f"Unknown or missing 'kind': {kind}. Allowed: {list(schemas.keys())}")
+        raise ValueError(f"Unknown or missing 'kind'. Allowed: {list(schemas.keys())}")
 
-    validate(instance=parsed_yaml_content, schema=schemas[kind])
+    _reject_hidden_properties(parsed_yaml_content, kind)
+    if error := best_match(Draft7Validator(schemas[kind]).iter_errors(parsed_yaml_content)):
+        raise InvalidYamlError(_describe(error))
 
     _reject_reserved_namespace(parsed_yaml_content)
     if kind == "TABLE":
         _reject_catalog_managed_table_properties(parsed_yaml_content)
-        reject_refused_table_properties(
-            f"{parsed_yaml_content['database_name']}.{parsed_yaml_content['table_name']}",
-            parsed_yaml_content.get("properties") or {},
-        )
     else:
         _reject_catalog_managed_namespace_properties(parsed_yaml_content)
+
+
+def _describe(error: ValidationError) -> str:
+    """
+    The place and the rule. The message of jsonschema quotes the invalid value. Only for a missing or an unknown field
+    it names just the fields.
+    """
+    if error.validator in ("required", "additionalProperties"):
+        return f"Invalid definition: {error.json_path}: {error.message}."
+    if error.validator == "const":
+        problem = f"must be {error.validator_value!r}"
+    elif error.validator == "enum":
+        problem = f"must be one of {error.validator_value}"
+    elif error.validator == "type":
+        problem = f"must be of type {error.validator_value!r}"
+    elif error.validator == "pattern":
+        problem = f"does not match {error.validator_value!r}"
+    elif error.validator == "not":
+        problem = "must not hold a line break"
+    else:
+        problem = f"breaks the rule {error.validator}: {error.validator_value}"
+    return f"Invalid definition: {error.json_path}: {problem}. The value is not shown."
+
+
+def _reject_hidden_properties(content: dict, kind: str) -> None:
+    """Runs first, so that the error for a sensitive key does not depend on the rest of the file."""
+    properties = content.get("properties")
+    if isinstance(properties, dict):
+        object_type = IcebergSupportedObjectType.TABLE if kind == "TABLE" else IcebergSupportedObjectType.NAMESPACE
+        names = [content.get("database_name"), content.get("table_name")]
+        name = qualified_name(str(n) for n in names if n is not None)
+        reject_hidden_properties(object_type, name, (str(k) for k in properties))
 
 
 def _reject_reserved_namespace(parsed_yaml: dict) -> None:

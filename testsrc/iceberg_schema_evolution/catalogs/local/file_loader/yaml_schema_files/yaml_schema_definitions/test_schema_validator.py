@@ -1,7 +1,7 @@
 import pytest
 import yaml
-from jsonschema import ValidationError
 
+from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import InvalidYamlError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_schema_definitions.schema_validator import (  # noqa: E501
     validate_yaml_schema,
 )
@@ -60,10 +60,10 @@ def test_validate_database_fails_regex():
 
     # when/then
     parsed_content = yaml.safe_load(yaml_str)
-    with pytest.raises(ValidationError) as excinfo:
+    with pytest.raises(InvalidYamlError) as excinfo:
         validate_yaml_schema(parsed_content)
 
-    assert "'Marketing_Prod_BAD' does not match" in str(excinfo.value)
+    assert "$.database_name: does not match" in str(excinfo.value)
 
 
 def test_validate_table_fails_missing_field():
@@ -79,7 +79,7 @@ def test_validate_table_fails_missing_field():
 
     # when/then
     parsed_content = yaml.safe_load(yaml_str)
-    with pytest.raises(ValidationError) as excinfo:
+    with pytest.raises(InvalidYamlError) as excinfo:
         validate_yaml_schema(parsed_content)
 
     assert "'format' is a required property" in str(excinfo.value)
@@ -95,7 +95,7 @@ def test_validate_fails_extra_fields():
 
     # when/then
     parsed_content = yaml.safe_load(yaml_str)
-    with pytest.raises(ValidationError) as excinfo:
+    with pytest.raises(InvalidYamlError) as excinfo:
         validate_yaml_schema(parsed_content)
 
     assert "'cost_center' was unexpected" in str(excinfo.value)
@@ -110,10 +110,10 @@ def test_validate_fails_wrong_kind_value():
 
     # when/then
     parsed_content = yaml.safe_load(yaml_str)
-    with pytest.raises(ValidationError) as excinfo:
+    with pytest.raises(InvalidYamlError) as excinfo:
         validate_yaml_schema(parsed_content)
 
-    assert "'Database' was expected" in str(excinfo.value)
+    assert "$.kind: must be 'Database'" in str(excinfo.value)
 
 
 def test_validate_table_with_sort_order_and_properties():
@@ -166,9 +166,9 @@ def test_validate_table_fails_invalid_sort_order_type():
     content = yaml.safe_load(yaml_str)
 
     # when/then
-    with pytest.raises(ValidationError) as exc:
+    with pytest.raises(InvalidYamlError) as exc:
         validate_yaml_schema(content)
-    assert "'id ASC' is not of type 'array'" in str(exc.value)
+    assert "$.sort_order: must be of type 'array'. The value is not shown." in str(exc.value)
 
 
 def test_validate_column_fails_missing_type():
@@ -185,7 +185,7 @@ def test_validate_column_fails_missing_type():
     content = yaml.safe_load(yaml_str)
 
     # when/then
-    with pytest.raises(ValidationError) as exc:
+    with pytest.raises(InvalidYamlError) as exc:
         validate_yaml_schema(content)
     assert "'type' is a required property" in str(exc.value)
 
@@ -205,9 +205,9 @@ def test_validate_column_fails_invalid_nullable_type():
     content = yaml.safe_load(yaml_str)
 
     # when/then
-    with pytest.raises(ValidationError) as exc:
+    with pytest.raises(InvalidYamlError) as exc:
         validate_yaml_schema(content)
-    assert "'yes' is not of type 'boolean'" in str(exc.value)
+    assert "$.columns[0].nullable: must be of type 'boolean'" in str(exc.value)
 
 
 def test_validate_properties_fails_invalid_type():
@@ -221,9 +221,9 @@ def test_validate_properties_fails_invalid_type():
     content = yaml.safe_load(yaml_str)
 
     # when/then
-    with pytest.raises(ValidationError) as exc:
+    with pytest.raises(InvalidYamlError) as exc:
         validate_yaml_schema(content)
-    assert "is not of type 'object'" in str(exc.value)
+    assert "$.properties: must be of type 'object'" in str(exc.value)
 
 
 def test_validate_table_fails_on_top_level_location():
@@ -240,7 +240,7 @@ def test_validate_table_fails_on_top_level_location():
     """
 
     # then
-    with pytest.raises(ValidationError, match="'location' was unexpected"):
+    with pytest.raises(InvalidYamlError, match="'location' was unexpected"):
         validate_yaml_schema(yaml.safe_load(yaml_str))
 
 
@@ -303,7 +303,7 @@ def _table_yaml(**overrides) -> dict:
     ],
 )
 def test_validate_table_rejects_names_outside_the_identifier_pattern(content):
-    with pytest.raises(ValidationError, match="does not match"):
+    with pytest.raises(InvalidYamlError, match="does not match"):
         validate_yaml_schema(content)
 
 
@@ -321,7 +321,7 @@ def test_validate_table_rejects_names_outside_the_identifier_pattern(content):
     ],
 )
 def test_validate_rejects_line_breaks_in_names_types_and_partitions(content):
-    with pytest.raises(ValidationError, match="should not be valid"):
+    with pytest.raises(InvalidYamlError, match="must not hold a line break"):
         validate_yaml_schema(content)
 
 

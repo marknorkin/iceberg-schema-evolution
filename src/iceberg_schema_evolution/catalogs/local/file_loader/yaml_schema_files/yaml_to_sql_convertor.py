@@ -111,8 +111,8 @@ def _check_fragments(parsed_yaml_content: dict) -> None:
         )
     for column in parsed_yaml_content.get("columns") or []:
         check_column_type(str(column.get("type", "")), f"{context}, column {column.get('name')}")
-    for field in parsed_yaml_content.get("partitioning") or []:
-        check_partition_field(str(field), context)
+    for number, field in enumerate(parsed_yaml_content.get("partitioning") or [], start=1):
+        check_partition_field(str(field), f"{context}, partitioning entry {number}")
 
 
 def _check_rendered_sql(sql: str, parsed_yaml_content: dict, object_type: IcebergSupportedObjectType) -> None:

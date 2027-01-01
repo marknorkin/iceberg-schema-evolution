@@ -25,6 +25,8 @@ class NamespaceTable:
 
     identifier: tuple[str, ...]
     uuid: str
+    # For the report only: a change to it does not make the table another table.
+    metadata: IcebergMetadata | None = field(default=None, compare=False, repr=False)
 
     @property
     def name(self) -> str:

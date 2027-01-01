@@ -69,6 +69,13 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--report-out",
+        metavar="FILE",
+        default=None,
+        help="dry-run only: write the full report of the changes to FILE (Markdown), for a reviewer.",
+    )
+
+    parser.add_argument(
         "--plan",
         metavar="FILE",
         default=None,
@@ -170,6 +177,8 @@ def parse_args(argv: list[str] = None) -> argparse.Namespace:
     # Post-Parsing Validation
     if args.plan_out is not None and args.mode != "dry-run":
         parser.error("--plan-out is for --mode dry-run; apply a saved plan with --plan.")
+    if args.report_out is not None and args.mode != "dry-run":
+        parser.error("--report-out is for --mode dry-run.")
     if args.plan is not None and args.mode != "apply":
         parser.error("--plan is for --mode apply; write a plan with --mode dry-run --plan-out.")
     if args.target_catalog_type == "jdbc":
@@ -195,7 +204,9 @@ def _parse_spark_conf(value: str) -> tuple[str, str]:
     key, sep, conf_value = value.partition("=")
     key = key.strip()
     if not sep or not key:
-        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got '{value}'")
+        raise argparse.ArgumentTypeError(
+            "expected KEY=VALUE (the given text is not shown, because it can hold a secret)"
+        )
     return key, conf_value
 
 

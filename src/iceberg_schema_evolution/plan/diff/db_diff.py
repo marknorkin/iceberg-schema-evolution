@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-from iceberg_schema_evolution.models import CATALOG_MANAGED_NAMESPACE_PROPERTIES, IcebergMetadata
+from iceberg_schema_evolution.models import CATALOG_MANAGED_NAMESPACE_PROPERTIES, IcebergMetadata, is_hidden_property
 
 
 @dataclass
@@ -15,7 +15,7 @@ def calculate_database_diff(current_db_state: IcebergMetadata, desired_db_state:
 
     # 1. Compare Updates & Inserts (Handles 'location', 'comment', and custom props)
     for key, desired_val in desired_db_state.properties.items():
-        if key in CATALOG_MANAGED_NAMESPACE_PROPERTIES:
+        if key in CATALOG_MANAGED_NAMESPACE_PROPERTIES or is_hidden_property(key):
             continue
         current_val = current_db_state.properties.get(key)
 
@@ -26,6 +26,9 @@ def calculate_database_diff(current_db_state: IcebergMetadata, desired_db_state:
 
     # 2. Compare Removals
     for key in current_db_state.properties:
+        # Another tool may own a hidden property: leave it as it is
+        if is_hidden_property(key):
+            continue
         # Ignore system properties
         if key.startswith(("app-managed-", "transient_")) or key in CATALOG_MANAGED_NAMESPACE_PROPERTIES:
             continue

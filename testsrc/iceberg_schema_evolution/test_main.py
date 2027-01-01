@@ -32,10 +32,12 @@ from iceberg_schema_evolution.models import (
     IcebergMetadata,
     IcebergSupportedObjectType,
 )
+from iceberg_schema_evolution.output_files import OutputFileError
 from iceberg_schema_evolution.plan import plan_file
 from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
 from iceberg_schema_evolution.plan.plan import build_evolution_plans
-from iceberg_schema_evolution.plan.plan_file import PlanFileError, StalePlanError
+from iceberg_schema_evolution.plan.plan_file import StalePlanError
+from iceberg_schema_evolution.plan.report.build import build_report
 
 
 @pytest.fixture
@@ -519,6 +521,47 @@ def test_main_refuses_an_unsafe_table_property_before_spark(
     assert not (tmp_path / "imported").exists()
 
 
+@pytest.mark.parametrize("ddl_format", ["sql", "yaml"])
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [(kind, key) for kind in ("Database", "Table") for key in ("demo.password", "s3.secret-access-key", "API-Key")]
+    + [("Database", key) for key in (*REFUSED_TABLE_PROPERTIES, "S3.Proxy-URI")],
+)
+def test_main_refuses_a_hidden_property_before_spark(pipeline_args, monkeypatch, ddl_format, kind, key):
+    value = "sentinel-4711"
+    properties = {"Database": "", "Table": ""}
+    if ddl_format == "sql":
+        properties[kind] = f"PROPERTIES ('team'='x', '{key}'='{value}')"
+        files = (
+            "CREATE DATABASE db " + properties["Database"].replace("PROPERTIES", "WITH DBPROPERTIES"),
+            "CREATE TABLE db.t (id INT) USING iceberg " + properties["Table"].replace("PROPERTIES", "TBLPROPERTIES"),
+        )
+    else:
+        properties[kind] = f", properties: {{team: x, {key}: {value}}}"
+        files = (
+            f"{{kind: Database, database_name: db{properties['Database']}}}",
+            "{kind: Table, database_name: db, table_name: t, format: iceberg, columns: [{name: id, type: int}]"
+            f"{properties['Table']}}}",
+        )
+    for name, content in zip(("a", "b"), files, strict=True):
+        (Path(pipeline_args.schemas_dir) / f"{name}.{ddl_format}").write_text(content)
+    pipeline_args.ddl_format = ddl_format
+
+    with (
+        patch("iceberg_schema_evolution.main.create_spark_session") as spark,
+        patch("iceberg_schema_evolution.main._init_target_catalog") as target,
+    ):
+        code, text = _run_main(pipeline_args, monkeypatch, run_schema_evolution_pipeline)
+
+    assert code == 1
+    error = " ".join(text.split())
+    name = "Database db" if kind == "Database" else "Table db.t"
+    assert f"{name}: properties ['{key}'] are not allowed in the schema files" in error
+    assert value not in text
+    spark.assert_not_called()
+    target.assert_not_called()
+
+
 @pytest.mark.parametrize("unrelated_update", [False, True])
 def test_pipeline_keeps_unsafe_properties_of_the_target_table(
     pipeline_args,
@@ -583,7 +626,7 @@ def test_main_refuses_a_table_in_a_nested_reserved_namespace_before_spark(pipeli
 
     # then
     assert code == 1
-    assert "Table _schema_evolution.db.t: database names that start with" in text
+    assert "Table _schema_evolution.db.t: database names that start with" in " ".join(text.split())
     spark.assert_not_called()
     target.assert_not_called()
 
@@ -665,12 +708,11 @@ def test_main_prints_the_error_literally(pipeline_args, monkeypatch, capsys, mod
 
 def test_report_changes_prints_a_dropped_name_literally():
     out = Console(record=True, width=200, file=io.StringIO())
-    plan = MagicMock(action=PlanAction.DROP)
-    plan.identifier.fully_qualified_name = "db.[bold green]t[/bold green]"
+    plan = _plan(PlanAction.DROP, IcebergSupportedObjectType.TABLE, table="[bold green]t[/bold green]")
 
-    _report_changes(out, [plan])
+    _report_changes(out, _report([plan]))
 
-    assert "DROP DETECTED: db.[bold green]t[/bold green]" in out.export_text()
+    assert '\n    "[bold\\u0020green]t[/bold\\u0020green]"  DROP TABLE  rows: unknown' in out.export_text()
 
 
 @pytest.mark.parametrize("table", [None, "orders"])
@@ -686,13 +728,19 @@ def test_report_changes_shows_a_create_plan_as_a_creation(table):
     )
     ident = IcebergIdentifier(catalog=None, db="sales", table=table, type=kind)
 
-    _report_changes(out, [EvolutionPlan(identifier=ident, action=PlanAction.CREATE, desired_metadata=desired)])
+    _report_changes(out, _report([EvolutionPlan(identifier=ident, action=PlanAction.CREATE, desired_metadata=desired)]))
 
     text = out.export_text()
     assert ("TABLE CREATE: sales.orders" if table else "DATABASE CREATE: sales") in text
     assert "data-platform" in text
     assert ("order_id" in text) == bool(table)
-    assert "Unknown diff type" not in text
+    assert "DESTRUCTIVE CHANGES" not in text
+
+
+def _report(plans, allow_drops=False):
+    target = {"catalog_type": "jdbc", "catalog_name": "prod", "uri": "sqlite:///t.db", "warehouse": "file:///wh"}
+    options = {"allow_drops": allow_drops, "allow_format_upgrade": False}
+    return build_report(plans, target, None, "sha256:0", options)
 
 
 IDENT_WITH_MARKUP = "[bold green]t[/bold green]\x1b[2K"
@@ -714,12 +762,13 @@ def test_report_changes_prints_the_objects_of_a_dropped_namespace_literally():
     plan.errors = [f"db.{IDENT_WITH_MARKUP}: cannot be read"]
 
     for allow_drops in (False, True):
-        _report_changes(out, [plan], allow_drops)
+        _report_changes(out, _report([plan], allow_drops))
 
     text = out.export_text()
-    assert text.count(f"- table db.{IDENT_QUOTED}\n") == 2
+    assert text.count(f"    {IDENT_QUOTED}  DROP TABLE".replace("bold green", r"bold\u0020green")) == 2
     assert f"⚠️  db.{IDENT_SHOWN}: cannot be read\n" in text
     assert f"✗ db.{IDENT_SHOWN}: cannot be read (apply fails)\n" in text
+    assert text.count("skipped\n") == text.count("blocked: apply fails\n") == 2
     assert "\x1b" not in text
 
 
@@ -779,7 +828,8 @@ def test_main_reports_a_termination_not_the_error_it_caused(pipeline_args, monke
 
 
 def _run_main(pipeline_args, monkeypatch, pipeline) -> tuple[int, str]:
-    out = Console(record=True, width=200, file=io.StringIO())
+    # Wide: an error names the schema file, and a line must not wrap at a place that depends on the temporary path.
+    out = Console(record=True, width=2000, file=io.StringIO())
     monkeypatch.setattr("iceberg_schema_evolution.main.shared_console", out)
     monkeypatch.setattr("iceberg_schema_evolution.main.setup_logging", lambda _level: None)
     pipeline_args.log_level = "INFO"
@@ -957,7 +1007,7 @@ def test_plan_file_from_other_schema_files_fails_before_spark(pipeline_args, con
     write_valid_yaml_configs(schemas_dir, unique_db_name, "t1")
     args = _with_plan(pipeline_args, "apply", plan=str(tmp_path / "plan.json"))
     context = plan_file.plan_context(args, _load_ddl_files(args.schemas_dir, "yaml"), tool_version())
-    plan_file.write_plan_file(args.plan, plan_file.build_plan_document(context, []))
+    Path(args.plan).write_text(plan_file.render(plan_file.build_plan_document(context, [])))
     (schemas_dir / "t1_table.yaml").write_text((schemas_dir / "t1_table.yaml").read_text() + "\n# edited\n")
 
     with (
@@ -973,7 +1023,7 @@ def test_plan_out_into_a_missing_directory_fails_before_spark(pipeline_args, con
 
     with (
         patch("iceberg_schema_evolution.main.create_spark_session") as spark,
-        pytest.raises(PlanFileError, match="its directory does not exist"),
+        pytest.raises(OutputFileError, match="its directory does not exist"),
     ):
         run_schema_evolution_pipeline(args, console, allow_drops=False)
     spark.assert_not_called()

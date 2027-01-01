@@ -1,4 +1,5 @@
 import re
+from itertools import takewhile
 from pathlib import Path
 
 import sqlglot
@@ -15,7 +16,7 @@ from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergSupportedObjectType,
     is_reserved_namespace,
-    reject_refused_table_properties,
+    reject_hidden_properties,
 )
 
 _SUPPORTED_KINDS = frozenset({"DATABASE", "SCHEMA", "TABLE"})
@@ -35,19 +36,18 @@ def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) ->
     """
     _reject_lexer_differences(ddl_sql)
     sql_without_db_properties, db_properties = _split_namespace_properties(ddl_sql)
-    parsed = _parse_single_statement(sql_without_db_properties, ddl_sql)
+    parsed = _parse_single_statement(sql_without_db_properties)
 
     if not isinstance(parsed, exp.Create):
         if isinstance(parsed, exp.Command) and parsed.name.upper() == "CREATE":
             raise DisallowedDDLError(
-                f"Unsupported CREATE syntax: only plain CREATE DATABASE/SCHEMA and CREATE TABLE statements are "
-                f"allowed:\n {ddl_sql}"
+                "Unsupported CREATE syntax: only plain CREATE DATABASE/SCHEMA and CREATE TABLE statements are allowed."
             )
-        raise ValueError(f"Not a CREATE statement, but {type(parsed)}: {ddl_sql}")
+        raise ValueError(f"Not a CREATE statement, but {type(parsed).__name__}.")
 
     # Before the name is read: sqlglot gives an index or a function a target node without name parts.
     if parsed.kind not in _SUPPORTED_KINDS:
-        raise DisallowedDDLError(f"Unsupported object type: {parsed.kind} in DDL:\n {ddl_sql}")
+        raise DisallowedDDLError(f"Unsupported object type: {parsed.kind}.")
 
     # Unwraps the Schema to get the Table if columns are present, otherwise keeps parsed.this
     target_node = parsed.this.this if isinstance(parsed.this, exp.Schema) else parsed.this
@@ -62,6 +62,7 @@ def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) ->
             _reject_reserved_namespace("Database", name_parts, name_parts)
             if file is not None:
                 check_declared_name(file, identifier.type, name_parts)
+            reject_hidden_properties(identifier.type, identifier.fully_qualified_name, db_properties)
             _reject_catalog_managed_namespace_properties(db_properties, identifier)
             _check_namespace_ddl(parsed, identifier)
             return identifier
@@ -73,8 +74,8 @@ def extract_iceberg_object_identifier(ddl_sql: str, file: Path | None = None) ->
             _reject_reserved_namespace("Table", name_parts, name_parts[:-1])
             if file is not None:
                 check_declared_name(file, identifier.type, name_parts)
+            reject_hidden_properties(identifier.type, identifier.fully_qualified_name, _key_value_properties(parsed))
             _reject_catalog_managed_table_clauses(parsed, identifier)
-            reject_refused_table_properties(identifier.fully_qualified_name, _key_value_properties(parsed))
             _check_table_ddl(parsed, identifier)
             return identifier
         case _:
@@ -98,7 +99,7 @@ def _split_namespace_properties(ddl_sql: str) -> tuple[str, dict[str, str]]:
     try:
         tokens = Spark().tokenize(ddl_sql)
     except TokenError as e:  # such as a quote that is never closed
-        raise DisallowedDDLError(f"Could not parse DDL: {e}\n {ddl_sql}") from e
+        raise _unparseable(e) from None
     if len(tokens) < 2 or tokens[0].token_type != TokenType.CREATE or tokens[1].token_type not in _NAMESPACE_KINDS:
         return ddl_sql, {}
 
@@ -111,10 +112,12 @@ def _split_namespace_properties(ddl_sql: str) -> tuple[str, dict[str, str]]:
         ):
             r_paren = _matching_r_paren(tokens, i + 2)
             if r_paren is None:
-                raise ValueError(f"Unbalanced parentheses in WITH {clause.text} clause:\n {ddl_sql}")
+                raise ValueError(f"Unbalanced parentheses in the WITH {clause.text} clause (line {clause.line}).")
             properties_sql = ddl_sql[l_paren.start : r_paren.end + 1]
-            remaining_sql = ddl_sql[: with_.start] + " " + ddl_sql[r_paren.end + 1 :]
-            return remaining_sql, _parse_property_list(properties_sql, clause.text, ddl_sql)
+            # Blanks in place of the clause: the positions in a later error stay those of the file.
+            blanks = re.sub(r"[^\n]", " ", ddl_sql[with_.start : r_paren.end + 1])
+            remaining_sql = ddl_sql[: with_.start] + blanks + ddl_sql[r_paren.end + 1 :]
+            return remaining_sql, _parse_property_list(properties_sql, clause)
 
     return ddl_sql, {}
 
@@ -131,16 +134,17 @@ def _matching_r_paren(tokens: list[Token], l_paren_index: int) -> Token | None:
     return None
 
 
-def _parse_property_list(properties_sql: str, clause: str, ddl_sql: str) -> dict[str, str]:
+def _parse_property_list(properties_sql: str, clause: Token) -> dict[str, str]:
+    problem = f"Invalid WITH {clause.text} clause (line {clause.line}), expected ('key'='value', ...)."
     # Same key/value grammar as TBLPROPERTIES, so databases and tables accept the same property syntax.
     try:
         parsed = sqlglot.parse_one(f"CREATE TABLE _ TBLPROPERTIES {properties_sql}", read="spark")
-    except Exception as e:  # any exception, for the reason given in _parse_single_statement
-        raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}") from e
+    except Exception:  # any exception, for the reason given in _parse_single_statement
+        raise DisallowedDDLError(problem) from None
     properties = parsed.args.get("properties")
     entries = properties.expressions if properties else []
     if not entries or not all(type(p) is exp.Property and _is_property_entry(p) for p in entries):
-        raise DisallowedDDLError(f"Invalid WITH {clause} clause, expected ('key'='value', ...):\n {ddl_sql}")
+        raise DisallowedDDLError(problem)
     return _key_value_properties(parsed)
 
 
@@ -251,29 +255,52 @@ def _reject_lexer_differences(ddl_sql: str) -> None:
     which the two lexers are known to disagree. (The local Spark session also re-checks every statement with Spark's
     own parser before running it: `local_catalog.apply_declared_ddl_locally`.)
     """
-    if "${" in ddl_sql:
+    if (variable := ddl_sql.find("${")) >= 0:
         # Spark expands ${...} (including ${env:NAME} and ${system:prop}) before lexing, even inside string literals.
         # The local session turns substitution off; the text is rejected anyway so that no file depends on it.
         raise DisallowedDDLError(
-            f"'${{' is not allowed in schema files: Spark would treat it as a variable reference:\n {ddl_sql}"
+            f"'${{' is not allowed in schema files (line {_line_of(ddl_sql, variable)}): Spark would treat it as a "
+            "variable reference."
         )
-    if _CONTINUED_LINE_COMMENT.search(ddl_sql):
+    if comment := _CONTINUED_LINE_COMMENT.search(ddl_sql):
         raise DisallowedDDLError(
-            f"A '--' comment ending with a backslash is not allowed: Spark continues it onto the next line:\n {ddl_sql}"
+            f"A '--' comment ending with a backslash is not allowed (line {_line_of(ddl_sql, comment.start())}): Spark "
+            "continues it onto the next line."
         )
 
 
-def _parse_single_statement(sql: str, ddl_sql: str) -> exp.Expression:
+def _line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+def _unparseable(error: Exception) -> DisallowedDDLError:
+    """
+    Only the position: the message of sqlglot quotes the statement, which can hold a secret. For the same reason, no
+    error about a statement has its text, and the original exception is not chained.
+    """
+    line = col = None
+    if details := getattr(error, "errors", None):  # ParseError
+        line, col = details[0].get("line"), details[0].get("col")
+    elif match := _TOKEN_ERROR_POSITION.search(str(error.__cause__ or "")):  # TokenError, about an open quote
+        line, col = int(match[1]), int(match[2])
+    position = f" at line {line}, column {col}" if isinstance(line, int) and isinstance(col, int) else ""
+    return DisallowedDDLError(
+        f"Could not parse DDL: syntax error{position}. Check the quotes, the parentheses and the commas."
+    )
+
+
+_TOKEN_ERROR_POSITION = re.compile(r"from (\d+):(\d+)\Z")
+
+
+def _parse_single_statement(sql: str) -> exp.Expression:
     try:
         statements = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
     except Exception as e:
         # What cannot be parsed cannot be checked, so it is not passed on to Spark either. Any exception: on some
         # malformed input, an older sqlglot fails with an IndexError (`map ( int` on 28.5) instead of a ParseError.
-        raise DisallowedDDLError(f"Could not parse DDL: {e}\n {ddl_sql}") from e
+        raise _unparseable(e) from None
     if len(statements) != 1:
-        raise DisallowedDDLError(
-            f"Expected exactly one statement per schema file, found {len(statements)}:\n {ddl_sql}"
-        )
+        raise DisallowedDDLError(f"Expected exactly one statement per schema file, found {len(statements)}.")
     return statements[0]
 
 
@@ -286,9 +313,24 @@ def _disallowed(identifier: IcebergIdentifier, what: str) -> DisallowedDDLError:
     )
 
 
-def _snippet(node: exp.Expression) -> str:
-    text = node.sql(dialect="spark")
-    return text if len(text) <= 80 else text[:77] + "..."
+# The words that an error message may repeat from a refused clause.
+_CLAUSE_WORDS = frozenset(
+    "ALWAYS AS BUCKETS BY CHECK CLUSTER CLUSTERED COLLATE COLLATION COMMENT CONSTRAINT DEFAULT DELIMITED EXTERNAL "
+    "FOREIGN FORMAT GENERATED IDENTITY KEY LIKE LOCATION OPTIONS PARTITIONED PRIMARY REFERENCES ROW SERDE SORTED "
+    "STORED TBLPROPERTIES TEMPORARY UNIQUE USING WITH".split()
+)
+
+
+def _kind(node: exp.Expression | None) -> str:
+    """Which syntax it is, for an error message. Never the rest of its text, which can hold a secret."""
+    if isinstance(node, exp.Anonymous) and re.fullmatch(r"\w+", node.name):
+        return f"{node.name}(...)"
+    words = re.findall(r"\w+", node.sql(dialect="spark")) if node else []
+    return " ".join(takewhile(_CLAUSE_WORDS.__contains__, words)) or type(node).__name__
+
+
+def _column_name(column: exp.Expression) -> str:
+    return column.this.name if isinstance(column.this, exp.Identifier) else "without a name"
 
 
 def _check_create_args(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
@@ -303,10 +345,10 @@ def _check_create_args(parsed: exp.Create, identifier: IcebergIdentifier) -> Non
 
 def _check_object_name(table: exp.Expression, identifier: IcebergIdentifier) -> None:
     if not isinstance(table, exp.Table):
-        raise _disallowed(identifier, f"the object name {_snippet(table)!r}")
+        raise _disallowed(identifier, "this object name")
     set_args = {k for k, v in table.args.items() if v}
     if not set_args <= _ALLOWED_TABLE_ARGS or not all(isinstance(table.args[k], exp.Identifier) for k in set_args):
-        raise _disallowed(identifier, f"the object name {_snippet(table)!r}")
+        raise _disallowed(identifier, "this object name")
 
 
 def _properties(parsed: exp.Create) -> list[exp.Expression]:
@@ -338,7 +380,7 @@ def _check_namespace_ddl(parsed: exp.Create, identifier: IcebergIdentifier) -> N
     for prop in _properties(parsed):
         if isinstance(prop, exp.SchemaCommentProperty | exp.LocationProperty) and _is_string_literal(prop.this):
             continue
-        raise _disallowed(identifier, f"the clause {_snippet(prop)!r}")
+        raise _disallowed(identifier, f"the clause {_kind(prop)}")
 
 
 def _check_table_ddl(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
@@ -358,12 +400,12 @@ def _check_table_ddl(parsed: exp.Create, identifier: IcebergIdentifier) -> None:
 def _check_column(column: exp.Expression, identifier: IcebergIdentifier) -> None:
     """A column (or struct field): a name, a data type, and optionally NOT NULL and a COMMENT."""
     if not isinstance(column, exp.ColumnDef) or not isinstance(column.this, exp.Identifier):
-        raise _disallowed(identifier, f"the column definition {_snippet(column)!r}")
+        raise _disallowed(identifier, f"the column definition {_kind(column)}")
     if not isinstance(column.args.get("kind"), exp.DataType):
-        raise _disallowed(identifier, f"the column definition {_snippet(column)!r} (no data type)")
+        raise _disallowed(identifier, f"the column {_column_name(column)} (no data type)")
     extra = sorted(k for k, v in column.args.items() if v and k not in {"this", "kind", "constraints"})
     if extra:
-        raise _disallowed(identifier, f"the column definition {_snippet(column)!r}")
+        raise _disallowed(identifier, f"the column {_column_name(column)} with {extra}")
 
     for constraint in column.args.get("constraints") or []:
         kind = constraint.args.get("kind") if isinstance(constraint, exp.ColumnConstraint) else None
@@ -371,7 +413,7 @@ def _check_column(column: exp.Expression, identifier: IcebergIdentifier) -> None
             continue
         if isinstance(kind, exp.CommentColumnConstraint) and _is_string_literal(kind.this):
             continue
-        raise _disallowed(identifier, f"the column constraint {_snippet(constraint)!r}")
+        raise _disallowed(identifier, f"the column constraint {_kind(kind)} on {_column_name(column)}")
 
     _check_data_type(column.args["kind"], identifier)
 
@@ -385,7 +427,7 @@ def _check_data_type(data_type: exp.DataType, identifier: IcebergIdentifier) -> 
         elif isinstance(child, exp.DataTypeParam) and isinstance(child.this, exp.Literal) and not child.this.is_string:
             continue  # DECIMAL(10, 2)
         else:
-            raise _disallowed(identifier, f"the data type {_snippet(data_type)!r}")
+            raise _disallowed(identifier, f"the parameter {_kind(child)} of a data type")
 
 
 def _check_table_property(prop: exp.Expression, identifier: IcebergIdentifier) -> None:
@@ -397,7 +439,7 @@ def _check_table_property(prop: exp.Expression, identifier: IcebergIdentifier) -
             and provider.name.lower() == "iceberg"
         ):
             return
-        raise _disallowed(identifier, f"the provider {_snippet(prop)!r} (only USING iceberg, or no USING clause)")
+        raise _disallowed(identifier, "this provider (only USING iceberg, or no USING clause)")
     if isinstance(prop, exp.SchemaCommentProperty) and _is_string_literal(prop.this):
         return
     if type(prop) is exp.Property and _is_property_entry(prop):
@@ -406,7 +448,7 @@ def _check_table_property(prop: exp.Expression, identifier: IcebergIdentifier) -
         for field in prop.this.expressions:
             _check_partition_field(field, identifier)
         return
-    raise _disallowed(identifier, f"the clause {_snippet(prop)!r}")
+    raise _disallowed(identifier, f"the clause {_kind(prop)}")
 
 
 def _check_partition_field(field: exp.Expression, identifier: IcebergIdentifier) -> None:
@@ -427,7 +469,7 @@ def _check_partition_field(field: exp.Expression, identifier: IcebergIdentifier)
         )
     ):
         return
-    raise _disallowed(identifier, f"the partition field {_snippet(field)!r}")
+    raise _disallowed(identifier, f"the partition field {_kind(field)}")
 
 
 # --- Fragments ------------------------------------------------------------------------------------------------------
@@ -439,8 +481,8 @@ _PROBE_IDENTIFIER = IcebergIdentifier(None, "yaml", "fragment", IcebergSupported
 
 def check_column_type(type_sql: str, context: str) -> None:
     """Raises DisallowedDDLError unless `type_sql` is exactly one data type, such as decimal(10, 2) or array<string>."""
-    _check_fragment_text(type_sql, context, f"column type {type_sql!r}")
-    parsed = _parse_fragment(f"CREATE TABLE _probe (_c {type_sql})", context, f"column type {type_sql!r}")
+    _check_fragment_text(type_sql, context, "column type")
+    parsed = _parse_fragment(f"CREATE TABLE _probe (_c {type_sql})", context, "column type")
     columns = parsed.this.expressions if isinstance(parsed.this, exp.Schema) else []
     if (
         len(columns) != 1
@@ -448,13 +490,13 @@ def check_column_type(type_sql: str, context: str) -> None:
         or columns[0].args.get("constraints")
         or parsed.args.get("properties")
     ):
-        raise DisallowedDDLError(f"{context}: column type {type_sql!r} is not a single data type.")
-    _check_fragment(lambda: _check_table_ddl(parsed, _PROBE_IDENTIFIER), context, f"column type {type_sql!r}")
+        raise DisallowedDDLError(f"{context}: column type is not a single data type.")
+    _check_fragment(lambda: _check_table_ddl(parsed, _PROBE_IDENTIFIER), context, "column type")
 
 
 def check_partition_field(field_sql: str, context: str) -> None:
     """Raises DisallowedDDLError unless `field_sql` is one column or Iceberg transform, such as days(ts)."""
-    what = f"partition field {field_sql!r}"
+    what = "partition field"
     _check_fragment_text(field_sql, context, what)
     parsed = _parse_fragment(f"CREATE TABLE _probe (_c INT) PARTITIONED BY ({field_sql})", context, what)
     partitions = [p for p in _properties(parsed) if isinstance(p, exp.PartitionedByProperty)]
@@ -473,17 +515,17 @@ def _check_fragment_text(fragment: str, context: str, what: str) -> None:
         raise DisallowedDDLError(f"{context}: {what} must be a single line without comments.")
     try:
         tokens = Spark().tokenize(fragment)
-    except TokenError as e:
-        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from e
+    except TokenError:
+        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from None
     if any(token.comments for token in tokens):
         raise DisallowedDDLError(f"{context}: {what} must be a single line without comments.")
 
 
 def _parse_fragment(probe_sql: str, context: str, what: str) -> exp.Create:
     try:
-        parsed = _parse_single_statement(probe_sql, probe_sql)
-    except ValueError as e:
-        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from e
+        parsed = _parse_single_statement(probe_sql)
+    except ValueError:
+        raise DisallowedDDLError(f"{context}: {what} could not be parsed.") from None
     if not isinstance(parsed, exp.Create):
         raise DisallowedDDLError(f"{context}: {what} could not be parsed.")
     return parsed
@@ -492,5 +534,5 @@ def _parse_fragment(probe_sql: str, context: str, what: str) -> exp.Create:
 def _check_fragment(check, context: str, what: str) -> None:
     try:
         check()
-    except DisallowedDDLError as e:
-        raise DisallowedDDLError(f"{context}: {what} is not allowed.") from e
+    except DisallowedDDLError:
+        raise DisallowedDDLError(f"{context}: {what} is not allowed.") from None

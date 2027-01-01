@@ -162,7 +162,7 @@ Before communicating with the production catalog, the tool hydrates a **transien
 
 #### Phase 3: Execution Strategy (Dry Run vs. Apply)
 * **Decision Node:** The tool checks the execution mode before proceeding.
-    * **Dry Run:** The Evolution Plan is printed to the console for review. No changes are made.
+    * **Dry Run:** The Evolution Plan is printed to the console for review, with the destructive changes first. `--report-out` also writes it as a Markdown report. No changes are made.
     * **Apply:** The plan is passed to the **Native Executor**.
 * **Component:** `Native Executor` (PyIceberg SDK).
 * **Mechanism:** It translates the plan into atomic Iceberg Transaction API calls (e.g., `update_schema().add_column(...)`).

@@ -18,7 +18,8 @@
 # Optional:
 #   MODE, DDL_FORMAT, ALLOW_DROPS, ALLOW_FORMAT_UPGRADE, MAX_FORMAT_VERSION, LOG_LEVEL, S3_REGION,
 #   SPARK_CONF (newline-separated KEY=VALUE), EXTRA_ARGS, SCHEMAS_GIT_SHA,
-#   PLAN_OUT (MODE=dry-run: write the plan file there), PLAN (MODE=apply: apply only if the plan still equals it)
+#   PLAN_OUT (MODE=dry-run: write the plan file there), PLAN (MODE=apply: apply only if the plan still equals it),
+#   REPORT_OUT (MODE=dry-run: write the full report of the changes there, in Markdown)
 ###############################################################################
 set -euo pipefail
 
@@ -110,9 +111,13 @@ if [[ -n "${MAX_FORMAT_VERSION:-}" ]]; then
 fi
 
 # Plan file: dry-run writes it, apply refuses to change anything unless the recomputed plan equals it.
-# The CLI rejects PLAN_OUT outside dry-run and PLAN outside apply.
+# Report: the full report for a reviewer. The CLI rejects PLAN_OUT and REPORT_OUT outside dry-run, and PLAN outside
+# apply.
 if [[ -n "${PLAN_OUT:-}" ]]; then
     CMD+=(--plan-out "${PLAN_OUT}")
+fi
+if [[ -n "${REPORT_OUT:-}" ]]; then
+    CMD+=(--report-out "${REPORT_OUT}")
 fi
 if [[ -n "${PLAN:-}" ]]; then
     CMD+=(--plan "${PLAN}")

@@ -11,7 +11,7 @@ from iceberg_schema_evolution.models import (
     CATALOG_MANAGED_TABLE_PROPERTIES,
     ENGINE_DEFAULT_TABLE_PROPERTIES,
     IcebergMetadata,
-    is_refused_table_property,
+    is_hidden_property,
 )
 
 
@@ -218,15 +218,15 @@ def _calculate_property_diff(
     current_props: dict[str, str], desired_props: dict[str, str]
 ) -> tuple[dict[str, str], list[str]]:
     """
-    Identifies properties to set (add/update) and remove. Catalog-managed properties and the ones that the schema
-    files cannot set (REFUSED_TABLE_PROPERTIES) are ignored on both sides; engine-default properties are set when
+    Identifies properties to set (add/update) and remove. Catalog-managed properties and the hidden ones
+    (is_hidden_property), which another tool may own, are ignored on both sides; engine-default properties are set when
     desired but never removed.
     """
     to_set = {}
     to_remove = []
 
     for key, value in desired_props.items():
-        if key in CATALOG_MANAGED_TABLE_PROPERTIES or is_refused_table_property(key):
+        if key in CATALOG_MANAGED_TABLE_PROPERTIES or is_hidden_property(key):
             continue
         if key not in current_props or current_props[key] != value:
             to_set[key] = value
@@ -235,7 +235,7 @@ def _calculate_property_diff(
         # Engine defaults present only on the target are "not declared": leave them as they are.
         if key in CATALOG_MANAGED_TABLE_PROPERTIES or key in ENGINE_DEFAULT_TABLE_PROPERTIES:
             continue
-        if is_refused_table_property(key):
+        if is_hidden_property(key):
             continue
         if key not in desired_props and not key.startswith("app-managed-"):
             to_remove.append(key)

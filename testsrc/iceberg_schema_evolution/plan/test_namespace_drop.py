@@ -5,6 +5,7 @@ Spark is not needed: a second catalog holds the desired state.
 
 import io
 import json
+import re
 import sqlite3
 from contextlib import closing, nullcontext
 from importlib.metadata import version
@@ -40,6 +41,7 @@ class Tool:
         self.dir = tmp_path
         self.monkeypatch = monkeypatch
         self.catalogs: list[SqlCatalog] = []
+        self.setup_logging = lambda _level: None
         self.plan = tmp_path / "plan.json"
         self.schemas = tmp_path / "schemas"
         self.schemas.mkdir()
@@ -124,7 +126,7 @@ class Tool:
         args += ["--ddl-format", "sql", *flags, "jdbc", "--uri", "sqlite:///target.db"]
         args += ["--warehouse", "file:///wh", "--s3-endpoint", "http://localhost:9000"]
         with self.monkeypatch.context() as m, pytest.raises(SystemExit) as exit_info:
-            m.setattr(main_module, "setup_logging", lambda _level: None)
+            m.setattr(main_module, "setup_logging", self.setup_logging)
             m.setattr(main_module, "shared_console", out)
             m.setattr(main_module, "create_spark_session", lambda *_: nullcontext(self.spark))
             if self.spark is None:
@@ -152,6 +154,11 @@ def tool(tmp_path, monkeypatch):
         catalog.engine.dispose()
 
 
+def _tree(text: str) -> list[str]:
+    """The lines of the drops, without the details."""
+    return ["  ".join(line.split("  ")[:-1]) for line in text.splitlines() if re.search("  DROP [A-Z]+  ", line)]
+
+
 def _drop_entry(document: dict) -> dict:
     return next(p for p in document["plans"] if p["action"] == "DROP")
 
@@ -164,7 +171,7 @@ def test_dry_run_lists_the_tables_and_the_saved_plan_holds_their_uuids(tool):
 
     code, text = tool.run("dry-run")
     assert code == 0
-    assert f"DROP DETECTED: {OLD}\n  - table {OLD}.t1\n  - table {OLD}.t2\n" in text
+    assert _tree(text) == [f"  {OLD}  DROP NAMESPACE", "    t1  DROP TABLE", "    t2  DROP TABLE"]
 
     assert "tables" not in _drop_entry(tool.save_plan())
     assert _drop_entry(tool.save_plan("--allow-drops"))["tables"] == [
@@ -199,7 +206,7 @@ def test_a_namespace_without_tables_says_so_and_is_dropped(tool):
     tool.create_old_namespace()
 
     _, text = tool.run("dry-run", "--allow-drops")
-    assert f"DROP DETECTED: {OLD}\n  no tables are visible" in text
+    assert f"\n  {OLD}  DROP NAMESPACE  no tables and no views are visible\n" in text
 
     assert _drop_entry(tool.save_plan("--allow-drops"))["tables"] == []
     code, _ = tool.apply_saved("--allow-drops")
@@ -209,14 +216,14 @@ def test_a_namespace_without_tables_says_so_and_is_dropped(tool):
 
 def test_a_plan_in_the_previous_format_is_refused_before_spark_starts(tool):
     document = tool.save_plan()
-    body = {k: v for k, v in document.items() if k != "digest"} | {"format_version": 3}
+    body = {k: v for k, v in document.items() if k != "digest"} | {"format_version": 4}
     tool.plan.write_text(plan_file.render({**body, "digest": plan_file._digest(body)}))
 
     # `run` replaces create_spark_session, so step 2 in the output shows whether the run got that far.
     code, text = tool.apply_saved()
 
     assert code == 1
-    assert "format version 3; this tool reads only version 4" in text
+    assert "format version 4; this tool reads only version 5" in text
     assert "Materializing Local State" not in text
 
 
@@ -434,7 +441,7 @@ def test_a_failed_listing_is_a_warning_without_allow_drops(tool):
 
     assert code == 0, text
     assert f"⚠️  {OLD}: its tables cannot be listed (NoSuchNamespaceError: listing failed)" in text
-    assert "no tables are visible" not in text
+    assert "no tables" not in text
     assert tool.updated()
 
 

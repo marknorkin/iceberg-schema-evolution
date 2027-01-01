@@ -1,15 +1,21 @@
 # Example: deploy Iceberg schemas from *your* repository with this tool.
 #
 # Copy this to .github/workflows/ in the repository that holds your schema files.
-# Flow: a dry-run job shows the plan and saves it as an artifact (--plan-out), then an apply
-# job waits behind a GitHub Environment approval gate and applies exactly that plan (--plan):
+# Flow: a dry-run job saves the plan (--plan-out) and a full report for the reviewer (--report-out)
+# as artifacts. Its job summary shows a short summary and a link to the report. If one of these
+# steps fails, the workflow stops before the approval gate. Then an apply job waits behind a
+# GitHub Environment approval gate and applies exactly that plan (--plan):
 # if the target, the schema files or the flags changed since the dry-run, apply changes nothing
 # and fails ("Saved plan is stale"); run the workflow again to get a fresh plan to review.
 # The plan does not record every change: see "Known limits" in docs/security.md of the
 # iceberg-schema-evolution repository before you use --allow-drops.
-# The plan file holds no secrets, and apply only compares it with the plan it recomputes, so
-# a tampered artifact can only make apply refuse. Reviewers can match the plan digest in the
-# dry-run's job summary with the one the apply job prints.
+# The reviewer reads the report, and approves the plan digest in it. The dry-run job hands this
+# digest to the apply job, which stops if the plan artifact has another one. The tool also checks
+# the digest against the content of the plan, and the plan against the one that it recomputes. So a
+# changed artifact can only make apply refuse.
+# The plan file and the report hold no values of sensitive properties (see docs/security.md), but
+# they hold names, schemas and other properties. Everyone who can read the run can read them.
+# Both jobs must give the tool the same settings, also those in SPARK_CONF.
 #
 # Configure in that repository:
 #   Environments: two per target, e.g. "prod-plan" (no reviewers, used by dry-run) and
@@ -66,6 +72,8 @@ jobs:
   dry-run:
     runs-on: ubuntu-latest # or self-hosted, if the catalog is only reachable from your network
     environment: ${{ inputs.environment }}-plan # an environment *without* reviewers, holding read-only credentials
+    outputs:
+      plan-digest: ${{ steps.digest.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,22 +81,19 @@ jobs:
 
       - name: Dry run
         # The flags are part of the plan: apply must run with the same ones, so set them here too.
-        # --group-add: the container (UID 1000) writes the plan file through the runner's group. On a self-hosted runner,
-        # use a dedicated group that is not group 0: each member of the group can replace the plan file.
+        # --group-add: the container (UID 1000) writes the two files through the runner's group. On a self-hosted runner,
+        # use a dedicated group that is not group 0: each member of the group can replace the files.
         run: |
           mkdir -m 770 "$RUNNER_TEMP/plan"
           docker run --rm --group-add "$(id -g)" \
             -v "$GITHUB_WORKSPACE/$SCHEMAS_PATH:/schemas:ro" \
             -v "$RUNNER_TEMP/plan:/plan" \
-            -e MODE=dry-run -e PLAN_OUT=/plan/plan.json \
+            -e MODE=dry-run -e PLAN_OUT=/plan/plan.json -e REPORT_OUT=/plan/schema-report.md \
             -e ALLOW_DROPS -e ALLOW_FORMAT_UPGRADE -e DDL_FORMAT -e NO_COLOR=1 \
             -e SCHEMAS_GIT_SHA="$GITHUB_SHA" \
             -e TARGET_CATALOG_NAME -e JDBC_URI -e WAREHOUSE -e S3_ENDPOINT -e S3_REGION \
             -e DB_USER -e DB_PASSWORD -e S3_ACCESS_KEY -e S3_SECRET_KEY \
             "$IMAGE"
-          digest=$(grep -oE '^  "digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json" | cut -d'"' -f4)
-          echo "Schema plan for \`$TARGET_CATALOG_NAME\`: \`$digest\` (see the Dry run log for the changes)" \
-            >> "$GITHUB_STEP_SUMMARY"
         env:
           ALLOW_DROPS: ${{ inputs.allow_drops }}
           ALLOW_FORMAT_UPGRADE: ${{ inputs.allow_format_upgrade }}
@@ -102,13 +107,45 @@ jobs:
           S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
           S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
 
+      - name: Read the plan digest
+        id: digest
+        run: |
+          digest=$(grep -oE '^  "digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json" | cut -d'"' -f4)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::The plan file has no digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # overwrite: a re-run of the job replaces the files of the earlier attempt.
       - name: Save the plan
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: schema-plan
           path: ${{ runner.temp }}/plan/plan.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 7 # longer than an approval may wait in practice; a stale plan is refused anyway
+
+      - name: Publish the full report
+        id: report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: schema-report.md # without an archive, GitHub uses the file name: keep them equal, for overwrite
+          path: ${{ runner.temp }}/plan/schema-report.md
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      # Only the summary at the start of the report: GitHub refuses a job summary of more than 1 MiB, and the job stays
+      # green. The report itself has no limit.
+      - name: Show the summary and the link to the report
+        run: |
+          [[ -n "$REPORT_URL" ]] || { echo "::error::The full report was not published"; exit 1; }
+          {
+            sed '/^<!-- end of summary -->$/,$d' "$RUNNER_TEMP/plan/schema-report.md"
+            echo "**[Read the full report]($REPORT_URL) before you approve this plan.**"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          REPORT_URL: ${{ steps.report.outputs.artifact-url }}
 
   apply:
     needs: dry-run
@@ -124,6 +161,16 @@ jobs:
         with:
           name: schema-plan
           path: ${{ runner.temp }}/plan
+
+      - name: Check that this is the reviewed plan
+        run: |
+          digest=$(grep -oE '^  "digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json" | cut -d'"' -f4)
+          if [[ -z "$REVIEWED_DIGEST" || "$digest" != "$REVIEWED_DIGEST" ]]; then
+            echo "::error::The plan artifact is not the plan of the dry-run job. Nothing was applied."
+            exit 1
+          fi
+        env:
+          REVIEWED_DIGEST: ${{ needs.dry-run.outputs.plan-digest }}
 
       - name: Apply the reviewed plan
         # Recomputes the plan and applies it only if it equals the reviewed one; otherwise nothing is changed.

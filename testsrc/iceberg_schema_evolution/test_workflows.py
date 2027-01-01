@@ -1,9 +1,14 @@
 """The workflows pin uv to the same version as the Docker image, and Dependabot bumps neither: keep them equal."""
 
+import json
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -180,9 +185,137 @@ def test_example_workflow_is_hardened_and_applies_the_reviewed_plan():
     uploads = [s for s in jobs["dry-run"]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
     downloads = [s for s in jobs["apply"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
     assert uploads[0]["with"]["name"] == downloads[0]["with"]["name"]
+    assert jobs["apply"]["needs"] == "dry-run", "a failed dry-run job must stop the workflow before the approval gate"
+    for upload in uploads:
+        # A file that is missing fails the job. A re-run replaces the artifact, which is found by its name.
+        assert upload["with"]["if-no-files-found"] == "error" and upload["with"]["overwrite"] is True
+    assert uploads[1]["with"]["archive"] is False
+    assert Path(uploads[1]["with"]["path"]).name == uploads[1]["with"]["name"]
+    for job in jobs.values():
+        assert "continue-on-error" not in job and not any(
+            k in s for s in job["steps"] for k in ("continue-on-error", "if")
+        )
     # The flags are part of the plan: both jobs pass the same ones.
     for flag in ("ALLOW_DROPS", "ALLOW_FORMAT_UPGRADE"):
         assert f"-e {flag}" in dry_run and f"-e {flag}" in apply
+
+
+FAKE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$RUNNER_TEMP/docker-calls"
+if [[ "$*" == *MODE=dry-run* ]]; then cp "$RUNNER_TEMP"/made/* "$RUNNER_TEMP/plan/"; fi
+"""
+END_OF_SUMMARY = "<!-- end of summary -->"
+
+
+class Runner:
+    """Runs the steps of the example workflow as GitHub does, with a `docker` that copies prepared files."""
+
+    def __init__(self, root: Path):
+        self.temp = root
+        (root / "made").mkdir()
+        (root / "bin").mkdir()
+        docker = root / "bin" / "docker"
+        docker.write_text(FAKE_DOCKER)
+        docker.chmod(0o755)
+        self.plan, self.artifacts = root / "plan", root / "artifacts"
+        self.summary = root / "summary"
+        self.jobs = yaml.safe_load((REPO / "examples" / "github-actions" / "deploy-schemas.yaml").read_text())["jobs"]
+
+    def make(self, digest: str, report: str | None) -> None:
+        document = {"digest": digest, "plans": []}
+        (self.temp / "made" / "plan.json").write_text(json.dumps(document, indent=2, sort_keys=True))
+        if report is not None:
+            (self.temp / "made" / "schema-report.md").write_text(report)
+
+    def job(self, name: str, reviewed_digest: str = "") -> dict[str, dict[str, str]] | None:
+        """The outputs of the steps, or None if a step fails."""
+        shutil.rmtree(self.plan, ignore_errors=True)
+        self.summary.write_text("")
+        outputs: dict[str, dict[str, str]] = {}
+        for i, step in enumerate(self.jobs[name]["steps"]):
+            result = self._action(step) if "uses" in step else self._run(step, i, outputs, reviewed_digest)
+            if result is None:
+                return None
+            outputs[step.get("id", str(i))] = result
+        return outputs
+
+    def _action(self, step: dict) -> dict[str, str] | None:
+        if step["uses"].startswith("actions/upload-artifact@"):
+            path = Path(step["with"]["path"].replace("${{ runner.temp }}", str(self.temp)))
+            if not path.exists():
+                return None
+            self.artifacts.mkdir(exist_ok=True)
+            shutil.copy(path, self.artifacts / path.name)
+            return {"artifact-url": f"https://github.example/artifacts/{path.name}"}
+        if step["uses"].startswith("actions/download-artifact@"):
+            self.plan.mkdir()
+            shutil.copy(self.artifacts / "plan.json", self.plan)
+        return {}
+
+    def _run(self, step: dict, number: int, outputs: dict, reviewed_digest: str) -> dict[str, str] | None:
+        output = self.temp / f"output-{number}"
+        output.write_text("")
+        values = {
+            "${{ steps.report.outputs.artifact-url }}": outputs.get("report", {}).get("artifact-url", ""),
+            "${{ needs.dry-run.outputs.plan-digest }}": reviewed_digest,
+        }
+        env = {k: values.get(v, "value") for k, v in step.get("env", {}).items()}
+        paths = {"RUNNER_TEMP": self.temp, "GITHUB_OUTPUT": output, "GITHUB_STEP_SUMMARY": self.summary}
+        env |= {k: str(v) for k, v in paths.items()}
+        env |= {"GITHUB_WORKSPACE": "/w", "SCHEMAS_PATH": "s", "GITHUB_SHA": "4f2c9e1", "IMAGE": "tool"}
+        env["PATH"] = f"{self.temp / 'bin'}{os.pathsep}{os.environ['PATH']}"
+        if subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True).returncode:
+            return None
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def applied(self) -> bool:
+        calls = self.temp / "docker-calls"
+        return calls.exists() and "MODE=apply" in calls.read_text()
+
+
+REVIEWED, OTHER = (f"sha256:{digit * 64}" for digit in "ab")
+
+
+def test_example_workflow_links_the_full_report_and_applies_the_reviewed_digest(tmp_path):
+    runner = Runner(tmp_path)
+    report = f"# Schema change report\n\n- one\n\n{END_OF_SUMMARY}\n\n" + "- a changed column\n" * 80_000
+    assert len(report) > 1024 * 1024
+    runner.make(REVIEWED, report)
+
+    for _ in range(2):  # a second run with the same inputs gives the same result
+        outputs = runner.job("dry-run")
+        assert outputs["digest"] == {"digest": REVIEWED}
+        summary = runner.summary.read_text()
+        assert summary.startswith("# Schema change report\n\n- one\n") and "a changed column" not in summary
+        assert "(https://github.example/artifacts/schema-report.md)" in summary and len(summary) < 1000
+        assert (runner.artifacts / "schema-report.md").read_text() == report
+        assert runner.jobs["dry-run"]["outputs"] == {"plan-digest": "${{ steps.digest.outputs.digest }}"}
+        assert runner.job("apply", REVIEWED) is not None
+    assert runner.applied()
+
+
+def test_example_workflow_stops_before_the_gate_without_a_report(tmp_path):
+    runner = Runner(tmp_path)
+    runner.make(REVIEWED, report=None)
+    assert runner.job("dry-run") is None
+
+
+def test_example_workflow_stops_before_the_gate_without_a_digest(tmp_path):
+    runner = Runner(tmp_path)
+    runner.make("none", "report")
+    assert runner.job("dry-run") is None
+
+
+@pytest.mark.parametrize("reviewed", [REVIEWED, ""])
+def test_example_workflow_does_not_apply_another_plan_artifact(tmp_path, reviewed):
+    runner = Runner(tmp_path)
+    runner.make(REVIEWED, "report")
+    assert runner.job("dry-run") is not None
+    plan = runner.artifacts / "plan.json"
+    plan.write_text(plan.read_text().replace(REVIEWED, OTHER))
+
+    assert runner.job("apply", reviewed) is None
+    assert not runner.applied()
 
 
 def test_release_matrix_and_approval_gates():
@@ -310,3 +443,27 @@ def test_dependabot_can_open_prs_for_every_directory():
                 uv_directories.add(directory)
     # Both projects with a uv.lock. Without its entry, a lockfile gets no scheduled updates.
     assert uv_directories >= {"/", "/release-tools"}
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({"MODE": "dry-run", "PLAN_OUT": "/plan/p.json", "REPORT_OUT": "/plan/r.md"}, ["--plan-out", "--report-out"]),
+        ({"MODE": "apply", "PLAN": "/plan/p.json"}, ["--plan"]),
+    ],
+)
+def test_the_entrypoint_passes_the_output_files_to_the_cli(tmp_path, env, expected):
+    cli = tmp_path / "iceberg-schema-evolution"
+    cli.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+    cli.chmod(0o755)
+    env |= dict.fromkeys(("SCHEMAS_DIR", "TARGET_CATALOG_NAME", "JDBC_URI", "WAREHOUSE", "S3_ENDPOINT"), "x")
+    env["PATH"] = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+
+    result = subprocess.run(
+        ["bash", REPO / "docker-entrypoint.sh"], env=env, capture_output=True, text=True, check=True
+    )
+
+    arguments = result.stdout.splitlines()
+    assert [a for a in arguments if a in ("--plan", "--plan-out", "--report-out")] == expected
+    if "REPORT_OUT" in env:
+        assert arguments[arguments.index("--report-out") + 1] == "/plan/r.md"

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -28,6 +29,7 @@ from iceberg_schema_evolution.catalogs.local.config import (
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import DisallowedDDLError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_to_sql_convertor import SQLTemplates
 from iceberg_schema_evolution.catalogs.local.local_catalog import (
+    LocalStateError,
     _forget_previous_local_dirs,
     _gateway_stopped_if_launch_interrupted,
     _get_spark_proxy_config,
@@ -452,7 +454,19 @@ def test_apply_declared_ddl_locally_does_not_run_rejected_statements(spark_sessi
         ("CREATE TABLE db.t (id INT) USING parquet", "provider parquet"),
         (
             "CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('team'='x', 'S3.\\u0065ndpoint'='http://h')",
-            r"refused TBLPROPERTIES \['S3\.endpoint'\] \('S3\.endpoint': Use --s3-endpoint\.\)",
+            r"refused properties: properties \['S3\.endpoint'\] are not allowed .* 'S3\.endpoint': Use --s3-endpoint\.",
+        ),
+        (
+            "CREATE TABLE db.t (id INT) USING iceberg TBLPROPERTIES ('demo.\\u0070assword'='sentinel')",
+            r"refused properties: properties \['demo\.password'\] are not allowed",
+        ),
+        (
+            "CREATE DATABASE db WITH DBPROPERTIES ('demo.\\u0070assword'='sentinel')",
+            r"refused properties: properties \['demo\.password'\] are not allowed",
+        ),
+        (
+            "CREATE DATABASE db WITH DBPROPERTIES ('s3.proxy\\u002duri'='sentinel')",
+            r"refused properties: properties \['s3\.proxy-uri'\] are not allowed .* does not read them from a database",
         ),
         ("CREATE TABLE db.t (id INT) STORED AS PARQUET", "Hive SerDe"),
         ("CREATE EXTERNAL TABLE db.t (id INT) LOCATION 's3://b/t'", "EXTERNAL, LOCATION"),
@@ -1043,3 +1057,29 @@ def test_ctrl_c_during_the_gateway_launch_leaves_no_jvm_behind(tmp_path):
     for line in left:  # don't leak a JVM from a failed test
         os.kill(int(line.split()[0]), signal.SIGKILL)
     assert left == []
+
+
+@pytest.mark.parametrize(
+    ("ddl", "category"),
+    [
+        ("CREATE TABLE {db}.t (id INT) USING iceberg TBLPROPERTIES ('format-version'='sentinel4711')", "[A-Z]"),
+        ("CREATE TABLE {db}.t (id INT) USING iceberg PARTITIONED BY (sentinel4711)", "[A-Z]"),
+        ("CREATE TABLE {db}.t (id INT, id INT COMMENT 'sentinel4711') USING iceberg", "[A-Z]"),
+        ("CREATE TABLE {db}.t (id INT COMMENT 'sentinel4711'", "Spark could not parse|could not be parsed|PARSE"),
+    ],
+)
+def test_an_error_of_spark_names_the_object_and_quotes_nothing(
+    spark_session, unique_db_name, capfd, caplog, ddl, category
+):
+    identifier = IcebergIdentifier(None, unique_db_name, "t", IcebergSupportedObjectType.TABLE)
+    spark_session.sql(f"CREATE DATABASE {unique_db_name}")
+    capfd.readouterr()
+
+    with caplog.at_level("DEBUG"), pytest.raises((LocalStateError, DisallowedDDLError)) as error:
+        apply_declared_ddl_locally(spark_session, ddl.format(db=unique_db_name), (identifier, Path("schemas/t.sql")))
+
+    assert re.search(category, str(error.value))
+    assert f"Table {unique_db_name}.t (in schemas/t.sql): " in str(error.value)
+    output = capfd.readouterr()
+    text = "".join(traceback.format_exception(error.value)) + output.out + output.err + caplog.text
+    assert "sentinel4711" not in text

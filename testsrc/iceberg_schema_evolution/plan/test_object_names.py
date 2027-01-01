@@ -251,7 +251,7 @@ def test_a_namespace_that_holds_only_the_table_with_the_dot_is_dropped(tool, sav
     code, text = tool.apply_saved("--allow-drops") if saved else tool.run("apply", "--allow-drops")
 
     assert code == 0, text
-    assert f"- table {SHOWN}\n" in text
+    assert "\n  na  DROP NAMESPACE" in text and '\n    "me.orders"  DROP TABLE' in text
     assert tool.other.list_namespaces() == [(KEPT,)]
     assert tool.names() == ([(KEPT, "customers")], [("prod", KEPT, "team", "data")])
 
@@ -515,8 +515,8 @@ def test_names_that_end_with_backslashes_are_shown_differently(tool):
 
     _, text = tool.run("dry-run", "--allow-drops")
 
-    shown = [line for line in text.splitlines() if line.startswith("  - table")]
-    assert shown == ['  - table na."a' + "\\" * 2 * n + '"' for n in (1, 2, 3)]
+    shown = [line for line in text.splitlines() if "  DROP TABLE" in line]
+    assert [line.split("  DROP")[0] for line in shown] == ['    "a' + "\\" * 2 * n + '"' for n in (1, 2, 3)]
 
 
 def test_a_tab_and_its_escape_sequence_are_shown_differently(tool):
@@ -524,8 +524,8 @@ def test_a_tab_and_its_escape_sequence_are_shown_differently(tool):
 
     _, text = tool.run("dry-run")
 
-    assert '- table na."a\\x09b"\n' in text
-    assert "- table na.a\\x09b\n" in text
+    assert '\n    "a\\x09b"  DROP TABLE' in text
+    assert "\n    a\\x09b  DROP TABLE" in text
 
 
 def test_the_identifier_for_pyiceberg_keeps_the_parts():

@@ -1,7 +1,7 @@
 import pytest
-import yaml
 
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import (
+    InvalidYamlError,
     extract_iceberg_object_identifier,
     parse_yaml,
 )
@@ -31,11 +31,9 @@ def test_parse_yaml_empty_content():
     # given
     raw_content = ""
 
-    # when
-    result = parse_yaml(raw_content)
-
-    # then
-    assert result is None
+    # when/then
+    with pytest.raises(InvalidYamlError, match="must hold one mapping"):
+        parse_yaml(raw_content)
 
 
 def test_parse_yaml_malformed_content():
@@ -46,7 +44,7 @@ def test_parse_yaml_malformed_content():
     """
 
     # when/then
-    with pytest.raises(yaml.YAMLError):
+    with pytest.raises(InvalidYamlError, match=r"ScannerError at line 3, column 5\."):
         parse_yaml(raw_content)
 
 
@@ -98,7 +96,7 @@ def test_extract_identifier_unsupported_kind():
     with pytest.raises(ValueError) as excinfo:
         extract_iceberg_object_identifier(parsed_content)
 
-    assert "Unsupported object type: View" in str(excinfo.value)
+    assert "Unsupported object type: 'kind' must be Database or Table." == str(excinfo.value)
 
 
 def test_extract_identifier_missing_kind_key():

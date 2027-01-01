@@ -151,7 +151,7 @@ def test_extract_iceberg_object_identifier_db_reserved_dbproperties_are_rejected
 @pytest.mark.parametrize(
     ("sql", "match"),
     [
-        ("CREATE DATABASE sales WITH DBPROPERTIES ('k'='v'", "Unbalanced parentheses in WITH DBPROPERTIES"),
+        ("CREATE DATABASE sales WITH DBPROPERTIES ('k'='v'", "Unbalanced parentheses in the WITH DBPROPERTIES"),
         ("CREATE DATABASE sales WITH PROPERTIES ('k' 'v')", r"Invalid WITH PROPERTIES clause"),
     ],
 )
@@ -374,7 +374,7 @@ REJECTED_DDL = [
     ("CREATE TABLE sales.t USING jdbc OPTIONS (url 'jdbc:postgresql://h/db', dbtable 't')", "provider|parse"),
     ("CREATE TABLE sales.t (id INT) USING parquet", "provider"),
     ("CREATE TABLE sales.t (id INT) STORED AS PARQUET", "provider"),
-    ("CREATE TABLE sales.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS"),
+    ("CREATE TABLE sales.t (id INT) USING iceberg OPTIONS ('k' = 'v')", "OPTIONS|Unsupported CREATE syntax"),
     # shapes that read other objects or are not a persistent Iceberg table
     ("CREATE TABLE sales.t LIKE sales.other", "LIKE"),
     ("CREATE TEMPORARY TABLE sales.t (id INT)", "TEMPORARY"),
@@ -567,6 +567,12 @@ def test_extract_iceberg_object_identifier_a_table_name_is_not_reserved(name):
     assert extract_iceberg_object_identifier(ddl).table == "_schema_evolution"
 
 
+def assert_quotes_nothing(error: Exception, sql: str) -> None:
+    """The statement can hold a secret. A chained exception of sqlglot would quote it in the traceback."""
+    assert sql not in str(error) and "not closed" not in str(error)
+    assert error.__cause__ is None and (error.__context__ is None or error.__suppress_context__)
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -576,20 +582,20 @@ def test_extract_iceberg_object_identifier_a_table_name_is_not_reserved(name):
         "CREATE TABLE sales.`orders (id INT)",
     ],
 )
-def test_unclosed_quote_is_reported_with_the_statement(sql):
-    with pytest.raises(DisallowedDDLError, match="Could not parse DDL") as error:
+def test_unclosed_quote_is_reported_with_its_position(sql):
+    with pytest.raises(DisallowedDDLError, match=r"Could not parse DDL: syntax error at line 1, column \d+\.") as error:
         extract_iceberg_object_identifier(sql)
-    assert sql in str(error.value)
+    assert_quotes_nothing(error.value, sql)
 
 
 @pytest.mark.parametrize(
     "start, clause", [("CREATE DATABASE sales", "DBPROPERTIES"), ("CREATE SCHEMA sales", "PROPERTIES")]
 )
-def test_malformed_namespace_property_is_reported_with_the_statement(start, clause):
+def test_malformed_namespace_property_is_reported_with_its_line(start, clause):
     sql = f"{start} WITH {clause} ('k'=map (int))"  # sqlglot 28.5 fails with an IndexError on it
-    with pytest.raises(DisallowedDDLError, match=f"Invalid WITH {clause} clause") as error:
+    with pytest.raises(DisallowedDDLError, match=rf"Invalid WITH {clause} clause \(line 1\)") as error:
         extract_iceberg_object_identifier(sql)
-    assert sql in str(error.value)
+    assert_quotes_nothing(error.value, sql)
 
 
 @pytest.mark.parametrize(
@@ -599,7 +605,7 @@ def test_malformed_namespace_property_is_reported_with_the_statement(start, clau
         ("FUNCTION", "CREATE TEMPORARY FUNCTION f(x INT) RETURNS INT RETURN x"),
     ],
 )
-def test_unsupported_object_type_is_reported_with_the_statement(kind, sql):
+def test_unsupported_object_type_is_reported_without_the_statement(kind, sql):
     with pytest.raises(DisallowedDDLError, match=f"Unsupported object type: {kind}") as error:
         extract_iceberg_object_identifier(sql)
-    assert sql in str(error.value)
+    assert_quotes_nothing(error.value, sql)

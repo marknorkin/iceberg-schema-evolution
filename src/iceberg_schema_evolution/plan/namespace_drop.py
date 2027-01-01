@@ -8,9 +8,15 @@ delete the properties of the parent.
 
 from pyiceberg.catalog import Catalog
 
-from iceberg_schema_evolution.catalogs.common_catalog_functions import UnexpectedListingError, list_table_identifiers
+from iceberg_schema_evolution.catalogs.common_catalog_functions import (
+    UnexpectedListingError,
+    list_table_identifiers,
+    load_table,
+    table_metadata,
+)
 from iceberg_schema_evolution.models import IcebergSupportedObjectType, qualified_name
 from iceberg_schema_evolution.plan.models import EvolutionPlan, NamespaceTable, PlanAction
+from iceberg_schema_evolution.sensitive import error_text
 
 
 class NamespaceDropError(Exception):
@@ -41,15 +47,16 @@ def read_namespace_tables(catalog: Catalog, namespace: str) -> tuple[list[Namesp
     for identifier in identifiers:
         name = qualified_name(identifier)
         try:
-            metadata = catalog.load_table(identifier).metadata
+            table = load_table(catalog, identifier)
+            described = table_metadata(table)
         except Exception as e:  # any type: PyIceberg before 0.12 lists a view as a table, and fails with a KeyError
             errors.append(f"{name}: cannot be read as a table ({_summary(e)})")
             continue
         # Format v1 does not require a UUID. PyIceberg then makes a new random one on each load.
-        if "table_uuid" not in metadata.model_fields_set:
+        if "table_uuid" not in table.metadata.model_fields_set:
             errors.append(f"{name}: has no stored table UUID, so the tool cannot detect a replaced table")
             continue
-        tables.append(NamespaceTable(identifier=identifier, uuid=str(metadata.table_uuid)))
+        tables.append(NamespaceTable(identifier=identifier, uuid=str(table.metadata.table_uuid), metadata=described))
     return tables, errors
 
 
@@ -83,7 +90,7 @@ def check_tables_are_unchanged(catalog: Catalog, plans: list[EvolutionPlan]) -> 
 
 def _summary(error: Exception) -> str:
     """The type and the first line. The next lines of a validation error quote the metadata file."""
-    first_line = str(error).partition("\n")[0]
+    first_line = error_text(error).partition("\n")[0]
     return f"{type(error).__name__}: {first_line}"
 
 

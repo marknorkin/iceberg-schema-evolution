@@ -6,6 +6,7 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
+from iceberg_schema_evolution.catalogs.local.file_loader.object_names import errors_name_the_file, read_schema_file
 from iceberg_schema_evolution.catalogs.local.file_loader.sql_schema_files.sql_parse import (
     extract_declared_properties,
     extract_iceberg_object_identifier,
@@ -21,8 +22,9 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
 
     # PASS 1: Load Databases & Collect Tables
     for sql_file in Path(schemas_dir).rglob("*.sql"):
-        ddl_sql = sql_file.read_text()
-        identifier = extract_iceberg_object_identifier(ddl_sql, sql_file)
+        ddl_sql = read_schema_file(sql_file)
+        with errors_name_the_file(sql_file):
+            identifier = extract_iceberg_object_identifier(ddl_sql, sql_file)
 
         match identifier.type:
             case IcebergSupportedObjectType.NAMESPACE:
