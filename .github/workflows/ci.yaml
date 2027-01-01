@@ -403,14 +403,15 @@ jobs:
           dry_run() {
             docker run --rm --network none --group-add "$(id -g)" "$@" \
               -v "$PWD/src/resources/schemas_yaml:/schemas:ro" -v "$RUNNER_TEMP/plan:/plan" \
-              -e MODE=dry-run -e PLAN_OUT=/plan/plan.json -e NO_COLOR=1 \
+              -e MODE=dry-run -e PLAN_OUT=/plan/plan.json -e REPORT_OUT=/plan/report.md -e NO_COLOR=1 \
               -e TARGET_CATALOG_NAME=ci -e JDBC_URI=sqlite:////tmp/target.db \
               -e WAREHOUSE=s3://ci/warehouse -e S3_ENDPOINT=http://127.0.0.1:9 \
               schema-evolution:ci
           }
           dry_run
           grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
-          rm -f "$RUNNER_TEMP/plan/plan.json"
+          grep -q "^# Schema change report" "$RUNNER_TEMP/plan/report.md"
+          rm -f "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/plan/report.md"
           dry_run --user 12345:12345 --group-add 0 --security-opt no-new-privileges
           grep -E '"digest": "sha256:[0-9a-f]{64}"' "$RUNNER_TEMP/plan/plan.json"
           if dry_run --user 12345:12345 2> error.txt; then echo "expected a failure without group 0"; exit 1; fi
