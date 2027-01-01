@@ -9,6 +9,7 @@ A declarative schema evolution tool for Apache Iceberg tables. This utility auto
 * **Declarative Schema Management:** Define your desired state in local files (YAML or SQL).
 * **Dry-Run Capability:** Preview changes with a rich visual diff before applying them.
 * **Reviewed Plans:** `dry-run --plan-out` saves the plan; `apply --plan` applies it only if it is still exactly what was reviewed, and otherwise changes nothing ([details and limits](#6-apply-exactly-the-reviewed-plan-plan-files)).
+* **Destructive Changes First:** The output starts with each drop and what happens to it. `dry-run --report-out` writes the full report in Markdown for a reviewer ([details](#7-write-a-report-for-the-reviewer)).
 * **Safety First:** Prevents destructive operations (like `DROP TABLE` or `DROP COLUMN`) unless explicitly allowed.
 * **Multi-Catalog Support:** Works with JDBC catalogs (Postgres, SQLite) backed by S3/MinIO.
 * **Local Spark Validation:** Uses a local PySpark session to parse and validate the syntax of all SQL/YAML definitions before applying any changes, ensuring errors are caught early.
@@ -33,7 +34,7 @@ The tool calculates the difference between your local definitions and the target
 | **Table** | ✅ | — | ✅ | Drops require `--allow-drops` flag.                                                           |
 | **Columns** | ✅ | ✅ | ✅ | Supports add, drop (Requires `--allow-drops`), rename, type promotion, & nullability changes. Fields inside `STRUCT`s (also in `ARRAY` elements and `MAP` values) are compared by name and evolved the same way, by path (e.g. `device.browser`). Changing a column's kind (`STRUCT` to `STRING`, `ARRAY` to `MAP`) or a map's key fails. |
 | **Partitioning**| ✅ | ✅ | — | Partition specs can be evolved (e.g., changing from `days` to `months`).                      |
-| **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. `py-io-impl`, `s3.retry-strategy-impl`, `write.py-location-provider.impl`, `s3.endpoint` and `s3.proxy-uri` (in any letter case) are reserved: they can load Python code or redirect storage requests. The schema files cannot set them, and the tool never changes them on the target. See [docs/security.md](docs/security.md#schema-files-are-code-like-input) for the alternatives. |
+| **Properties** | ✅ | ✅ | ✅ | Table properties (e.g., `write.format.default`) can be managed. Engine defaults the local Spark run adds (`write.parquet.compression-codec`) are copied on create but diffed only when declared, so adopting an existing table never changes its codec. `py-io-impl`, `s3.retry-strategy-impl`, `write.py-location-provider.impl`, `s3.endpoint` and `s3.proxy-uri` (in any letter case) are reserved: they can load Python code or redirect storage requests. A property whose name says that it holds a secret, such as `demo.password`, is reserved too. Both rules also apply to databases. The schema files cannot set these properties, the tool never changes them on the target, and the output shows only their number. See [Sensitive properties](docs/security.md#sensitive-properties) for the rule and [Schema files](docs/security.md#schema-files-are-code-like-input) for the alternatives. |
 | **Format version** | ✅ | ✅ | — | Diffed **only when declared** (`'format-version'` in `TBLPROPERTIES` / YAML `properties`). Upgrades require `--allow-format-upgrade`; downgrades fail. Max v2 (PyIceberg). |
 | **Sort Order** | ❌ | ❌ | — | Not declarable: Spark's `CREATE TABLE` has no sort-order clause, so the YAML `sort_order` key is rejected. |
 | **Location** | ❌ | ❌ | — | Table-level `LOCATION` and the reserved `location`/`owner` properties are rejected at load time. Tables are created under their database's location: set `LOCATION` on the database instead. |
@@ -229,6 +230,9 @@ in Safety above):
 iceberg-schema-evolution ... --mode apply --allow-drops jdbc ...
 ```
 
+**Caution:** this command drops the objects without a review. The tool does not require a saved plan for a drop yet. A
+later release will. Until then, use a plan file, as in example 6 and in the example workflow.
+
 #### 4. Allow Format Upgrades
 To let a declared `'format-version'` upgrade existing tables (irreversible; see Safety above):
 
@@ -272,8 +276,69 @@ table UUID. So `apply` can drop a new table with the same name and the same meta
 The file is plain JSON with sorted keys and a `sha256:` digest of its content. Two dry-runs of the same state write
 the same bytes. It holds no credentials (the catalog URI keeps only scheme, host, port and path; DB users, keys and
 `--spark-conf` are left out), so it can be stored as a CI artifact and shown to reviewers. It does hold your table
-and column names and property values. In Docker: `-e PLAN_OUT=/plan/plan.json` for the dry-run, `-e
+and column names and property values, except for [sensitive properties](docs/security.md#sensitive-properties). In Docker: `-e PLAN_OUT=/plan/plan.json` for the dry-run, `-e
 PLAN=/plan/plan.json` for the apply, with a directory mounted at `/plan`.
+
+#### 7. Write a Report for the Reviewer
+`--report-out` writes the full report of a dry-run as a Markdown file. It shows the same facts as the terminal:
+
+```bash
+iceberg-schema-evolution ... --mode dry-run --plan-out plan.json --report-out report.md jdbc ...
+```
+
+If the plan holds a destructive change, the output starts with it:
+
+```text
+DESTRUCTIVE CHANGES: 3 (0 permitted, 2 skipped, 1 violation)
+Catalog: prod (jdbc)
+Target: postgresql+psycopg2://db.internal:5432/warehouse
+Warehouse: s3://my-datalake/warehouse
+Schemas commit: 4f2c9e1
+Plan digest: sha256:9b1d...
+
+NOT APPLIED: DROPS OF NAMESPACES, TABLES AND COLUMNS (--allow-drops is not set)
+  archive  DROP NAMESPACE  no tables and no views are visible; skipped
+  sales  namespace
+    old_orders  DROP TABLE  rows: 1,204,332, last snapshot: 2026-03-02; skipped
+    orders  table
+      legacy_code  DROP COLUMN  string; violation: apply fails
+```
+
+The number counts each namespace, table and column to drop. Each one has one of these states:
+
+| State | Meaning |
+|---|---|
+| permitted | `--allow-drops` is set, so `apply` can drop it. It does not mean that a person approved the drop. |
+| skipped | A table or a database without `--allow-drops`. `apply` leaves it in place. |
+| violation | A column without `--allow-drops`. `apply` fails. |
+| blocked | `--allow-drops` is set, but the tool cannot drop the database safely. `apply` fails, and the report shows the reason. |
+
+* Two more groups show the changes that can break readers or writers, and the settings that `apply` removes. The number
+  does not count them.
+* The full details of each create and update follow. The report is never shortened, so it can be large.
+* The row count and the snapshot date are only in the report. New data in a table does not make a saved plan stale.
+* The "Schemas commit" comes from the environment variable `SCHEMAS_GIT_SHA`.
+* If a dry-run fails, it does not replace an earlier plan file or report. Do not use the earlier files for an approval.
+
+In Docker: `-e REPORT_OUT=/plan/report.md`.
+
+#### 8. Upgrade to the Release with the Report
+The release that adds `--report-out` has three changes that can stop a pipeline. Before you upgrade:
+
+1. Search your schema files for [sensitive properties](docs/security.md#sensitive-properties), on tables and on databases.
+2. Move each secret to a secret store, and remove the property from the file. If the value is not a secret, use another
+   name for the property.
+3. Remove `py-io-impl`, `s3.retry-strategy-impl`, `write.py-location-provider.impl`, `s3.endpoint` and `s3.proxy-uri`
+   from the database definitions. They have no effect there. (Table definitions could not hold them before.)
+
+After you upgrade:
+
+1. Run a new dry-run for each saved plan. The tool refuses a plan file from an earlier version.
+2. If a script reads the terminal output, update it. The text for drops is different: `DROP DETECTED` is gone. Read the
+   plan file instead if you can.
+
+What changes for existing catalogs: the tool no longer manages a sensitive property on the target. It keeps the property,
+also if you remove it from the schema files. To change or remove it, use another tool.
 
 ### Docker
 
@@ -305,8 +370,9 @@ whitespace (no quoting, no globbing); don't put secrets in it.
 
 * **Deploying schemas from your own repository:** see
   [`examples/github-actions/deploy-schemas.yaml`](examples/github-actions/deploy-schemas.yaml). A dry-run job
-  shows the plan and saves it as an artifact, and an apply job runs behind a GitHub Environment approval gate and
-  applies that plan only if it is still current (plan files, above).
+  saves the plan and publishes the full report as artifacts, and its job summary links to the report. An apply job runs
+  behind a GitHub Environment approval gate. It stops if the plan artifact is not the reviewed one, and it applies the
+  plan only if it is still current (plan files, above).
 * **Other CI systems** (GitLab CI, Jenkins, Argo, K8S Jobs): run the Docker image with the environment
   variables above. It needs no Java, Maven or PyPI access at runtime.
 
@@ -371,7 +437,7 @@ docker buildx build --build-context dist=./dist --build-context jars=./approved-
 
 ### Container user
 
-Use the default user of the image, UID 1000, if you can. The directory for a plan file must then be writable by UID 1000,
+Use the default user of the image, UID 1000, if you can. The directory for a plan file or a report must then be writable by UID 1000,
 or by a group that you add with `--group-add`.
 With `readOnlyRootFilesystem`, use UID 1000 and mount a writable `emptyDir` at `/tmp`.
 

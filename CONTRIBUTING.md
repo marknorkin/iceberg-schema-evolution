@@ -59,7 +59,7 @@ This tool changes production catalogs, so a few behaviours are not negotiable:
   orphan tables and namespaces with a warning. It fails on column drops. Format upgrades require
   `--allow-format-upgrade`. Downgrades always fail.
 - **The target is touched only through PyIceberg.** Spark only validates and builds the desired state locally.
-- **Secrets never reach logs, plan files or the local Spark JVM.** Everything printed to the console is treated as
+- **Secrets never reach logs, plan files, reports or the environment of the local Spark JVM.** Everything printed to the console is treated as
   untrusted data.
 - **Plans are diffs of what is declared.** Changes to plan semantics or the plan file format need a test and, for the
   format, a `PLAN_FILE_FORMAT_VERSION` bump.

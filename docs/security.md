@@ -18,7 +18,7 @@ for the CI system.
 
 | Owner | Responsible for |
 |---|---|
-| This tool | A correct schema diff and plan. No drops without `--allow-drops`. `apply --plan` refuses a saved plan that no longer matches. None of its own credentials in logs or plan files. Names and property values from the schema files and the target do appear there, so do not store a secret in a table or namespace property. |
+| This tool | A correct schema diff and plan. No drops without `--allow-drops`. `apply --plan` refuses a saved plan that no longer matches. None of its own credentials in logs, plan files or reports. Names and property values from the schema files and the target do appear there, except for [sensitive properties](#sensitive-properties). The tool finds these by their name, so do not store a secret in a table or namespace property. |
 | The team that runs the tool | The choice of a catalog that it trusts. Permissions on the catalog and the tables. The approval of each saved plan: the tool cannot know who read it. Secrets, CI and network. PyIceberg upgrades. |
 | PyIceberg and the catalog | The catalog protocol and login. Safe class loading. Storage credentials. The security of the catalog server. |
 
@@ -112,10 +112,10 @@ The tool narrows what a schema file can do:
     (`TARGET_CATALOG_NAME` in Docker).
   - Python must be able to import the class, for example through `PYTHONPATH`.
 
-  If the target table already has one of these properties, the tool does not change or remove it, and the dry-run
-  output does not list it. PyIceberg still reads it ([Accepted risks](#accepted-risks)). A saved plan can contain its
-  value, for example when the plan updates or drops the table. A proxy URL can contain a password, so do not store one
-  in a table property.
+  If the target table already has one of these properties, PyIceberg still reads it
+  ([Accepted risks](#accepted-risks)). The tool handles it as a [sensitive property](#sensitive-properties), because a
+  proxy URL can contain a password. The schema files cannot set these properties on a database either. PyIceberg does not
+  read them there, so there is no alternative to set.
 - **Reserved database names.** Names that start with `_schema_evolution`, in any letter case, are reserved for the
   tool. A database or table file that uses one is rejected before Spark starts. This includes a longer SQL name
   such as `_schema_evolution.db.t`.
@@ -140,6 +140,46 @@ without `--allow-drops`, format-version upgrades fail without `--allow-format-up
 `information_schema` is never dropped. Databases whose names start with `_schema_evolution` are never planned or
 dropped, also with `--allow-drops`. This is a rule of the tool, not of the catalog: anyone with write access to the
 catalog can still change or drop them.
+
+- **Errors do not quote the file.** If a file cannot be read, the error names the file, the kind of problem and, if it is
+  known, the line and the column. It does not show the statement or a value, because these can hold a secret.
+
+### Sensitive properties
+
+A property of a table or a namespace is sensitive in two cases:
+
+- **Its name says that it holds a secret.** The tool splits the name into words at `.`, `-` and `_`, and ignores letter
+  case. One of the words is `password`, `passwd`, `secret`, `token`, `credential`, `credentials` or `apikey`. Or two words
+  next to each other are `api key`, `access key` or `private key`. For example, `demo.password` and `s3.secret-access-key`
+  are sensitive. `tokenizer.version` and `partition-key` are not.
+- **It is one of the five refused properties** in [Schema files](#schema-files-are-code-like-input), such as
+  `s3.proxy-uri`.
+
+| Where | What the tool does |
+|---|---|
+| Schema files | It refuses the file before Spark starts. The error names the object and the property, not the value. |
+| Update of a table or a namespace | It keeps the property on the target. The output shows only "N sensitive properties preserved (not shown)". A change to one of them does not make a saved plan stale. |
+| Drop | The property goes with the object. The output shows only "N sensitive properties omitted from this report". |
+| Create | See the limit below. |
+
+Neither the name nor the value is in the plan file, the report or the logs. The tool also does not store a hash of them.
+If PyIceberg, Spark or another library quotes a value that the tool has read, the tool replaces it in logs, warnings,
+errors and tracebacks. Other messages of these libraries stay as they are.
+
+**Limits.**
+
+- **A new table can get a value that nobody reviewed.** The operator can set a sensitive property for all new tables, for
+  example with `--spark-conf spark.sql.catalog.local_iceberg.table-default.s3.proxy-uri=...`. `apply` then sets it on each
+  table that it creates. The plan file holds only the number of these properties. So the plan becomes stale if one is
+  added or removed after the review. It does not become stale if only a name or a value changes. For example, if the
+  dry-run job and the apply job set different proxy hosts, the new table gets the host of the apply job. Use the same
+  settings in both jobs. The output of a create says this.
+- **Spark configuration is visible on the computer.** Spark gets the values of `--spark-conf` as arguments of its Java
+  process, so other processes can read them (`ps`). Spark can also write its configuration to its own logs, for example if
+  you raise its log level. Do not put a secret in `--spark-conf`.
+- **The tool cannot find each secret.** It does not find a secret in a property with an ordinary name, in a comment or in
+  the name of an object. It cannot remove a value from text that a class of your own prints. It does not remove a value of
+  fewer than four characters, or a word such as `true`, from the messages of a library.
 
 ### CLI arguments and environment
 
@@ -241,7 +281,8 @@ applies only its own recomputed one.
 - **No secrets, so no encryption.** The file holds the tool and format version, a digest of the schema files, the
   target's identity (catalog type and name; URI, warehouse and S3 endpoint reduced to scheme, host, port and path;
   region), the plan-relevant flags, and the plans (object names, table UUIDs, schemas, properties, partition
-  specs). It never holds
+  specs). For a create, it also holds the number of [sensitive properties](#sensitive-properties), but not their names or
+  values. It never holds
   DB users or passwords, S3 keys, URI query strings (libpq accepts `password=` there) or `--spark-conf`. The catalog
   URI is parsed with SQLAlchemy, as the catalog parses it, so an unencoded `/`, `?` or `#` in a password can't pass
   for the path; a reduced value that still contains `@` is written as `<unparseable>`. For the warehouse and S3
@@ -366,17 +407,23 @@ workflow: a dry-run job, then an apply job behind a GitHub Environment with requ
   [Least privilege](#least-privilege)). Keep the write credentials in the environment of the apply job only.
 - **Restrict where the write credentials go.** Limit the apply environment's deployment branches to your default
   branch (or release branches), so only reviewed and merged schema files ever run with write access.
-- **Review the dry-run, then approve the apply.** The approver should read the dry-run plan before approving the
-  gated apply. Leave `--allow-drops` and `--allow-format-upgrade` off by default and set them only for the run that
+- **Review the report, then approve the apply.** The approver should read the full report before approving the
+  gated apply. The example workflow publishes it as an artifact, and the job summary holds a link to it. If the workflow
+  cannot publish the report, it stops before the approval gate. Leave `--allow-drops` and `--allow-format-upgrade` off by default and set them only for the run that
   needs them.
 - **Apply the reviewed plan.** Without a plan file, `apply` recomputes the plan when it runs: if the target changed
   after the review, it does something other than what was reviewed. The example passes the dry-run's plan file to the
   apply job as an artifact (`PLAN_OUT`, then `PLAN`), so the apply refuses and changes nothing unless the plan is
   still the reviewed one ([Plan files](#plan-files-are-a-guard-not-instructions)). The plan does
   not record every change. For example, for a single table to drop, it does not hold the table UUID. So `apply` can drop a
-  new table with the same name and the same metadata ([Known limits](#responsibilities)). The dry-run's job
-  summary shows the plan digest; the apply prints the digest it matched. Both jobs pass the same flags (they are part of the plan) and
+  new table with the same name and the same metadata ([Known limits](#responsibilities)). The dry-run job
+  gives the plan digest to the apply job as a job output. The apply job stops if the plan artifact has another digest. Both jobs pass the same flags (they are part of the plan) and
   run on the same commit (one workflow run).
+- **A direct apply needs no review.** Only the example workflow requires a saved plan. A direct `apply --allow-drops`
+  drops tables, databases and columns without one. A later release will require a reviewed plan for drops. Until then,
+  use the example workflow, or give the write credentials only to a job that passes `--plan`.
+- **Who can read a run can read the report.** The report and the plan file hold the names, schemas and ordinary
+  properties of your tables.
 - **Pin the image** to an exact version (`X.Y.Z` or `X.Y.Z-sparkA.B`), not `latest`.
 
 ## Verifying a release
