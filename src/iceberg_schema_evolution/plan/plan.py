@@ -6,6 +6,7 @@ from pyiceberg.exceptions import NoSuchTableError
 from iceberg_schema_evolution.catalogs.common_catalog_functions import (
     extract_full_metadata,
     list_table_identifiers,
+    load_table,
     table_metadata,
 )
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import (
@@ -204,7 +205,7 @@ def _create_table_plan(
     _check_target_can_write_format_version(table_ident, desired_meta.format_version)
 
     try:
-        target_table = target_catalog.load_table(table_ident.path)
+        target_table = load_table(target_catalog, table_ident.path)
         current_meta = table_metadata(target_table)
         declared = _as_declared(desired_meta, loaded_table.declared_properties)
         # An existing table only changes version when its file declares one.

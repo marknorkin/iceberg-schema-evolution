@@ -224,8 +224,8 @@ def test_catalog_managed_properties_only_on_target_are_not_removed():
     assert diff.properties_to_remove == []
 
 
-@pytest.mark.parametrize("prop", [*REFUSED_TABLE_PROPERTIES, "Py-IO-Impl", "S3.Endpoint"])
-def test_refused_properties_are_never_set_changed_or_removed(prop):
+@pytest.mark.parametrize("prop", [*REFUSED_TABLE_PROPERTIES, "Py-IO-Impl", "S3.Endpoint", "demo.password"])
+def test_hidden_properties_are_never_set_changed_or_removed(prop):
     schema = Schema(NestedField(1, "id", IntegerType()))
     without = create_table_meta(schema=schema)
     with_a = create_table_meta(schema=schema, properties={prop: "a"})

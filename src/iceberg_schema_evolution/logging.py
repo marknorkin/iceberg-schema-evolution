@@ -4,6 +4,7 @@ from rich.console import Console
 from rich.logging import RichHandler
 
 from iceberg_schema_evolution.display import visible
+from iceberg_schema_evolution.sensitive import HideQuotedInput, install_warning_redaction, redact
 
 # Create a SINGLE shared console instance
 # record=True allows you to export the run to HTML/Text later.
@@ -13,13 +14,14 @@ console = Console(record=True, emoji=False)
 
 
 class _VisibleFormatter(logging.Formatter):
-    """Log messages interpolate data (paths, names, exception text): control characters are shown, not acted on."""
+    """Log messages interpolate data (paths, names, exception text): control characters are shown, not acted on.
+    Hidden property values are left out."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return visible(super().format(record), multiline=True)
+        return visible(redact(super().format(record)), multiline=True)
 
     def formatMessage(self, record: logging.LogRecord) -> str:  # RichHandler's path for records with a traceback
-        return visible(super().formatMessage(record), multiline=True)
+        return visible(redact(super().formatMessage(record)), multiline=True)
 
 
 def setup_logging(log_level: str = "INFO"):
@@ -41,6 +43,8 @@ def setup_logging(log_level: str = "INFO"):
         markup=False,
     )
     handler.setFormatter(_VisibleFormatter("%(message)s", datefmt="[%X]"))
+    handler.addFilter(HideQuotedInput())
+    install_warning_redaction()
     logging.basicConfig(level=base_level, handlers=[handler])
 
     # Silence chatty libraries

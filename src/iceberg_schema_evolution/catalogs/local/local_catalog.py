@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import urllib.parse
@@ -12,7 +13,7 @@ import pyspark.java_gateway
 from py4j.protocol import Py4JError
 from pyiceberg.catalog import Catalog, load_catalog
 from pyspark import SparkContext
-from pyspark.errors import ParseException
+from pyspark.errors import ParseException, PySparkException
 from pyspark.sql import SparkSession
 
 from iceberg_schema_evolution import termination
@@ -25,9 +26,8 @@ from iceberg_schema_evolution.jars import JarError, cached_jars, resolve_local_j
 from iceberg_schema_evolution.models import (
     IcebergIdentifier,
     IcebergSupportedObjectType,
-    is_refused_table_property,
+    hidden_properties_problem,
     qualified_name,
-    refused_table_properties_advice,
 )
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,8 @@ def create_spark_session(
     # so a schema file could copy the process environment into a comment or a property of the desired state.
     base_conf["spark.sql.variable.substitute"] = "false"
 
+    _silence_query_context_loggers()
+
     builder = SparkSession.builder.appName("DesiredIcebergTargetSchemaParserApp")
 
     for key, value in base_conf.items():
@@ -212,6 +214,19 @@ def create_spark_session(
             session.stop()
         raise
     return session
+
+
+def _silence_query_context_loggers() -> None:
+    """
+    PySpark 4 writes the message and the whole statement of a failed query to stderr through two loggers of its own,
+    which no handler of the tool sees. The tool reports these errors itself (_run_statement), without the statement.
+    """
+    try:
+        from pyspark.logger import PySparkLogger
+    except ImportError:  # Spark 3.5
+        return
+    for name in ("SQLQueryContextLogger", "DataFrameQueryContextLogger"):
+        PySparkLogger.getLogger(name).setLevel(logging.CRITICAL + 1)
 
 
 # How long a gateway process that never finished starting gets to exit on SIGTERM before it is killed. Short, so that
@@ -361,10 +376,37 @@ def apply_declared_ddl_locally(
     Apply a DDL statement from a schema file, after checking how Spark itself reads it.
     declared: the name that the loader read, and the file. Spark must read the same name.
     """
-    name = check_declared_ddl_with_spark(spark, ddl_statement)
+    where = f"{_kind_and_name(declared[0])} (in {declared[1]}): " if declared else ""
+    try:
+        name = check_declared_ddl_with_spark(spark, ddl_statement)
+    except DisallowedDDLError as e:
+        raise DisallowedDDLError(f"{where}{e}") from None
     if declared is not None:
         _check_same_name(name, *declared)
-    spark.sql(ddl_statement)
+    try:
+        spark.sql(ddl_statement)
+    except (PySparkException, Py4JError) as e:
+        raise LocalStateError(
+            f"{where}Spark could not create the object locally: {_spark_error_category(e)}. Check the names of the "
+            "partition columns and the values of the properties."
+        ) from None
+
+
+class LocalStateError(Exception):
+    """Spark refused a declaration that passed the checks."""
+
+
+def _kind_and_name(identifier: IcebergIdentifier) -> str:
+    kind = "Database" if identifier.type is IcebergSupportedObjectType.NAMESPACE else "Table"
+    return f"{kind} {identifier.fully_qualified_name}"
+
+
+def _spark_error_category(error: Exception) -> str:
+    """The error condition (or the type) and the position. The message can quote the statement or a property value."""
+    get_condition = getattr(error, "getCondition", None) or getattr(error, "getErrorClass", None)
+    category = (get_condition() if get_condition else None) or type(error).__name__
+    position = re.search(r"\(line (\d+), pos(?:ition)? (\d+)\)", str(error))
+    return f"{category} at line {position[1]}, position {position[2]}" if position else category
 
 
 # The check below is an allow-list over Spark's parsed plan, like sql_parse's over sqlglot's: every class and field it
@@ -407,9 +449,8 @@ def _check_same_name(spark_name: tuple[str, ...], identifier: IcebergIdentifier,
     """The plan uses the loader's name. If Spark creates another one, a declared table looks like an orphan."""
     declared = (identifier.catalog, *identifier.path) if identifier.catalog else identifier.path
     if spark_name != declared:
-        kind = "Database" if identifier.type is IcebergSupportedObjectType.NAMESPACE else "Table"
         raise DisallowedDDLError(
-            f"{kind} {identifier.fully_qualified_name} (in {file}): Spark reads the name as "
+            f"{_kind_and_name(identifier)} (in {file}): Spark reads the name as "
             f"{qualified_name(spark_name)}. The two readings can differ for a name with a backslash. Use another "
             "name, or upgrade sqlglot."
         )
@@ -429,7 +470,7 @@ def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> tu
     try:
         plan = spark._jsparkSession.sessionState().sqlParser().parsePlan(ddl_statement)
     except ParseException as e:
-        raise DisallowedDDLError(f"Spark could not parse the statement: {str(e).strip().splitlines()[0]}") from e
+        raise DisallowedDDLError(f"Spark could not parse the statement: {_spark_error_category(e)}.") from None
 
     plan_class = plan.getClass().getName()
     try:
@@ -438,21 +479,21 @@ def check_declared_ddl_with_spark(spark: SparkSession, ddl_statement: str) -> tu
             name = plan.name().nameParts()
         elif plan_class == _CREATE_NAMESPACE:
             problems = _unknown_fields(plan, _CREATE_NAMESPACE_FIELDS, "CREATE DATABASE")
+            if hidden := _hidden_properties_problem(plan, IcebergSupportedObjectType.NAMESPACE):
+                problems.append(hidden)
             name = plan.name().multipartIdentifier()
         else:
             plan_name = plan.getClass().getSimpleName()
-            raise DisallowedDDLError(
-                f"Spark reads this statement as {plan_name}, not as a declaration:\n {ddl_statement}"
-            )
+            raise DisallowedDDLError(f"Spark reads this statement as {plan_name}, not as a declaration.")
         name_parts = tuple(name.apply(i) for i in range(name.size()))
     except Py4JError as e:
         # A plan this check cannot read (for example a Spark API change) is rejected, never waved through.
         raise DisallowedDDLError(
-            f"Spark's plan for this statement could not be checked ({e}):\n {ddl_statement}"
-        ) from e
+            f"Spark's plan for this statement could not be checked ({type(e).__name__})."
+        ) from None
 
     if problems:
-        raise DisallowedDDLError(f"Spark reads this statement with {', '.join(problems)}:\n {ddl_statement}")
+        raise DisallowedDDLError(f"Spark reads this statement with {', '.join(problems).removesuffix('.')}.")
     return name_parts
 
 
@@ -476,6 +517,19 @@ def _create_table_problems(plan) -> list[str]:
     return list(dict.fromkeys(problems))
 
 
+def _hidden_properties_problem(owner, object_type: IcebergSupportedObjectType) -> str | None:
+    """
+    The loaders refuse these properties before Spark starts. This check also covers an escape in a key (like
+    '\\u0070y-io-impl'), which Spark decodes and an older sqlglot does not.
+    """
+    iterator = owner.properties().keysIterator()
+    keys = []
+    while iterator.hasNext():
+        keys.append(iterator.next())
+    problem = hidden_properties_problem(object_type, keys)
+    return f"refused properties: {problem}" if problem else None
+
+
 def _table_spec_problems(spec) -> list[str]:
     """Every field of the table spec has a rule; a field without one is rejected."""
 
@@ -483,19 +537,8 @@ def _table_spec_problems(spec) -> list[str]:
         value = spec.provider()
         return f"provider {value.get()}" if value.nonEmpty() and value.get().lower() != "iceberg" else None
 
-    def refused_properties():
-        # The loaders refuse these before Spark starts. This also covers an escape in a key (like '\\u0070y-io-impl'),
-        # which Spark decodes and an older sqlglot does not.
-        keys = spec.properties().keysIterator()
-        refused = []
-        while keys.hasNext():
-            if is_refused_table_property(key := keys.next()):
-                refused.append(key)
-        refused.sort()
-        return f"the refused TBLPROPERTIES {refused} ({refused_table_properties_advice(refused)})" if refused else None
-
     rules = {
-        "properties": refused_properties,
+        "properties": lambda: _hidden_properties_problem(spec, IcebergSupportedObjectType.TABLE),
         "comment": lambda: None,
         "provider": provider,
         "serde": lambda: "a Hive SerDe/storage format" if spec.serde().nonEmpty() else None,

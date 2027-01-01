@@ -8,7 +8,11 @@ from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models impo
     LoadedDDLs,
     LoadedTable,
 )
-from iceberg_schema_evolution.catalogs.local.file_loader.object_names import check_declared_name
+from iceberg_schema_evolution.catalogs.local.file_loader.object_names import (
+    check_declared_name,
+    errors_name_the_file,
+    read_schema_file,
+)
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import (
     extract_iceberg_object_identifier,
     parse_yaml,
@@ -27,13 +31,14 @@ def load_schemas_from_directory(schemas_dir: str) -> LoadedDDLs:
 
     # PASS 1: Load Databases & Collect Tables
     for yaml_file in _find_files(schemas_dir, DDLsFileFormat.YAML):
-        raw_yaml_file_content: str = yaml_file.read_text()
-        parsed_yaml_content: dict = parse_yaml(raw_yaml_file_content)
+        raw_yaml_file_content: str = read_schema_file(yaml_file)
+        with errors_name_the_file(yaml_file):
+            parsed_yaml_content: dict = parse_yaml(raw_yaml_file_content)
 
-        _check_declared_name(yaml_file, parsed_yaml_content)
-        validate_yaml_schema(parsed_yaml_content)
+            _check_declared_name(yaml_file, parsed_yaml_content)
+            validate_yaml_schema(parsed_yaml_content)
 
-        identifier: IcebergIdentifier = extract_iceberg_object_identifier(parsed_yaml_content)
+            identifier: IcebergIdentifier = extract_iceberg_object_identifier(parsed_yaml_content)
 
         match identifier.type:
             case IcebergSupportedObjectType.NAMESPACE:

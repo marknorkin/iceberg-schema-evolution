@@ -292,3 +292,24 @@ def test_convert_namespace_quotes_values_that_look_like_sql():
 def test_convert_namespace_rejects_variable_references():
     with pytest.raises(DisallowedDDLError, match="variable reference"):
         convert({"database_name": "marketing", "comment": "${env:HOME}"}, IcebergSupportedObjectType.NAMESPACE)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("type", "int 'sentinel'", "Table db.t, column id: column type"),
+        ("type", "int, x int comment 'sentinel'", "Table db.t, column id: column type"),
+        ("partitioning", "bucket('sentinel', id)", "Table db.t, partitioning entry 2: partition field"),
+        ("partitioning", "id, 'sentinel'", "Table db.t, partitioning entry 2: partition field"),
+    ],
+)
+def test_an_invalid_fragment_is_located_and_not_quoted(field, value, match):
+    content = {"kind": "Table", "database_name": "db", "table_name": "t", "format": "iceberg"}
+    content["columns"] = [{"name": "id", "type": value if field == "type" else "int"}]
+    if field == "partitioning":
+        content["partitioning"] = ["id", value]
+
+    with pytest.raises(ValueError, match=match) as error:
+        convert(content, IcebergSupportedObjectType.TABLE)
+    assert "sentinel" not in str(error.value)
+    assert error.value.__suppress_context__ or error.value.__context__ is None

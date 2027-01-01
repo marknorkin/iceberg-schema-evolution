@@ -5,7 +5,8 @@ and an empty name of a database or a table.
 The catalog stores a namespace as one string with dots, and PyIceberg trims that string.
 """
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from iceberg_schema_evolution.catalogs.local.config import LOCAL_ICEBERG_CATALOG_NAME
@@ -14,6 +15,23 @@ from iceberg_schema_evolution.models import IcebergSupportedObjectType, has_oute
 
 class AmbiguousNameError(ValueError):
     """A schema file declares a name that can also mean another object, or an empty name."""
+
+
+def read_schema_file(file: Path) -> str:
+    try:
+        return file.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:  # the exception holds the bytes of the file
+        raise ValueError(f"{file}: not valid UTF-8 (byte {e.start}).") from None
+
+
+@contextmanager
+def errors_name_the_file(file: Path) -> Generator[None, None, None]:
+    try:
+        yield
+    except ValueError as e:
+        if str(file) in str(e):
+            raise
+        raise type(e)(f"{file}: {e}") from None
 
 
 def check_declared_name(file: Path, object_type: IcebergSupportedObjectType, parts: Sequence[str]) -> None:

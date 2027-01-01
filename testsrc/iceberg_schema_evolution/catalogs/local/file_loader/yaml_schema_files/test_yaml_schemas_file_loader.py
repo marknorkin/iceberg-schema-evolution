@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 
 from iceberg_schema_evolution.catalogs.local.file_loader.file_loader_models import LoadedDDLs
+from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_parse import InvalidYamlError
 from iceberg_schema_evolution.catalogs.local.file_loader.yaml_schema_files.yaml_schemas_file_loader import (  # noqa: E501
     load_schemas_from_directory,
 )
@@ -79,9 +80,7 @@ def test_load_schemas_validation_failure(tmp_path):
     (input_dir / "bad.yaml").write_text(invalid_yaml)
 
     # when
-    from jsonschema import ValidationError
-
-    with pytest.raises(ValidationError) as excinfo:
+    with pytest.raises(InvalidYamlError) as excinfo:
         load_schemas_from_directory(str(input_dir))
 
     # then
