@@ -163,13 +163,16 @@ There is no policy file. The schema directory holds only the desired state, so t
 |---|---|---|---|
 | Without `--allow-drops` | Violation, exit 1 | Skipped as drift, exit 0 | Skipped as drift, exit 0 |
 | `--allow-drops`, dry-run | Listed in the report | Listed in the report | Listed with every visible table and view in it |
+| `--allow-drops`, the planner refuses the drop | Blocked, with the reason | Blocked, with the reason | Blocked, with the reason |
 | `--allow-drops`, direct apply | Refused, exit 1, zero writes | Refused, exit 1, zero writes | Refused, exit 1, zero writes |
 | `--allow-drops`, saved plan matches | Dropped; no window needed | Dropped (window) | Dropped through [section 2.3](#23-branches-at-execution) (window) |
 | `--allow-drops`, saved plan is stale | Refused, exit 1, zero writes | Refused, exit 1, zero writes | Refused, exit 1, zero writes |
 
+**Blocked** means that `--allow-drops` is set, but the planner refuses the drop ([section 2.4](#24-the-destructive-change-report), "States"). One blocked drop stops the whole run: `dry-run --plan-out` saves no plan, and `apply` makes zero writes. Both exit 1. A dry-run without `--plan-out` shows the drop and the reason, and exits 0. The table above is for objects that the planner can read. If it cannot read an orphan table in a declared namespace, planning fails ([section 2.4](#24-the-destructive-change-report)).
+
 **Tests:**
 
-- Every cell runs as a unit test against `authorize_plans()`, with supplied inputs. Every cell also runs once through the CLI and once in the built image (exit status, published actions, mutation count): the [drop authorization](#drop-authorization) task runs the cells that need no window, the [exclusive window](#exclusive-window) task adds the cells that need `--exclusive-window`, and the [reviewed-drops release](#reviewed-drops-release) runs all of them. The [drop authorization](#drop-authorization) task measures the CI cost of the CLI and image runs and records it in its PR. Reduce those runs only after that measurement, in a reviewed change.
+- Every cell runs as a unit test against `authorize_plans()`, with supplied inputs. Every cell also runs once through the CLI and once in the built image (exit status, published actions, mutation count): the [drop authorization](#drop-authorization) task runs the cells that need no window, the [destination and table identities](#destination-and-table-identities) task adds the blocked table and the blocked column, the [exclusive window](#exclusive-window) task adds the cells that need `--exclusive-window`, and the [reviewed-drops release](#reviewed-drops-release) runs all of them. The [drop authorization](#drop-authorization) task measures the CI cost of the CLI and image runs and records it in its PR. Reduce those runs only after that measurement, in a reviewed change.
 - One schema directory against two catalogs with different UUIDs: each plan works on its own catalog and makes zero writes on the other.
 - A table recreated between P-plan and apply: zero writes. Also when the table is declared and unchanged.
 - An out-of-scope orphan with `--allow-drops`: not planned.
@@ -227,10 +230,10 @@ The first three tasks read, or change only objects that the test created.
        - a stored property was removed: the outcome is `partially applied`, and the report says that the namespace lost its properties. This is also the outcome if `exists` was the only stored property;
        - no stored property changed: the outcome is `rejected`;
        - the check fails: the outcome is `unknown`.
-     - "Stored properties" means the result of the public `load_namespace_properties` **before** the tool filters out the catalog-managed keys, so `exists` is included. The normal metadata of the tool leaves `exists` out, so this check cannot use it. The tool never prints the values.
+     - "Stored properties" means the result of the public `load_namespace_properties` **before** the tool filters out the catalog-managed keys, so `exists` is included. The normal metadata of the tool leaves `exists` out, so this check cannot use it. The sensitive properties of [section 3.4](#34-output-and-sensitive-data) are included too: if the namespace loses only a sensitive property, the outcome is `partially applied`. The tool never prints a value. It never prints the key of a sensitive property either, and shows only how many of them changed.
      - If the tool cannot check the namespace, the outcome is `unknown`, and the tool asks for a new dry-run.
      - On JDBC, a namespace without stored properties disappears with its last table. So a `NoSuchNamespaceError` from the final `drop_namespace` means that the drop is complete, but only if this run dropped all planned children of that namespace, and there was at least one.
-  7. **A namespace with no visible tables and no visible views** can be dropped after approval. The report says "no tables and no views are visible". P-check compares its properties and the empty child list, as for other drops.
+  7. **A namespace with no visible tables and no visible views** can be dropped after approval. The report says "no tables and no views are visible". P-check compares its properties, without the sensitive ones ([section 3.4](#34-output-and-sensitive-data)), and the empty child list, as for other drops.
 
 `authorize_plans()` produces the executable change set, which drives the summary, the saved-plan comparison and execution, plus the list of skipped orphans.
 
@@ -245,7 +248,7 @@ The report lets a person approve or reject a plan without reading its JSON. `dry
 | **Removes settings** | Removed table and namespace properties |
 
 ```text
-DESTRUCTIVE CHANGES: 3              catalog: prod
+DESTRUCTIVE CHANGES: 3 (3 permitted, 0 skipped, 0 violations)     catalog: prod
 target: postgresql+psycopg2://db.internal:5432/warehouse (schema iceberg)
 schemas commit: 4f2c9e1             plan digest: sha256:9b1d…
 
@@ -265,13 +268,29 @@ Other changes: 2 tables created, 4 columns added
 ```
 
 - **Header.** The target (the route of [section 3.3](#33-destination-identity); on JDBC, the description of [section 3.12](#312-jdbc-destination-description)), the schemas commit (`SCHEMAS_GIT_SHA`, or "not provided") and the plan digest. Until the [destination and table identities](#destination-and-table-identities) task ships `jdbc_destination()`, the header shows the target identity that the plan file uses today (`target_identity`).
-- **Count.** The number after `DESTRUCTIVE CHANGES` counts each dropped namespace, table, view and column ([section 2.2](#22-authorization)). It does not count the other two groups. In the example, the three changes are `old_orders`, `legacy_code` and `archive`.
+- **Count.** The number after `DESTRUCTIVE CHANGES` counts each dropped namespace, table, view and column ([section 2.2](#22-authorization)), in every state. It does not count the other two groups. In the example, the three changes are `old_orders`, `legacy_code` and `archive`.
+- **States.** Each counted drop has exactly one state. The headline shows the total and the number for each state, so a drop that `apply` does not make never looks like one that it can make:
+
+  | State | `--allow-drops` | Meaning |
+  |---|---|---|
+  | `permitted` | Set | The planner found nothing that blocks the drop. |
+  | `skipped` | Not set | A namespace, a table or a view. The run leaves it in the target. |
+  | `violation` | Not set | A column. `apply` exits 1. |
+  | `blocked` | Set | The planner refuses the drop. Examples are a child of a dropped namespace that cannot be read, a nested namespace, a table without a persistent UUID, a denied listing of a dropped namespace, and a namespace name that the tool refuses ([section 2.3](#23-branches-at-execution), step 3). |
+
+  - **Format.** `DESTRUCTIVE CHANGES: 3 (0 permitted, 2 skipped, 1 violation)`. The first three states always appear, also with 0. `blocked` comes last, and appears only if its number is not 0: `DESTRUCTIVE CHANGES: 3 (2 permitted, 0 skipped, 0 violations, 1 blocked)`. The numbers of the states add up to the total.
+  - **`permitted` does not say that this run makes the drop.** It says only that the switch and the planner allow it. A run can still be refused as a whole, for example because the saved plan is stale. From the [reviewed-drops release](#reviewed-drops-release) on, a direct apply with a drop is refused too. Its report still shows the drop as `permitted`. A line below the headline says that nothing is applied, and that the drop needs a reviewed saved plan.
+  - **The objects in a namespace** that the plan drops have the state of the namespace. An object that blocks the drop, such as a nested namespace or a child that cannot be read, is the reason. It is not a counted drop. If a listing fails, the report says that the list of the objects is not complete.
+  - **An orphan table that cannot be read, in a declared namespace,** has no state. Planning fails before the report exists, with and without `--allow-drops`, in a dry-run and in an apply: exit 1, zero writes, no saved plan. This is the behavior of earlier releases, and it agrees with [section 3.8](#38-format-version-rule).
+  - **A dropped column** is `blocked` if the planner refuses the update of its table because the table has no persistent UUID ([section 2.2](#22-authorization)).
+  - **If a drop is blocked,** the report says that the plan cannot be saved or applied, the permitted drops included. For each blocked drop, it gives the reason.
+  - **Comparison with the executable change set.** Only the permitted drops are compared. In a run that `authorize_plans()` accepts, they are exactly the drops of the executable change set. A skipped, violating or blocked drop is never in it. In a run that `authorize_plans()` refuses, the executable change set is empty.
 - **Layout:** catalog, namespace, table or view, then column or property. A dropped namespace is marked `DROP NAMESPACE`, and lists every visible table and view in it.
   - If it shows none: "no tables and no views are visible".
   - If the backend cannot list views ([section 3.11](#311-namespace-inventory)): "no views are visible". On JDBC, the report also says that a hidden view keeps the namespace listed, and that the namespace loses its properties.
 - **The data files stay.** The tool removes catalog entries and columns. It does not delete data files. A dropped view loses its SQL definition in the catalog, and the schema files do not hold it. The report says both.
 - **Only the drop group needs `--allow-drops` and a saved plan.** The other groups inform the reviewer; their rules don't change (format upgrades keep `--allow-format-upgrade`).
-- **Without `--allow-drops`,** only the entries of the drop group appear under "Not applied": a namespace or a table as skipped, a column as a violation. The other groups stay where they are and keep their own rules. For example, the run still removes a property next to a skipped table drop.
+- **Without `--allow-drops`,** only the entries of the drop group appear under "Not applied": a namespace or a table as `skipped`, a column as a `violation`. With `--allow-drops`, a blocked drop appears there too, as `blocked`. The other groups stay where they are and keep their own rules. For example, the run still removes a property next to a skipped table drop.
 - **Creates and updates stay complete.** Except for the sensitive properties of [section 3.4](#34-output-and-sensitive-data), the report never replaces or shortens these details, and the Markdown report shows the same facts as the terminal:
   - the full definition of each object to create ([PR 50](https://github.com/marknorkin/iceberg-schema-evolution/pull/50), v0.3.13);
   - the exact details of each update, so that two different updates never look the same ([PR 52](https://github.com/marknorkin/iceberg-schema-evolution/pull/52), v0.3.14);
@@ -291,6 +310,15 @@ Other changes: 2 tables created, 4 columns added
 **Tests:**
 
 - each group; nested columns;
+- the headline, in the terminal and in the Markdown report:
+  - without `--allow-drops`, two orphan tables and a removed column: `DESTRUCTIVE CHANGES: 3 (0 permitted, 2 skipped, 1 violation)`;
+  - the same input with `--allow-drops`: `DESTRUCTIVE CHANGES: 3 (3 permitted, 0 skipped, 0 violations)`;
+  - no drop, but a removed property: the total and the three states are 0;
+- a blocked namespace, once with a child that cannot be read and once with a nested namespace, next to a permitted table drop. The headline counts the namespace and its readable tables as `blocked`, and the reason names the object. The blocked drops appear under "Not applied". The report says that the plan cannot be saved or applied, the permitted drop included. A dry-run exits 0. `dry-run --plan-out` and `apply` exit 1, with zero writes and no saved plan. Without `--allow-drops`, the same namespace is `skipped`;
+- a namespace whose tables cannot be listed, and one whose nested namespaces cannot be listed, each with an injected error and with a denied request: `blocked`, and the report says that the list of the objects is not complete;
+- an orphan table that cannot be read, in a declared namespace, with and without `--allow-drops`, in a dry-run and in an apply: exit 1, zero writes, no report and no saved plan;
+- a table without a persistent UUID, once as an orphan and once with a removed column: `blocked`;
+- a direct apply with a drop, from the reviewed-drops release on: the headline shows the drop as `permitted`, the line below it says that nothing is applied, exit 1, zero writes;
 - a namespace with tables and views; a namespace that shows no children;
 - an empty report; missing snapshot data;
 - an append between review and apply (the plan still matches);
@@ -303,7 +331,10 @@ Other changes: 2 tables created, 4 columns added
 - the workflow cannot publish the full report: it stops before the approval gate;
 - a changed plan artifact: the apply job finds a different digest and stops;
 - a second run of the workflow with unchanged inputs;
-- the report and the executable change set list the same drops.
+- the comparison with the executable change set, in three cases:
+  - a run that `authorize_plans()` accepts: the permitted drops of the report and the drops of the executable change set are the same;
+  - without `--allow-drops`, with a skipped and a violating drop: the report shows no permitted drop, and no drop is executable;
+  - with a permitted drop next to a blocked one: the run is refused and the executable change set is empty, although the report shows a permitted drop.
 
 ---
 
@@ -459,24 +490,47 @@ There is no catalog marker in the first stable REST release.
   - Never printed, at any log level: server messages and bodies, server request IDs, chained exceptions, library diagnostics.
   - The traceback is suppressed for mapped errors.
 - **Credential-bearing URLs** (userinfo, or signature or token query params) are refused at parse time and in the entrypoint, before argv is built. The same check runs on the effective route ([section 3.2](#32-destinations-and-transport)).
-- **Sensitive property keys** (tables and namespaces, schema files and target). One rule, in one shared function:
+- **Sensitive properties** (tables and namespaces, schema files and target). A property is sensitive if its key matches the word rule below, or if it is one of the five refused properties of [section 3.7](#37-property-policy) (`REFUSED_TABLE_PROPERTIES`), in any letter case. One shared function decides this for tables and for namespaces. The word rule:
   1. Split the key into words at `.`, `-` and `_`.
   2. Compare each word without regard to case.
   3. The key is sensitive if one word is `password`, `passwd`, `secret`, `token`, `credential`, `credentials` or `apikey`, or if two adjacent words are `api` and `key`, `access` and `key`, or `private` and `key`.
 
   Examples that match: `demo.password`, `s3.secret-access-key`, `service_token`, `API-Key`. Examples that do not match: `tokenizer.version`, `secretary`, `partition-key`.
-  - **In schema files,** the SQL and YAML loaders refuse a sensitive key before Spark starts. The error names the object and the key, never the value.
+  - **In schema files,** the SQL and YAML loaders refuse a sensitive property before Spark starts, on a table and on a database. The error names the object and the key, never the value.
+    - The check of Spark's own parse covers `CREATE DATABASE` too, because the oldest supported sqlglot does not decode an escape in a key ([section 6.6](#66-refuse-schema-properties-that-load-python-classes), criterion 1).
+    - **The advice in the error fits the object.** For a key that matches the word rule, it says to remove the property and to keep the secret in a secret store. If the value is not a secret, use another key. For one of the five properties on a table, the advice of [section 3.7](#37-property-policy) stays. For one of the five on a database, it says that PyIceberg does not read the property from a namespace, so it has no effect on this tool, and that the user must remove it. It never says to set the property on a table.
   - **On the target,** a sensitive property is unmanaged: the diff never sets, changes or removes it, and neither its key nor its value goes into the plan metadata, the logs or the report. This holds for updates and for drops. For an update, the output shows only "N sensitive properties preserved (not shown)". For a drop, which removes the properties with the object, it shows only "N sensitive properties omitted from this report".
-  - **The five refused properties of [section 3.7](#37-property-policy)** (`REFUSED_TABLE_PROPERTIES`) get the same treatment on the target: neither the key nor the value goes into the plan metadata, the logs or the report, and they count in "N sensitive properties". So a change to one of them on the target no longer makes a saved plan stale. The [destructive-change report](#destructive-change-report) task updates `docs/security.md` and `AGENTS.md`, which describe the earlier behavior.
-  - **In a create and in the desired state,** the same rule applies to the sensitive keys and to the five refused properties. Neither the key nor the value goes into the plan metadata, the logs or the report. Because `apply` sets these properties, the output has its own text for a `CREATE`: "`apply` sets N sensitive properties that this report does not show. A change to their names or values does not make this plan stale, if N stays the same."
+  - **The five refused properties** get exactly the same treatment, on tables and on namespaces: in the loaders, the diff, the plan file, the logs and the report. They count in N of "N sensitive properties". PyIceberg does not read them from a namespace, but a value such as `s3.proxy-uri` can hold a password there too.
+  - **A change to a sensitive property on the target** does not make a saved plan stale, because the plan does not hold it. The [destructive-change report](#destructive-change-report) task updates `docs/security.md` and `AGENTS.md`, which describe the earlier behavior.
+  - **The checks after a write** compare all stored properties, before this filter ([section 2.3](#23-branches-at-execution) step 6, [section 3.6](#36-preflight-order-and-outcomes)). Their output never shows the key or the value of a sensitive property, only the number of changed ones.
+  - **In a create and in the desired state,** the same rule applies, for a table and for a namespace. Neither the key nor the value goes into the plan metadata, the logs or the report. Because `apply` sets these properties, the output has its own text for a `CREATE`: "`apply` sets N sensitive properties that this report does not show. A change to their names or values does not make this plan stale, if N stays the same."
     - The loaders refuse these keys in schema files. But an operator can set one on the local catalog, for example with `--spark-conf spark.sql.catalog.local_iceberg.table-default.*`. Since PR 50, a dry-run prints every property of a new table, so it would print this one too.
     - This rule changes only the output and the plan file. The create still sets the property, as today.
     - The plan file holds N for each `CREATE`. So a sensitive property that is added or removed after the review makes the plan stale. A changed value, or another key in place of the first one, does not. For example, the dry-run job sets `s3.proxy-uri` to one host, and the apply job sets it to another host. The plan still matches, and the new table gets the second host. The operator must use the same settings in both jobs.
     - The [destructive-change report](#destructive-change-report) task adds this limit to `docs/security.md`.
   - **Tests** ([destructive-change report](#destructive-change-report)): a `CREATE` whose local catalog sets `s3.proxy-uri` with a synthetic password, and one that sets a sensitive key: the key and the value are absent from the plan file and from every output, and the output shows the text for a `CREATE` with the number; the value changes between the dry-run and the apply: the plan is still valid; a sensitive property is added or removed between them: the plan is stale, zero writes; a target table with `s3.proxy-uri` that holds a synthetic password, in an update and in a drop: the password is absent from the plan file and from every output; a sensitive key in SQL and in YAML is refused; an unrelated update keeps the target property; a drop of a table and of a namespace that hold one; an ordinary property stays visible. Every output check uses synthetic sentinels.
+  - **Tests for namespaces** ([destructive-change report](#destructive-change-report)), with each of the five properties, in lower case and in mixed case, and with one key that matches the word rule:
+    - a database in SQL and in YAML that declares the property: exit 1 before Spark starts. The error names the database and the key, not the value. For one of the five, it holds the advice for a database, and no advice about a table;
+    - an escape in the key of a `CREATE DATABASE`, on the oldest supported sqlglot: refused before the statement runs;
+    - a target namespace that holds the property with a synthetic password, in an update and in a drop: the stored value stays after the update, the key and the value are absent from the plan file and from every output, and N counts the property;
+    - only that value changes on the target after the review: the saved plan is still valid.
+  - **Tests of the checks after a write:** a namespace that loses only a sensitive property, after a drop call that leaves it listed: `partially applied`, exit 1. The output shows the number, and neither the key nor the value. The [exclusive window](#exclusive-window) task owns this test on JDBC, and the [REST drops](#rest-drops) task on REST. The [REST backend](#rest-backend) task owns the test of a namespace update ([section 3.6](#36-preflight-order-and-outcomes)).
   - **The container scripts** ([section 4](#4-ci-event-matrix)) apply the same rule to their traces before anyone publishes them. The published traces also leave out the `Authorization`, `Cookie` and `Set-Cookie` headers, and the bodies of token requests and responses. A test checks this with synthetic credentials.
 - **The `config` of a loaded table is never printed and never goes into the plan.** It can hold credentials. On Nessie, the path of the signer holds a signed grant.
 - **Properties that name Python classes are refused in schema files** ([section 3.7](#37-property-policy)).
+- **A malformed schema file.** This is a SQL or YAML file that cannot be parsed, or that is not an allowed declaration. Such a file can hold a secret at any position, so its error shows only three things:
+  1. **The file:** its path.
+  2. **The position:** the line and the column in the file as the user wrote it. For a YAML file that parses but has the wrong structure, the position is the path of the field, for example `columns[2].type`. The path holds only field names from the tool's own schema, and list indexes. It never holds a key that the user chose. For an unknown field, or a wrong value below such a key, the position is the path of the parent, or "top level". If the tool does not know the position, the error says so.
+  3. **The category:** a fixed text of the tool, for example "syntax error", "more than one statement", "not a CREATE statement", "clause that is not allowed", "unknown field" or "wrong type of a field". It can name the SQL keyword or the YAML field that the tool expects.
+
+  - The error never shows the statement, an excerpt of the file or a value from it. So it does not show the message of sqlglot, of the YAML parser, of the JSON Schema check or of Spark, because these messages quote the input. It can show the error class of Spark, which is a fixed name.
+  - This also covers the checks and the errors of the local Spark session, the SQL that the tool generates from YAML, chained exceptions, the traceback that `apply` prints, and every log level.
+  - If the tool can read the file completely, an error about its content can still name the object, the column or the property key, as the other rules say. It never shows a value.
+  - **Tests** ([destructive-change report](#destructive-change-report)), each with a synthetic sentinel in the file, in dry-run and in apply, with debug logs on. The error shows the file, the position and the category, and the sentinel is absent from every output channel:
+    - SQL: a quote that is never closed, a missing parenthesis, two statements, an `ALTER TABLE`, a clause that is not allowed, and `${`;
+    - SQL: a syntax error after a `WITH DBPROPERTIES` clause with several lines. The position is the one in the file;
+    - YAML: a quote that is never closed, a missing field, a field with the wrong type, and an unknown `kind`. Also an unknown field whose name is the sentinel, once at the top level and once in a column, and a property whose key is the sentinel and whose value has the wrong type: the position is the path of the parent;
+    - a statement that the loader accepts and Spark refuses, from SQL and from YAML.
 - **Public metadata is documented:** names, schemas, non-sensitive properties and routing identity. Readers of CI artifacts can see them.
 - **Secret-sentinel tests:** a distinct sentinel value per secret, checked on stdout, stderr, warnings, every log level, argv, the child env, the plan JSON, the report and the CI summary.
 
@@ -534,7 +588,7 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
 | **Refused:** a 4xx status, or a missing endpoint | `unknown` | `partially applied` | `rejected`, or `unknown` if an earlier request of this update was accepted | `unknown` | `unknown` |
 | **Not resolved:** any other error | `unknown` | `unknown` | `unknown` | `unknown` | `unknown` |
 
-- **What the report says.** It lists each request with its answer, and each key as "as planned", "as before" or "another value". It shows what the read found, and does not say who wrote it. For an accepted request with every key as before, it says: "the catalog accepted the request, but the read shows the earlier values". If the first of two requests was accepted, the report says so, also when the read fails.
+- **What the report says.** It lists each request with its answer, and each key as "as planned", "as before" or "another value". An update never holds a sensitive property. The read covers all stored properties, before the tool hides the sensitive ones ([section 3.4](#34-output-and-sensitive-data)). If a property outside the update changed since P-check, the report says so, but the outcome stays the one of the table above. For a sensitive property, the report shows only the number. It shows what the read found, and does not say who wrote it. For an accepted request with every key as before, it says: "the catalog accepted the request, but the read shows the earlier values". If the first of two requests was accepted, the report says so, also when the read fails.
 - **Only `applied` continues the run.** Each other outcome stops it with exit 1, before the dependent tables. For a key that is as before, the error also names `--catalog-profile`, because a wrong profile is a possible cause.
 - A signal is not an error in this sense: the tool does not read the namespace, and the outcome is `unknown` (exit 143).
 - On JDBC nothing changes: the update is one transaction, and the tool does not read it again.
@@ -566,6 +620,8 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
   - an accepted set, then a refused removal, then a failed read: `unknown`, and the report shows the accepted set;
   - a 403, and another writer sets the same value before the read: `unknown`, not `applied`;
   - a lost response, and the change appears after the read: `unknown`, and the next dry-run shows the true state;
+  - a sensitive property outside the update that changes between P-check and the read: the outcome is the same as without the change. The report shows that one sensitive property changed, and neither its key nor its value;
+  - an ordinary property outside the update that changes between P-check and the read: the outcome is the same as without the change. The report names the property and says that it changed;
 - the `polaris` profile: an update with sets and removals sends two requests, sets first. An update with one kind sends one. If the first request raises an error: no second request;
 - a replacement after preflight;
 - a namespace that still shows a child before its drop: no namespace drop, exit 1; a 409 for the namespace drop: `rejected`, exit 1; a namespace that is still listed after a successful drop call: `partially applied` if it lost a stored property, `exists` included, `rejected` if no stored property changed, exit 1 in both cases; a namespace that cannot be checked after its drop: `unknown`.
@@ -599,7 +655,7 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
   - The comparison ignores one `/` at the end of the value, in every profile. Polaris and Lakekeeper store a `location` with a `/`, so a run would not converge without this rule.
   - **The declared value comes from the schema file,** not from the local catalog. Spark changes it: `s3://b/a//c/` becomes `s3://b/a/c`. The SQL and YAML loaders keep the decoded value in `LoadedDatabase`. The REST backend uses it to compare, to create, to update and to write the plan. The loaders refuse a value that they cannot decode in the same way for every supported sqlglot version, such as one with a backslash.
   - If `namespace_location_is_fixed` is set, a declared `location` that differs from the stored one is an unsupported change. The plan fails before any write, as for other unsupported changes. The error names the namespace, both values, and the two ways out: declare the stored value, or remove the declaration.
-- **Other undeclared properties** are still removed, on REST as on JDBC today, except for the prefixes above.
+- **Other undeclared properties** are still removed, on REST as on JDBC today, with two exceptions: the prefixes above, and the sensitive properties of [section 3.4](#34-output-and-sensitive-data), which the tool never removes.
 - **JDBC is unchanged.** The namespace `location` stays user-owned there.
 - **Other differences that the guide lists,** from the [compatibility record](../catalogs/compatibility-record.md): Lakekeeper refuses a namespace key with upper case, and a namespace name with a dot. Nessie creates only v2 tables ([section 3.8](#38-format-version-rule)).
 - **An unknown server that adds a key.** The documentation says what the user does: declare the key with the server's value in the schema files, so the diff shows no change. Or ask for a profile.
@@ -608,6 +664,7 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
   - the diff never sets, changes or removes them on the target, so a value that a team set outside the schema files stays;
   - the README lists them as refused, and `docs/security.md` gives the reason.
 - **Properties that redirect storage requests** (finished in PR 37, v0.3.7). The same rules apply to `s3.endpoint` and `s3.proxy-uri`: the loaders refuse them, and the diff never sets, changes or removes them. The error for `s3.endpoint` names `--s3-endpoint`. The error for `s3.proxy-uri` names the PyIceberg catalog configuration (`.pyiceberg.yaml`), or the network level. It does not name `HTTP_PROXY` and `HTTPS_PROXY`, because PyArrow ignores them for storage requests.
+- **The five properties on a namespace.** PR 37 covers tables only. From the [destructive-change report](#destructive-change-report) task on, all five are also sensitive properties of a namespace ([section 3.4](#34-output-and-sensitive-data)). The loaders refuse them in a database file. The diff never sets, changes or removes them on a target namespace. The error has its own advice for a database, because the alternatives above are for a table.
 - **Tests:**
   - a key owned by the server in one profile and by the user in another;
   - a second dry-run converges: against the fixture with `generic` ([REST backend](#rest-backend)), against Polaris with `generic` and with `polaris` ([Polaris support](#polaris-support)), against Lakekeeper and Nessie with their own profile ([Lakekeeper and Nessie support](#lakekeeper-and-nessie-support)). With `generic`, a mixed namespace update on Polaris can need one more run;
@@ -619,7 +676,8 @@ A mismatch stops the run and keeps the parent. Data-only appends between review 
   - an undeclared namespace `location` on REST is not removed; another undeclared property is removed;
   - Nessie: a commit to another table on the same branch between the dry-run and the apply does not make the plan stale;
   - JDBC unchanged;
-  - the cases of [section 6.6](#66-refuse-schema-properties-that-load-python-classes) for the class-name properties.
+  - the cases of [section 6.6](#66-refuse-schema-properties-that-load-python-classes) for the class-name properties;
+  - the namespace tests of [section 3.4](#34-output-and-sensitive-data) for all five properties ([destructive-change report](#destructive-change-report)).
 
 ### 3.8 Format-version rule
 
@@ -868,7 +926,7 @@ These criteria are normative. The [stable REST release](#stable-rest-release) mu
 | Condition | Evidence (a test or rehearsal named in this specification) |
 |---|---|
 | The destination that `apply` checks is identifiable, and its limit is documented | [Section 3.12](#312-jdbc-destination-description) JDBC destination tests (one shared case set for plan comparison, CLI confirmation and Docker confirmation). [Section 3.3](#33-destination-identity) tests: a declared table created again behind one route (zero writes, also when unchanged), two realms, identical labels, a copy at another route; reader → writer in the same catalog succeeds. The documented-limit cases are recorded as such. The plan shows the effective route fields ([section 3.2](#32-destinations-and-transport)). Apply compares the route, the scope, the object identities and the planned changes. It does not prove that two roles reach the same catalog; the operator checks both roles ([section 3.3](#33-destination-identity)). |
-| Every destructive action is identifiable | **JDBC:** every cell of the outcome table in [section 2.2](#22-authorization), each as a unit, CLI and image test (unit tests in the [drop authorization](#drop-authorization) task, CLI and image runs in the [drop authorization](#drop-authorization) and [exclusive window](#exclusive-window) tasks, all of them in the [reviewed-drops release](#reviewed-drops-release)); the namespace cases of [section 2.3](#23-branches-at-execution) ([section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved), and the [exclusive window](#exclusive-window) task); the report tests in [section 2.4](#24-the-destructive-change-report) (the [destructive-change report](#destructive-change-report) task). **REST:** every destructive request is refused with zero writes, and a removed column is a violation ([section 3.6](#36-preflight-order-and-outcomes) test: forbidden actions in both orders, zero mutations). The plan summary lists the executable change set ([section 2.4](#24-the-destructive-change-report) test: the report and the executable change set list the same drops). Successful REST deletion, views included, is proven in the [REST drops](#rest-drops) task, not in the stable REST release. |
+| Every destructive action is identifiable | **JDBC:** every cell of the outcome table in [section 2.2](#22-authorization), each as a unit, CLI and image test (unit tests in the [drop authorization](#drop-authorization) task, CLI and image runs in the [drop authorization](#drop-authorization), [destination and table identities](#destination-and-table-identities) and [exclusive window](#exclusive-window) tasks, all of them in the [reviewed-drops release](#reviewed-drops-release)); the namespace cases of [section 2.3](#23-branches-at-execution) ([section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved), and the [exclusive window](#exclusive-window) task); the report tests in [section 2.4](#24-the-destructive-change-report) (the [destructive-change report](#destructive-change-report) task). **REST:** every destructive request is refused with zero writes, and a removed column is a violation ([section 3.6](#36-preflight-order-and-outcomes) test: forbidden actions in both orders, zero mutations). The report shows the state of each drop ([section 2.4](#24-the-destructive-change-report) test: in a run that `authorize_plans()` accepts, the permitted drops of the report and the drops of the executable change set are the same). Successful REST deletion, views included, is proven in the [REST drops](#rest-drops) task, not in the stable REST release. |
 | The systems configured to receive credentials are identifiable | Dry-run prints the catalog URI, the issuer and the effective catalog URI ([section 3.2](#32-destinations-and-transport) tests). [Section 3.4](#34-output-and-sensitive-data) secret-sentinel tests on every output channel. What the server does with the credentials is outside the tool ([Responsibilities](../security.md#responsibilities)). |
 | Safe recovery from a lost response | [Section 3.6](#36-preflight-order-and-outcomes) tests: a lost commit response is `unknown`, the run stops, and it sends no further writes. If the catalog committed the update, a fresh dry-run shows no pending change for it. If not, a fresh dry-run shows the update again; an ambiguous success followed by a conflict stays `unknown`. |
 | Supported combinations only | [Section 4](#4-ci-event-matrix), the row for the PR from `beta/rest` to `main`: the full matrix is required on that PR, Lakekeeper and Nessie included. The release push runs the product tests of all four servers on the commit that ships. |
@@ -913,10 +971,10 @@ These criteria are normative. The [stable REST release](#stable-rest-release) mu
 1. The task [CI for the integration branch](#ci-for-the-integration-branch) adds `feat/reviewed-drops` to the CI triggers on `main`. The maintainer creates the branch from `main`.
 2. Each of the five parts ([drop authorization](#drop-authorization), [destination and table identities](#destination-and-table-identities), [exclusive window](#exclusive-window), [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs), [PyIceberg range](#pyiceberg-range)) branches from `feat/reviewed-drops`, targets it, and gets its own review.
 3. `feat/reviewed-drops` merges `main` after each main task.
-4. The promotion PR takes `feat/reviewed-drops` to `main`. It is squash-merged as one `feat!:` commit, so it makes one breaking release.
+4. The promotion PR takes `feat/reviewed-drops` to `main`. It is squash-merged as one `feat!:` commit, so it makes one breaking release. The [destructive-change report](#destructive-change-report) is not part of it. It goes to `main` first, as a separate breaking release.
 5. The [drop authorization](#drop-authorization) task increases `PLAN_FILE_FORMAT_VERSION` once for the whole release. Later parts change the format without another increase, because only the promoted result is released. The [PyIceberg range](#pyiceberg-range) part does not change the format. The [destructive-change report](#destructive-change-report) has its own increase, because an earlier release contains it.
 
-**One test across all parts.** Before any write, the report, the approved actions and the executable actions are the same set. After a failure, the test checks the outcome of each action, and that no unapproved action ran. The [drop authorization](#drop-authorization) task adds the test, and each later part that changes the behavior extends it. It runs again on the final PyIceberg range.
+**One test across all parts.** In a run that `authorize_plans()` accepts, before any write, the permitted drops of the report, the approved drops and the executable drops are the same set. The approved actions and the executable actions are also the same set. A skipped drop is in the report, but not in these sets. In a run that `authorize_plans()` refuses, for example because of a blocked drop, the set of executable actions is empty and the tool makes zero writes. After a failure, the test checks the outcome of each action, and that no unapproved action ran. The [drop authorization](#drop-authorization) task adds the test, and each later part that changes the behavior extends it. It runs again on the final PyIceberg range.
 
 **REST on the beta branch.** A task with the base `beta/rest` targets that branch, which merges `main` after each main task. The [stable REST release](#stable-rest-release) merges `beta/rest` into `main`.
 
@@ -940,19 +998,33 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 
 #### Destructive-change report
 
-- **Base:** `main`. **Type:** `feat:`. **Depends on:** [Section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved) (finished).
+- **Base:** `main`. **Type:** `feat!:`. **Depends on:** [Section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved) (finished).
 - **Scope:**
-  - the destructive-change report ([section 2.4](#24-the-destructive-change-report)): the terminal report and the full Markdown report with `--report-out` / `REPORT_OUT`, with the header (target, schemas commit, plan digest);
+  - the destructive-change report ([section 2.4](#24-the-destructive-change-report)): the terminal report and the full Markdown report with `--report-out` / `REPORT_OUT`, with the header (target, schemas commit, plan digest), and the headline with the states;
   - the example workflow: the full report as an artifact next to the plan, a short summary and a link in the job summary, a stop before the approval gate if the report cannot be published, and the plan digest passed from the dry-run job to the apply job as a job output and compared before `apply`;
-  - **the sensitive-key rule of [section 3.4](#34-output-and-sensitive-data)** for schema files, diff, plan metadata, logs and report, the five refused properties, a `CREATE` and the desired state included. Add the limit for a `CREATE` to `docs/security.md`.
+  - **the rule for sensitive properties of [section 3.4](#34-output-and-sensitive-data)** for schema files, diff, plan metadata, logs and report, on tables and on namespaces, the five refused properties, a `CREATE` and the desired state included. Add the limit for a `CREATE` to `docs/security.md`;
+  - the errors for a malformed schema file ([section 3.4](#34-output-and-sensitive-data));
+  - the upgrade guide: create `docs/upgrading.md`, with the affected users and the migration below. Later tasks extend this file.
 
   The drop rules don't change yet.
+- **Release.** This is a breaking release of its own, before the [reviewed-drops release](#reviewed-drops-release). It keeps the PyIceberg range.
+
+  | Affected users | What changes | Migration |
+  |---|---|---|
+  | A schema file sets a sensitive key on a table or a database, or one of the five refused properties on a database | The run exits 1 before Spark starts. Earlier releases accepted the file. | Remove the property from the file. Keep a secret in a secret store, and replace a secret that was in a schema file. If the value is not a secret, use another key. |
+  | A target table or namespace has a sensitive key, or a target namespace has one of the five refused properties | The tool does not set, change or remove the property. Earlier releases removed it if no schema file declared it, except for the prefixes that the tool never removes ([section 3.7](#37-property-policy)). The value stays on the target after the property is removed from the file. | Change or remove it with another tool. |
+  | Saved plans from an earlier release, and copies of their output | The new release refuses the old plan. An old plan file or log can hold the value of a sensitive property. | Run a new dry-run and review the new plan. Delete the old files, and replace each secret that they hold. |
+  | A job relies on a stale plan after a change to a sensitive property | Such a change on the target does not make a plan stale any more. For a `CREATE`, the plan holds the number of sensitive properties. An added or removed one still makes the plan stale, but a change that keeps the number does not. | Do not use a stale plan as a signal for such a change. Use the same settings in the dry-run job and in the apply job. |
+  | A script reads the console output | If the plan holds a change that the report covers, the report comes before all other changes. The text `DROP DETECTED` is gone: the report shows each drop as `DROP NAMESPACE`, `DROP TABLE` or `DROP COLUMN`. An error about a malformed file does not hold the statement. | Use the exit code. Remove each search for `DROP DETECTED`. Open the file at the position in the error. |
 - **Acceptance:**
-  - every [section 3.4](#34-output-and-sensitive-data) sensitive-key test;
+  - every [section 3.4](#34-output-and-sensitive-data) test for sensitive properties, on tables and on namespaces, except the tests of the checks after a write ([exclusive window](#exclusive-window), [REST backend](#rest-backend) and [REST drops](#rest-drops));
+  - every [section 3.4](#34-output-and-sensitive-data) test for a malformed schema file;
+  - `docs/upgrading.md` exists and holds each row of the table above. The README links to it. The release notes list each breaking change;
   - `PLAN_FILE_FORMAT_VERSION` increases, because the plan metadata no longer holds sensitive properties;
-  - every [section 2.4](#24-the-destructive-change-report) test, on PyIceberg 0.10 and 0.12, the full `CREATE` and `UPDATE` details included, with three exceptions that later tasks own:
+  - every [section 2.4](#24-the-destructive-change-report) test, on PyIceberg 0.10 and 0.12, the headline and the full `CREATE` and `UPDATE` details included, with these exceptions that later tasks own:
     - a namespace with views ([REST drops](#rest-drops));
-    - the report and the executable change set list the same drops ([drop authorization](#drop-authorization));
+    - the comparison of the permitted drops with the executable change set, and the headline of a refused direct apply ([drop authorization](#drop-authorization));
+    - a table without a persistent UUID, as an orphan or with a removed column, is `blocked` ([destination and table identities](#destination-and-table-identities));
     - the [section 3.12](#312-jdbc-destination-description) description in the header ([destination and table identities](#destination-and-table-identities); until then, the header shows today's target identity);
   - the documentation says that until the [reviewed-drops release](#reviewed-drops-release), a direct `apply --allow-drops` works without a review;
   - a separate test runs a direct apply with a drop.
@@ -980,12 +1052,13 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - `--allow-drops` without a saved plan: a direct apply with a drop is refused, zero writes; creates and updates alone still apply;
   - read-only role: `dry-run --plan-out` succeeds;
   - stale saved apply: zero writes;
-  - every cell of the outcome table in [section 2.2](#22-authorization) as a unit test with supplied inputs, plus one CLI run and one image run per cell that needs no window. The PR records the CI cost of those runs;
+  - every cell of the outcome table in [section 2.2](#22-authorization) as a unit test with supplied inputs, plus one CLI run and one image run per cell that needs no window, except the blocked table and the blocked column ([destination and table identities](#destination-and-table-identities)). The PR records the CI cost of those runs;
   - a new child and a changed property in a skipped namespace keep the saved plan valid; a changed scope, `--allow-drops` value or executed action makes it stale;
   - skipped orphan with drops disabled: the replan's executable change set is empty, and a second run makes zero writes ([section 3.13](#313-jdbc-namespace-existence-invariant));
   - JDBC creates of partitioned, sorted v1 and v2 tables show no diff;
   - plan size: exactly 64 MiB encoded is accepted, one byte over is refused, and the previous file is kept;
-  - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: the report and the executable change set list the same drops;
+  - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: the comparison of the permitted drops with the executable change set, in an accepted run, in a run without `--allow-drops`, and in a run that is refused because of a blocked drop;
+  - a direct apply that is refused because of a drop: the report shows the drop as `permitted` and says that nothing is applied ([section 2.4](#24-the-destructive-change-report));
   - the exit codes that the README promises stay the same: 0 for a skipped drop, 143 for SIGTERM.
 
 #### Destination and table identities
@@ -1001,7 +1074,8 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - v1 without `table-uuid`, on PyIceberg 0.10 and 0.12: inspection allowed; an unchanged table does not block a plan; a UUID that appears or disappears makes the plan stale; an update or a drop of it is refused. v1 with the field and v2 work;
   - the [section 3.3](#33-destination-identity) tests that apply to JDBC: a declared table created again behind one route (zero writes, also when unchanged); a registered copy and a catalog without declared tables (documented limit); reader to writer passes;
   - synthetic secrets are absent from every output channel;
-  - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: the report header shows the [section 3.12](#312-jdbc-destination-description) description.
+  - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: the report header shows the [section 3.12](#312-jdbc-destination-description) description;
+  - an orphan table without a persistent UUID, and a removed column in such a table, with `--allow-drops`: the report shows them as `blocked` ([section 2.4](#24-the-destructive-change-report)). Test both also once through the CLI and once in the image ([section 2.2](#22-authorization)).
 
 #### Exclusive window
 
@@ -1017,6 +1091,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - a read-only planner without the flag, then apply with it and without it;
   - window rehearsal on GitHub Actions and on Airflow: on each platform, two competing jobs, write intervals that don't overlap (recorded);
   - JDBC 0.12 with a hidden view row, with a user property, with `exists` as the only stored property, and without stored properties: `partially applied`, `partially applied` and `rejected`, exit 1, child drops reported separately ([section 2.3](#23-branches-at-execution) step 6);
+  - the same case with a sensitive property as the only stored property: `partially applied`, exit 1. The output shows neither its key nor its value ([section 3.4](#34-output-and-sensitive-data));
   - the separate checks before and after a namespace drop ([section 2.3](#23-branches-at-execution) steps 5 and 6);
   - case 11 of [section 6.5](#65-bind-a-namespace-drop-to-the-objects-that-the-reviewer-approved) repeated: JDBC, one table, no stored properties: the child listing raises `NoSuchNamespaceError`, the drop is recorded as complete, `drop_namespace` is not called, and the next dry-run shows no change;
   - a run with two namespaces, one without stored properties and one with them: the dropped children are counted for each namespace separately;
@@ -1036,7 +1111,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 #### PyIceberg range
 
 - **Base:** `feat/reviewed-drops`. **Type:** `feat(deps)!:`. **Depends on:** [drop authorization](#drop-authorization), [destination and table identities](#destination-and-table-identities), [exclusive window](#exclusive-window), [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs), and the [comparison of the clients](pyiceberg-support.md#verify-the-client-transition).
-- **Scope:** the package range `>=0.12.0,<0.13`, the lock, and the tests and documentation of the [package change](pyiceberg-support.md#change-the-package-and-tests). The documentation is `docs/versioning.md`, the README, `docs/security.md`, `AGENTS.md`, the dependency comments, and the part of `docs/upgrading.md` about this change. It is the last part before the promotion.
+- **Scope:** the package range `>=0.12.0,<0.13`, the lock, and the tests and documentation of the [package change](pyiceberg-support.md#change-the-package-and-tests). The documentation is `docs/versioning.md`, the README, `docs/security.md`, `AGENTS.md`, the dependency comments, and a new part of `docs/upgrading.md` about this change. It is the last part before the promotion.
 - **Acceptance:**
   - every criterion of the [package change](pyiceberg-support.md#change-the-package-and-tests);
   - the tests for objects that cannot be read, missing UUIDs, ambiguous names and concurrent changes stay. Only an expectation that needs an old client goes;
@@ -1049,7 +1124,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 - **Base:** `feat/reviewed-drops` → `main`. **Type:** `feat!:`. **Depends on:** [drop authorization](#drop-authorization), [destination and table identities](#destination-and-table-identities), [exclusive window](#exclusive-window), [read-only opening of JDBC catalogs](#read-only-opening-of-jdbc-catalogs), [PyIceberg range](#pyiceberg-range).
 - **Scope:**
   - promote the five parts to `main` as one breaking release ([section 6.3](#63-order-of-work));
-  - complete the upgrade guide `docs/upgrading.md` for existing jobs (the [PyIceberg range](#pyiceberg-range) task writes the part about the PyIceberg range): a saved plan for drops, `--exclusive-window`, `catalog init-tables`, the new plan format, and the new PyIceberg range: separate installation, dependency conflicts, hidden views and new saved plans;
+  - complete the upgrade guide `docs/upgrading.md` for existing jobs. The [destructive-change report](#destructive-change-report) task creates the file, and the [PyIceberg range](#pyiceberg-range) task adds the part about the PyIceberg range. This task adds the rest: a saved plan for drops, `--exclusive-window`, `catalog init-tables`, the new plan format, and the new PyIceberg range: separate installation, dependency conflicts, hidden views and new saved plans;
   - update `docs/security.md`: "Responsibilities" ([section 1](#1-design-summary)), and replace "No SQL is ever sent to the target" with the rule of [section 1](#1-design-summary) that separates read-only inspection from writes;
   - update `docs/architecture.md`, the README and the example workflow.
 - **Acceptance:**
@@ -1117,6 +1192,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - every [section 3](#3-rest-backend-spec) test, with these exceptions that later tasks own:
     - the REST drop tests of views and namespaces in [section 3.11](#311-namespace-inventory) ([REST drops](#rest-drops));
     - the [section 3.6](#36-preflight-order-and-outcomes) tests that drop a namespace or check a table again before its drop ([REST drops](#rest-drops));
+    - the [section 3.4](#34-output-and-sensitive-data) test of the check after a namespace drop ([REST drops](#rest-drops));
     - the two realm tests of [section 3.3](#33-destination-identity) that need the `polaris` profile ([Polaris support](#polaris-support));
     - the Polaris cases of [section 3.6](#36-preflight-order-and-outcomes) and [section 3.7](#37-property-policy) ([Polaris support](#polaris-support));
     - the Lakekeeper and Nessie cases of [section 3.6](#36-preflight-order-and-outcomes), [section 3.7](#37-property-policy) and [section 3.8](#38-format-version-rule) ([Lakekeeper and Nessie support](#lakekeeper-and-nessie-support));
@@ -1125,6 +1201,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - every realm test of [section 3.3](#33-destination-identity) with `generic` passes on injected answers;
   - the tests of namespace names on REST ([section 2.2](#22-authorization)) that this task owns: injected and on the fixture, with the results in the record;
   - a removed column comment, against the fixture: the stored comment is empty, and the second dry-run shows no change;
+  - the [section 3.6](#36-preflight-order-and-outcomes) tests of a sensitive and of an ordinary property that change outside a namespace update;
   - the default scope: undeclared namespaces are not loaded, shown or recorded;
   - the shared-catalog cases of the [managed scope](#managed-scope) task on the fixture, a 403 on an out-of-scope namespace included;
   - a second dry-run converges with the default profile against the fixture;
@@ -1197,6 +1274,8 @@ The rest of this section lists the open tasks. Each one also depends on this spe
   - the [section 3.11](#311-namespace-inventory) REST cases and the [section 3.6](#36-preflight-order-and-outcomes) drop tests, including those that the [REST backend](#rest-backend) task leaves open;
   - a standalone orphan table replaced after the plan was saved, with an unrelated update: zero writes; with drops disabled, the skipped orphan does not make the plan stale;
   - the [section 2.4](#24-the-destructive-change-report) test that the [destructive-change report](#destructive-change-report) task leaves open: a namespace with views in the report;
+  - a view in the headline: it counts in the total and has the state of its namespace. A listed view that cannot be loaded makes the namespace `blocked`;
+  - a namespace that is still listed after its drop and has lost only a sensitive property: `partially applied`, exit 1. The output shows neither its key nor its value ([section 3.4](#34-output-and-sensitive-data));
   - the tests of namespace names ([section 2.2](#22-authorization)) that this task owns. Each server has a recorded result for each character. A name with a character that `proven_name_characters` does not list is refused with zero writes. Test this with `#` and `+`, with a name that mixes a proven and an unproven character, and with `generic` on the fixture for a character that works there;
   - `PLAN_FILE_FORMAT_VERSION` increases, because the plan file now holds views;
   - REST drop paths are unreachable before this change;
@@ -1246,7 +1325,7 @@ The rest of this section lists the open tasks. Each one also depends on this spe
 
 ### 6.6 Refuse schema properties that load Python classes
 
-**Status:** finished in [PR 37](https://github.com/marknorkin/iceberg-schema-evolution/pull/37), v0.3.7.
+**Status:** finished in [PR 37](https://github.com/marknorkin/iceberg-schema-evolution/pull/37), v0.3.7. This section records what that PR changed, for tables. The [destructive-change report](#destructive-change-report) task extends the rule to namespaces, and keeps the five properties out of the plan file and the output ([section 3.4](#34-output-and-sensitive-data)).
 
 **Context.** PyIceberg reads some table properties as names of Python classes and imports them in the process of the tool. Before v0.3.7, the author of a schema file could set them, so code could load in a dry-run before a review.
 
